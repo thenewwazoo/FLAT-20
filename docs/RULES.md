@@ -3,10 +3,17 @@
 The FM-1 runs a JieLi AC791N with JieLi's own clang (pi32v2). It is fast enough for a lot of synth, but it
 has habits. These are the ones that cost the SLOOP / sloopDX / zp12 people time; the build catches most of them.
 
-## Integers only
+## Float in the audio interrupt only
 
-- **No `float`, no `double`.** There is no FPU and no libgcc to emulate one: the link fails. Use fixed point:
-  Q15 (a value times 32768) for levels, Q12 for gains, a 32-bit phase for oscillators.
+- **`float` only inside `app_audio()` and what it calls.** The chip has a single-precision FPU, and
+  `flat20.c` is built with `-mcpu=r3 -mfprev1` to use it (that is how `ms20.h` runs). But the interrupt
+  entry (`hal/fm1_isr.S`) saves only `psr`, `rets`, `reti` and `r0`–`r3`, never the FPU's state: if the main
+  loop or another interrupt used float, the audio interrupt would clobber it mid-calculation. The main loop,
+  the UI and the other interrupts stay integer-only, in fixed point: Q15 (a value times 32768) for levels,
+  Q12 for gains, a 32-bit phase for oscillators.
+- **No `double`, and no `libm`.** The FPU is single precision, and there is no libgcc to emulate double: the
+  link fails. Write constants as `1.0f`, not `1.0`, and call no `sinf`/`expf`/`powf` (write your own, as
+  `ms20.h` does).
 - **No 64-bit division.** `int64_t` multiplication is fine; `a / b` or `a % b` on 64-bit values needs
   `__udivdi3`, which is not there: the link fails. Shift instead, or divide 32-bit values.
 - **A division by zero does not crash.** It gives a wrong value (the trap is off, as SLOOP has it, because the
