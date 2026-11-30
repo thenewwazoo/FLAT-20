@@ -6,7 +6,7 @@ A component-level Korg MS-20 synthesizer firmware for the M-VAVE FM-1, built on 
 
 <p align="center"><img src="docs/screen.png" width="240" alt="FLAT-20's screen: the low-pass filter's page, its four knobs, a scope of what goes in and comes out, the lamps"></p>
 
-**Status: 0.4.0.** Hold `SEL` to turn any knob in sixteenths of a step (1.3 cents on VCO 2's `PITCH`, for a slow beat against VCO 1); saved presets keep the fine positions, and NRPN sets them over MIDI. The envelope graphs now keep their time scale while you turn a knob, so each knob moves only its own segment. 0.3 brought the screen in the MS-20's panel style and power-on and calibration as the MS-20's. 0.2 was tested on hardware: in tune over both USB audio and the built-in speaker, matching the desktop host build across all 16 factory presets, using 56% of the audio ISR budget.
+**Status: 0.4.0.** Hold `SEL` to turn any knob in sixteenths of a step (1.3 cents on VCO 2's `PITCH`, for a slow beat against VCO 1); saved presets keep the fine positions, and NRPN sets them over MIDI. The envelope graphs now keep their time scale while you turn a knob, so each knob moves only its own segment. 0.3 brought the screen in the MS-20's panel style and power-on and calibration as the MS-20's.
 
 ## Overview
 
@@ -71,16 +71,6 @@ Hardware recordings were used strictly to resolve parameters that aren't in the 
 | Audio-taper ("A") pot curve | Standard 15% midpoint taper | Exponential (see below) |
 
 **Sanity check (not fitted):** Comparing the Flat Beat patch directly against the GAK video (`tools/ms20fit/flatbeat.py`, harmonics 1–21 from 20 ms to 300 ms, 77 points), overall amplitude matches within 2 dB up to 250 ms and 3 dB at 300 ms using the standard transistor VCA and 15% pot taper with zero fitted constants. Total RMS error across the filter sweep is 5.6 dB with `EG2 / EXT` at 10, and 3.9 dB at 9.8 (1/20th of a turn on the steep end of an audio-taper pot).
-
-### Hardware validation (`tools/ms20fit/device_check.py`, `tools/fm1_play_rec.py`)
-
-All 16 factory presets were triggered over USB MIDI on a real FM-1, recorded over USB audio, and compared against the desktop host build:
-- Deterministic patches match to 0.0 cents and within 0.5 dB across 1/3-octave bands.
-- Patches using noise or the free-running MG differ only in phase/random state.
-- A4 measures 440.000 Hz over USB audio and 440.25 Hz at the speaker (via microphone).
-- Audio rendering takes 56% of the ISR time budget.
-
-*Platform note:* Rendering more than ~2 ms in a single uninterrupted block starved the USB audio ring buffer, causing USB recordings to run 1.9% flat (33 cents) even while the speaker was in tune. `platform.c` now renders and submits each half-buffer in 8 chunks to prevent this.
 
 ## Controls
 
@@ -151,7 +141,7 @@ build/host/render out.wav 2 v1wave=pulse lpcut=6 lppeak=7 eg2rev:lpcut @100 on=5
 python3 tools/ms20fit/device_check.py
 ```
 
-The synth engine is a single self-contained header (`firmware/src/ms20.h`) using single-precision `float`, with no `libm` and no dynamic allocation. The exact same file runs in the FM-1 audio ISR (compiled with `-mcpu=r3 -mfprev1` for the chip's hardware FPU; float is not used anywhere else in the firmware) and in the host test suite. Internally it runs at 88.2 kHz (2x oversampled) and decimates to 44.1 kHz. The UI and hardware glue live in `firmware/src/flat20.c`.
+The synth engine is a single self-contained header (`firmware/src/ms20.h`) using single-precision `float`, with no `libm` and no dynamic allocation. The exact same file runs in the FM-1 audio ISR (compiled with `-mcpu=r3 -mfprev1` for the chip's hardware FPU; float is not used anywhere else in the firmware) and in the host test suite. Internally it runs at 88.2 kHz (2x oversampled) and decimates to 44.1 kHz. The UI and hardware glue live in `firmware/src/flat20.c`. `platform.c` renders and submits each half-buffer in 8 chunks: rendering more than ~2 ms in one uninterrupted block starves the USB audio ring buffer.
 
 *In a browser:* FLAT-20 runs in [fm1-emu](https://joakimeriksson.github.io/fm1-emu/) (Open .fwsc…) with the emulated clock at 240 MHz; at the default clock its audio interrupt runs out of time.
 
