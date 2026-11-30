@@ -6,7 +6,7 @@ A component-level Korg MS-20 synthesizer firmware for the M-VAVE FM-1, built on 
 
 <p align="center"><img src="docs/screen.png" width="240" alt="FLAT-20's screen: the low-pass filter's page, its four knobs, a scope of what goes in and comes out, the lamps"></p>
 
-**Status: 0.3.2.** A new screen in the MS-20's panel style: four knobs with their printed scales, a live scope or envelope graph for each page, lamps, a battery gauge and a splash. The keyboard and VCOs now start as a real MS-20 does at power-on, and the VCOs are calibrated as Korg's adjustment procedure calibrates them. 0.2 was tested on hardware: in tune over both USB audio and the built-in speaker, matching the desktop host build across all 16 factory presets, using 56% of the audio ISR budget.
+**Status: 0.4.0.** Hold `SEL` to turn any knob in sixteenths of a step (1.3 cents on VCO 2's `PITCH`, for a slow beat against VCO 1); saved presets keep the fine positions, and NRPN sets them over MIDI. The envelope graphs now keep their time scale while you turn a knob, so each knob moves only its own segment. 0.3 brought the screen in the MS-20's panel style and power-on and calibration as the MS-20's. 0.2 was tested on hardware: in tune over both USB audio and the built-in speaker, matching the desktop host build across all 16 factory presets, using 56% of the audio ISR budget.
 
 ## Overview
 
