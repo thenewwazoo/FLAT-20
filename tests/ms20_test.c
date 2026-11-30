@@ -433,6 +433,38 @@ static void test_panel(void)
     CHECK(fabs(b / a - 2) < 0.03 && fabs(a - 2.94) < 0.1, "F-V: %.2f V at 131 Hz, %.2f V at 262 Hz", a, b);
 }
 
+/* A knob's sixteenths (ms20_patch_t.f; SEL held on the FM-1): with none, the engine gets exactly p / 127, as before
+ * there were any; with them, VCO 2's PITCH moves 2.230 octaves / 2032 a sixteenth: 1.32 cents */
+static void test_fine(void)
+{
+    ms20_patch_t p = init_patch(), q;
+    uint32_t v, i, same = 1;
+    double f0, f1, f16, f5;
+    for (v = 0; v < 128u; v++) {
+        memset(&q, 0, sizeof q);
+        memset(q.p, (int)v, sizeof q.p);
+        fresh();
+        ms20_render(&syn, &q, &ctl, buf, 32);
+        for (i = 0; i < MS_NPARAM; i++) same &= syn.sm[i] == (float)v * (1.f / 127.f);
+    }
+    CHECK(same, "no sixteenths: every knob reaches the engine as exactly p / 127 (the sound of every saved patch unchanged)");
+    q = p; ms20_set_knob(&q, P_V2PITCH, 64 * 16 + 16);
+    CHECK(q.p[P_V2PITCH] == 65 && q.f[P_V2PITCH] == 0, "sixteen sixteenths are a step: %u and %u/16", q.p[P_V2PITCH], q.f[P_V2PITCH]);
+    ms20_set_knob(&q, P_V2PITCH, 127 * 16 + 5);
+    CHECK(q.p[P_V2PITCH] == 127 && q.f[P_V2PITCH] == 0 && ms20_knob(&q, P_V2PITCH) == MS_KNOB_MAX, "nothing past 127");
+    q.f[P_V2PITCH] = 9;
+    CHECK(ms20_knob(&q, P_V2PITCH) == MS_KNOB_MAX, "a stray sixteenth at 127 is read as 127");
+
+    p.p[P_MIX1] = 0; p.p[P_MIX2] = 127;               /* VCO 2 alone at 8', A3 */
+#define V2HZ(fine) (q = p, ms20_set_knob(&q, P_V2PITCH, 64 * 16 + (fine)), fresh(), ctl.note = 57 * 256, ctl.gate = 1, \
+                    run(&q, 1.5), pitch(buf + N(0.3), N(1.2)))
+    f0 = V2HZ(0); f1 = V2HZ(1); f5 = V2HZ(5); f16 = V2HZ(16);
+#undef V2HZ
+    CHECK(fabs(cents(f1, f0) - 2.230 * 1200 / 2032) < 0.1, "PITCH one sixteenth up: %+.3f cents (%.3f)", cents(f1, f0), 2.230 * 1200 / 2032);
+    CHECK(fabs(cents(f5, f0) - 5 * 2.230 * 1200 / 2032) < 0.1, "five sixteenths: %+.3f cents (a slow beat: %.3f Hz)", cents(f5, f0), f5 - f0);
+    CHECK(fabs(cents(f16, f0) - 2.230 * 1200 / 127) < 0.1, "sixteen: a whole step, %+.2f cents", cents(f16, f0));
+}
+
 static void test_fuzz(void)                         /* any knobs, any cables, keys and wheel: finite, bounded, and it recovers */
 {
     ms20_patch_t p;
@@ -440,7 +472,7 @@ static void test_fuzz(void)                         /* any knobs, any cables, ke
     double worst = 0, worst_vca = 0;
     fresh();
     for (r = 0; r < 400; r++) {
-        for (i = 0; i < MS_NPARAM; i++) { seed = seed * 1664525u + 1013904223u; p.p[i] = (uint8_t)(seed >> 25); }
+        for (i = 0; i < MS_NPARAM; i++) { seed = seed * 1664525u + 1013904223u; p.p[i] = (uint8_t)(seed >> 25); p.f[i] = (uint8_t)(seed >> 3 & 15u); }
         for (i = 0; i < MS_NCABLE; i++) {                       /* any jacks, either kind, loose ends, the same jack twice */
             seed = seed * 1664525u + 1013904223u; p.cable[i][0] = (uint8_t)((seed >> 8) % MS_NJACK);
             seed = seed * 1664525u + 1013904223u; p.cable[i][1] = (uint8_t)((seed >> 8) % MS_NJACK);
@@ -522,6 +554,7 @@ int main(void)
     test_triggers();
     test_panel();
     test_wiring();
+    test_fine();
     test_fuzz();
     printf("%d checks, %d failed\n", checks, fails);
     return fails != 0;

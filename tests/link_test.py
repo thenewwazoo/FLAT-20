@@ -30,7 +30,8 @@ def enums():
 E, NCABLE = enums()
 NPARAM, NSRC, NDST = E["MS_NPARAM"], E["MS_NSRC"], E["MS_NDST"]
 NJACK = NSRC + NDST - 1
-LINK_VER = 2
+LINK_VER = 3
+FINE = int(re.search(r"#define MS_FINE (\d+)", open(os.path.join(ROOT, "firmware/src/ms20.h")).read()).group(1))
 jout = lambda src: E[src]                      # MS_JACK_OUT
 jin = lambda dst: NSRC - 1 + E[dst]            # MS_JACK_IN
 SRC_NAMES = {v: k for k, v in E.items() if k.startswith("SRC_") and v < NSRC}
@@ -54,7 +55,7 @@ def plug_end(cab, c, end, e):
             if j and (k != c or m != end) and cab[k][m] == j:
                 cab[k][m] = 0
     return [tuple(x) for x in cab]
-STATE_LEN = 7 + 3 + NPARAM + 2 * NCABLE + 3 + 12 + 1
+STATE_LEN = 7 + 3 + 2 * NPARAM + 2 * NCABLE + 3 + 12 + 1
 LIVE_LEN = 14
 
 def build():
@@ -62,15 +63,16 @@ def build():
     subprocess.check_call(["cc", "-O2", "-Wall", "-Wno-unused-function", "-Wno-initializer-overrides", "-DDINGHY_HOST",
         "-DAPP_VER=\"dev\"", "-Ifirmware/hal", "-Ifirmware/src", "-Ifirmware/gen", "-o", BIN, "firmware/src/flat20.c"], cwd=ROOT)
 
-def run(name, lines, env=None):
-    """run a script; returns (messages [(ms, bytes)], stdout, wav path)"""
+def run(name, lines, env=None, fps=None):
+    """run a script; returns (messages [(ms, bytes)], stdout, wav path). fps: a film too (prefix-log.txt: the LEDs)"""
     script = os.path.join(TMP, name + ".txt")
     open(script, "w").write("\n".join(lines) + "\n")
     prefix = os.path.join(TMP, name)
     e = dict(os.environ)
     e.pop("DINGHY_SYSEX_FULL", None)
+    e.pop("DINGHY_BLOB0", None)
     e.update(env or {})
-    r = subprocess.run([BIN, prefix, script], cwd=ROOT, env=e, capture_output=True, text=True, timeout=300)
+    r = subprocess.run([BIN, prefix, script] + ([str(fps)] if fps else []), cwd=ROOT, env=e, capture_output=True, text=True, timeout=300)
     msgs = []
     for ln in r.stdout.splitlines():
         m = re.match(r"\s*(\d+) ms\s+SysEx out ((?:[0-9A-Fa-f]{2} ?)+)", ln)
@@ -81,11 +83,12 @@ def run(name, lines, env=None):
 def state(b):
     n = b[7:10]
     p = list(b[10:10 + NPARAM])
-    o = 10 + NPARAM
+    f = list(b[10 + NPARAM:10 + 2 * NPARAM])
+    o = 10 + 2 * NPARAM
     cab = [(b[o + 2 * i], b[o + 2 * i + 1]) for i in range(NCABLE)]
     o += 2 * NCABLE
     name = bytes(b[o + 3:o + 15]).split(b"\0")[0].decode()
-    return dict(counts=tuple(n), p=p, cab=cab, preset=b[o], flags=b[o + 1], oct=b[o + 2], name=name)
+    return dict(counts=tuple(n), p=p, f=f, cab=cab, preset=b[o], flags=b[o + 1], oct=b[o + 2], name=name)
 
 def live(b):
     return dict(gate=b[7], note=b[8], wheel=(b[9] << 7 | b[10]) - 127, button=b[11], lamps=b[12])
@@ -127,7 +130,7 @@ def main():
               and len(b) == (STATE_LEN if b[6] == 1 else LIVE_LEN) and all(x < 0x80 for x in b[1:-1]))
         if not ok: bad.append((t, b.hex()))
     check("1 every SysEx is well formed (header, version, type, length, 7-bit)", msgs and not bad, bad[:1])
-    check("1 LINK_VERSION 2 in every message", msgs and all(b[5] == LINK_VER for _, b in msgs), [b[5] for _, b in msgs][:1])
+    check("1 LINK_VERSION %d in every message" % LINK_VER, msgs and all(b[5] == LINK_VER for _, b in msgs), [b[5] for _, b in msgs][:1])
     check("1 STATE counts equal ms20.h (%d/%d/%d)" % (NPARAM, NSRC, NDST), S and all(s["counts"] == (NPARAM, NSRC, NDST) for _, s in S))
     # 2. boot state
     first = [s for t, s in S if t <= 50]
@@ -265,7 +268,8 @@ def main():
             ("end >= MS_NJACK (second)", cables([A, B, (5, NJACK)])),
             ("end 127", cables([A, B, (5, 127)])),
             ("wrong version (1)", cables([(3, I2)], ver=1)),
-            ("wrong version (3)", cables([(3, I2)], ver=3)),
+            ("wrong version (2)", cables([(3, I2)], ver=2)),
+            ("wrong version (4)", cables([(3, I2)], ver=4)),
             ("wrong NSRC", cables([(3, I2)], nsrc=NSRC + 1)),
             ("wrong NDST", cables([(3, I2)], ndst=NDST + 1)),
             ("one byte too short", cables([(3, I2)], cut=1)),
@@ -310,6 +314,99 @@ def main():
     w = after(S, 2000, 2900)
     check("11 echoed STATE: not claimed, cables unchanged", [x for x in unclaimed(out) if 2000 <= x < 2100] and w and all(s["cab"] == pad([A, B]) for _, s in w),
           (unclaimed(out), w and w[0][1]["cab"]))
+
+    # 12. SEL held: the knobs a sixteenth of a step a detent (FLAT BEAT on LOW PASS: CUTOFF 127, PEAK 57, MG 0)
+    def last(S, t): x = [s for tt, s in S if tt <= t]; return x[-1] if x else {}
+    def kf(s, k): return s and (s["p"][E[k]], s["f"][E[k]])
+    SEL, HOME, EDIT, SAVE = 3, 8, 6, 9
+    msgs, _, _ = run("fine", ["300 btndown %d" % SEL, "400 enc 3 5", "600 enc 3 -2", "700 enc 2 3", "750 enc 2 -1", "780 enc 4 -1",
+                              "800 btnup %d" % SEL, "1000 enc 3 1", "1200 enc 3 -40", "2000 end"], fps=20)
+    all_msgs += msgs
+    S = states(msgs)
+    check("12 SEL + KNOB 2 five detents: PEAK 57 and 5/16", kf(last(S, 550), "P_LP_PEAK") == (57, 5), kf(last(S, 550), "P_LP_PEAK"))
+    check("12 and two back: 57 and 3/16, edited", kf(last(S, 650), "P_LP_PEAK") == (57, 3) and last(S, 650)["flags"] & 2, kf(last(S, 650), "P_LP_PEAK"))
+    check("12 fine at the top: CUTOFF stays 127 (no sixteenths past it), one back is 126 and 15/16",
+          kf(last(S, 740), "P_LP_CUT") == (127, 0) and kf(last(S, 790), "P_LP_CUT") == (126, 15), (kf(last(S, 740), "P_LP_CUT"), kf(last(S, 790), "P_LP_CUT")))
+    check("12 fine at the bottom: MG stays 0", kf(last(S, 790), "P_LP_MG") == (0, 0), kf(last(S, 790), "P_LP_MG"))
+    check("12 SEL let go: a detent is two steps again and keeps the sixteenths (59 and 3/16)",
+          kf(last(S, 1100), "P_LP_PEAK") == (59, 3), kf(last(S, 1100), "P_LP_PEAK"))
+    check("12 turned all the way down coarse: 0 and 0/16", kf(last(S, 1500), "P_LP_PEAK") == (0, 0), kf(last(S, 1500), "P_LP_PEAK"))
+    log = [list(map(int, l.split())) for l in open(os.path.join(TMP, "fine-log.txt"))]
+    sel = lambda t0, t1: {l[3] >> SEL & 1 for l in log if t0 <= l[0] < t1}
+    check("12 SEL's LED lit while it is held, dark before and after", sel(350, 800) == {1} and sel(0, 300) == {0} and sel(850, 2000) == {0},
+          (sel(0, 300), sel(350, 800), sel(850, 2000)))
+    msgs, _, _ = run("coarse", ["300 enc 3 1", "400 enc 3 3", "500 enc 3 -1", "900 end"])
+    S = states(msgs)
+    want = turn(turn(turn(57, 1), 3), -1)
+    check("12 without SEL as ever: PEAK %d, no sixteenths anywhere" % want,
+          kf(last(S, 800), "P_LP_PEAK") == (want, 0) and all(not any(s["f"]) for _, s in S), kf(last(S, 800), "P_LP_PEAK"))
+    # the switches and the patch panel are not fine
+    msgs, _, _ = run("fine_sw", ["200 btn %d" % HOME, "400 btndown %d" % SEL, "500 enc 2 1", "600 enc 3 1", "700 btnup %d" % SEL,
+                                 "900 btn %d" % EDIT, "1200 btndown %d" % SEL, "1300 enc 3 1", "1400 btnup %d" % SEL,
+                                 "2000 end"], fps=20)
+    all_msgs += msgs
+    S = states(msgs)
+    check("12 SEL + a switch (VCO 1 WAVE FORM): one whole position (PULSE -> NOISE)", kf(last(S, 550), "P_V1WAVE") == (3 * 32 + 16, 0),
+          kf(last(S, 550), "P_V1WAVE"))
+    check("12 SEL + VCO 1 PW: 0 and 1/16", kf(last(S, 650), "P_V1PW") == (0, 1), kf(last(S, 650), "P_V1PW"))
+    want = plug_end([(jout("SRC_EG2_REV"), jin("DST_LP_CUT"))] + [(0, 0)] * (NCABLE - 1), 0, 0, 1)[0]
+    check("12 SEL on the patch panel: KNOB 2 moves a plug one jack, as without", last(S, 1350).get("cab", [0])[0] == want,
+          last(S, 1350).get("cab"))
+    log = [list(map(int, l.split())) for l in open(os.path.join(TMP, "fine_sw-log.txt"))]
+    check("12 SEL's LED dark on the patch panel's page", {l[3] >> SEL & 1 for l in log if 1250 <= l[0] < 1400} == {0})
+
+    # 13. MIDI: CC 16..51 a whole step (the sixteenths to 0); NRPN 1 / knob the sixteenths
+    cc = lambda t, n, v: "%d midi 0xB0 %d %d" % (t, n, v)
+    PK = E["P_LP_PEAK"]
+    msgs, _, _ = run("nrpn", ["300 btndown %d" % SEL, "350 enc 3 5", "400 btnup %d" % SEL, cc(500, 16 + PK, 64),
+                              cc(700, 99, 1), cc(710, 98, PK), cc(720, 6, 9), cc(900, 6, 40),
+                              cc(1100, 101, 0), cc(1110, 100, 0), cc(1120, 6, 2),
+                              cc(1300, 99, 1), cc(1310, 98, E["P_V1WAVE"]), cc(1320, 6, 5),
+                              cc(1500, 99, 0), cc(1510, 98, PK), cc(1520, 6, 3),
+                              cc(1700, 16 + E["P_LP_CUT"], 127), cc(1710, 99, 1), cc(1720, 98, E["P_LP_CUT"]), cc(1730, 6, 7),
+                              cc(1900, 16 + PK, 100), "2200 end"])
+    all_msgs += msgs
+    S = states(msgs)
+    check("13 CC %d after a fine turn: PEAK 64 and 0/16" % (16 + PK), kf(last(S, 600), "P_LP_PEAK") == (64, 0), kf(last(S, 600), "P_LP_PEAK"))
+    check("13 NRPN 1/%d, CC 6 9: PEAK 64 and 9/16, edited" % PK, kf(last(S, 850), "P_LP_PEAK") == (64, 9) and last(S, 850)["flags"] & 2,
+          kf(last(S, 850), "P_LP_PEAK"))
+    check("13 CC 6 past 15: 15/16", kf(last(S, 1050), "P_LP_PEAK") == (64, 15), kf(last(S, 1050), "P_LP_PEAK"))
+    check("13 an RPN (bend range: 101/100 0, CC 6 2) lets go of the NRPN", kf(last(S, 1250), "P_LP_PEAK") == (64, 15), kf(last(S, 1250), "P_LP_PEAK"))
+    check("13 NRPN on a switch (VCO 1 WAVE FORM) does nothing", kf(last(S, 1450), "P_V1WAVE") == (2 * 32 + 16, 0), kf(last(S, 1450), "P_V1WAVE"))
+    check("13 NRPN 0/knob is not ours", kf(last(S, 1650), "P_LP_PEAK") == (64, 15), kf(last(S, 1650), "P_LP_PEAK"))
+    check("13 NRPN on a knob at 127: no sixteenths past it", kf(last(S, 1850), "P_LP_CUT") == (127, 0), kf(last(S, 1850), "P_LP_CUT"))
+    check("13 CC 16..51 as ever: 100 and 0/16", kf(last(S, 2100), "P_LP_PEAK") == (100, 0), kf(last(S, 2100), "P_LP_PEAK"))
+
+    # 14. every factory preset is whole steps; a saved bank from before (format 3, or none) loads as it was saved
+    msgs, _, _ = run("factory", ["%d midi 0xC0 %d 0" % (200 + 100 * i, i) for i in range(26)] + ["3000 end"])
+    S = states(msgs)
+    names = {s["name"] for _, s in S}
+    check("14 all 26 factory presets: no sixteenths", len(names) == 26 and all(not any(s["f"]) for _, s in S), (len(names), [s["name"] for _, s in S if any(s["f"])]))
+    init = [s for _, s in S if s["name"] == "INIT"][0]
+    import struct
+    def old_patch(p, cab, name): return bytes(p) + bytes(j for c in cab for j in c) + name.encode().ljust(12, b"\0")
+    mine = [(i * 7 + 3) % 128 for i in range(NPARAM)]
+    blank = lambda i: old_patch(init["p"], [(0, 0)] * NCABLE, "INIT %02d" % (i + 1))
+    def bank(slot1, cab1, jacks):
+        cabs = cab1 if jacks else [(E["SRC_EG2_REV"], E["DST_LP_CUT"]), (E["SRC_WHITE"], E["DST_SH_IN"])] + [(0, 0)] * (NCABLE - 2)
+        return b"".join(old_patch(slot1, cabs, "OLD ONE") if i == 1 else blank(i) for i in range(26))
+    cab1 = [(jout("SRC_EG2_REV"), jin("DST_LP_CUT")), (jout("SRC_WHITE"), jin("DST_SH_IN"))] + [(0, 0)] * (NCABLE - 2)
+    for nm, blob in [("format 3", struct.pack("<I", 3) + bank(mine, cab1, True)), ("headerless (before format 3)", bank(mine, cab1, False))]:
+        path = os.path.join(TMP, "blob0.bin")
+        open(path, "wb").write(blob)
+        msgs, out, _ = run("old", ["300 midi 0xC0 2 0", "600 midi 0xC0 1 0", "700 btndown %d" % SEL, "800 enc 3 3", "900 btnup %d" % SEL,
+                                   "1000 btn %d" % SAVE, "4500 end"], {"DINGHY_BLOB0": path})
+        S = states(msgs)
+        s0 = last(S, 250)
+        check("14 %s bank: preset 1 as saved (its knobs, every f 0, cables, name)" % nm,
+              s0 and s0["p"] == mine and not any(s0["f"]) and s0["cab"] == cab1 and s0["name"] == "OLD ONE", s0 and (s0["p"], s0["f"], s0["cab"], s0["name"]))
+        check("14 %s bank: an INIT placeholder in slot 3 takes DA FUNK" % nm, last(S, 550).get("name") == "DA FUNK", last(S, 550).get("name"))
+        check("14 %s bank: saved again as format 4 (4 + 26 x 100 bytes)" % nm, "blob 0 saved (%d B)" % (4 + 26 * (64 + NPARAM)) in out,
+              [l for l in out.splitlines() if "saved" in l])
+        msgs, _, _ = run("old2", ["500 end"], {"DINGHY_BLOB0": path})
+        s1 = last(states(msgs), 250)
+        check("14 %s bank, saved and read again: the fine turn kept (PEAK %d and 3/16), the rest as it was" % (nm, mine[PK]),
+              s1 and s1["p"] == mine and s1["f"][PK] == 3 and sum(s1["f"]) == 3 and s1["cab"] == cab1, s1 and (s1["p"], s1["f"]))
 
     shutil.rmtree(TMP, ignore_errors=True)
     print("%d checks, %d failed" % (checks, fails))

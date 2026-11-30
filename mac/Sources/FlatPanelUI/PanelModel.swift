@@ -150,7 +150,7 @@ public final class PanelModel {
     func target(_ s: PatchState) -> [Double] {
         Param.allCases.map { p in
             if case .rotary = Layout.kind(p) { return Double(s.position(p)) / 3 }
-            return Double(s[p]) / 127
+            return s.knob(p)
         }
     }
 

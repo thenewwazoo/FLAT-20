@@ -8,7 +8,8 @@
  *   build/host/flat20 build/host/flat20        (-> build/host/flat20.wav, build/host/flat20-<ms>.ppm)
  *   build/host/flat20 OUT script.txt [FPS]    (your own script; with FPS: OUT-NNNNN.ppm, a frame every 1/FPS s:
  *                                             a film of your firmware, e.g. ffmpeg -r 30 -i OUT-%05d.ppm ...)
- *   tests/run_host.sh [script] does it all (BOARD=smk37: the SMK-37 build); DINGHY_PERF=1: instructions per sample
+ *   tests/run_host.sh [script] does it all (BOARD=smk37: the SMK-37 build); DINGHY_PERF=1: instructions per sample;
+ *   DINGHY_BLOB0=file: blob 0 (FLAT-20's bank) read from that file at boot and written to it on a save
  *
  * Change SCRIPT below to try your own app. */
 #include <stdint.h>
@@ -120,7 +121,20 @@ static int host_save(uint8_t *a, uint32_t max, const void *p, uint32_t n, const 
     a[0] = 1; a[1] = (uint8_t)n; a[2] = (uint8_t)(n >> 8); a[3] = (uint8_t)(n >> 16);
     memcpy(a + 4, p, n);
     printf("%6u ms  %s %u saved (%u B)\n", fm1_ms, what, i, n);
+    if (a == host_blob[0] && getenv("DINGHY_BLOB0")) {   /* blob 0 kept in a file: what a save leaves for the next run */
+        FILE *f = fopen(getenv("DINGHY_BLOB0"), "wb");
+        if (f) { fwrite(p, 1, n, f); fclose(f); }
+    }
     return 0;
+}
+static void host_blob0_read(void)               /* DINGHY_BLOB0=file: blob 0 at boot is that file's bytes (no file: none) */
+{
+    FILE *f = getenv("DINGHY_BLOB0") ? fopen(getenv("DINGHY_BLOB0"), "rb") : 0;
+    size_t n;
+    if (!f) return;
+    n = fread(host_blob[0] + 4, 1, SECTOR_MAX, f);
+    fclose(f);
+    host_blob[0][0] = n ? 1 : 0; host_blob[0][1] = (uint8_t)n; host_blob[0][2] = (uint8_t)(n >> 8); host_blob[0][3] = (uint8_t)(n >> 16);
 }
 static int settings_load(void *p, uint32_t n) { return host_load(host_set, SECTOR_MAX, p, n); }
 static int settings_save(const void *p, uint32_t n) { return host_save(host_set, SECTOR_MAX, p, n, "settings", 0); }
@@ -162,7 +176,7 @@ static void app_main(void);
  * ID turned N detents, + = clockwise), "T btndown ID" / "T btnup ID" (a button held, let go), "T end" */
 typedef struct { uint32_t t, keys; int btn; uint8_t st, d1, d2; int8_t enc, encn; uint8_t smk, sa; uint16_t sb; uint8_t src; uint16_t sx; } host_ev_t;
 /* "T sysex F0 .. F7": a SysEx from the computer (USB), as platform.c hands it to the app (APP_SYSEX) */
-static uint8_t host_sx[256][96];
+static uint8_t host_sx[256][128];             /* (a STATE echoed back is 114 bytes) */
 static uint8_t host_sx_n[256];
 static uint32_t host_nsx;
 /* SMK-37 builds (BOARD_SMK37) also: "T vel V" (the velocity of the keys pressed from now), "T pad P V" (hardware pad
@@ -192,7 +206,7 @@ static void read_script(const char *path)
 {
     static host_ev_t ev[65536];
     unsigned bpm = 0, nclk = 0;
-    char line[256], what[16];
+    char line[512], what[16];
     FILE *f = fopen(path, "r");
     uint32_t n = 0, i;
     if (!f) { perror(path); exit(1); }
@@ -423,6 +437,7 @@ int main(int argc, char **argv)
     if (argc > 2) read_script(argv[2]);
     if (argc > 3) frame_fps = (uint32_t)atoi(argv[3]);
     host_sysex_full = getenv("DINGHY_SYSEX_FULL") != 0;
+    host_blob0_read();
     perf_open();
     app_main();
     return 0;

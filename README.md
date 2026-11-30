@@ -44,7 +44,7 @@ Key MS-20 behaviors that are faithfully modeled:
 
 ### Unit tests (`tests/ms20_test.c`)
 
-87 host-side checks covering:
+94 host-side checks covering:
 - Pitch accuracy within 1.5 cents across the keyboard at 8', and within the adjustment procedure's ±10 cents at the other `SCALE` settings
 - The power-on state: `KBD CV OUT` at 0 V, VCOs standing at 8' and creeping at 32'
 - Linear Hz/V CV input scaling
@@ -55,6 +55,7 @@ Key MS-20 behaviors that are faithfully modeled:
 - Envelope voltages and RC time constants
 - Trigger inputs, track-and-hold, modulation VCA, and ESP F-to-V converter
 - 400 randomized patches checked for NaNs, infinities, and out-of-bounds samples
+- Fine adjustment: a knob without sixteenths reaches the engine exactly as before; one sixteenth of `PITCH` is 1.32 cents
 
 ### Reference recordings
 
@@ -87,6 +88,7 @@ All 16 factory presets were triggered over USB MIDI on a real FM-1, recorded ove
 | --- | --- |
 | `SELECT` | Switch parameter page: VCO 1, VCO 2, MIXER / FM, HIGH PASS, LOW PASS, MG / EG 1, EG 2, MORE, EXT SIGNAL PROC, PATCH PANEL |
 | `KNOB 1`–`4` | Adjust the four parameters on the current page (0.0 to 10.0, matching the MS-20 panel) |
+| `SEL` (hold) | Fine adjustment: while `SEL` is held (its light on), each `KNOB` detent moves a knob a sixteenth of a step (`PITCH`: 1.3 cents, for a slow-beating detune) and the value shows two decimals. The four-way switches and the `PATCH PANEL` page are not affected |
 | `HOME`, `FX`, `ENV`, `LFO`, `EDIT` | Jump directly to VCOs, filters, envelopes, MG, or patch panel / ESP (press again to cycle within the group) |
 | `PATCH PANEL` page | `KNOB 1`: cable slot (1–8); `KNOB 2`: source jack; `KNOB 3`: destination jack; `KNOB 4`: turn left to unplug. Plugging into an input breaks its normalled internal connection, just like on the hardware. |
 | `ALGORITHM` | Mod wheel (-5 V to +5 V, shown at the bottom right of the screen) |
@@ -94,7 +96,7 @@ All 16 factory presets were triggered over USB MIDI on a real FM-1, recorded ove
 | `PLAY` | Hold (latches the current key) |
 | `PRESETS`, `SAVE` | Select one of 26 presets; `SAVE` writes to flash once audio goes silent |
 | `OCT-`, `OCT+` | Shift keyboard octave |
-| MIDI IN (USB & TRS) | Notes (MIDI 48 = lowest C), pitch bend (±2 semitones), CC 1 = upper half of wheel, CC 2 = full wheel (64 = center), CC 64 = momentary switch, CC 16–51 = all panel knobs in `ms20.h` order, Program Change = preset select |
+| MIDI IN (USB & TRS) | Notes (MIDI 48 = lowest C), pitch bend (±2 semitones), CC 1 = upper half of wheel, CC 2 = full wheel (64 = center), CC 64 = momentary switch, CC 16–51 = all panel knobs in `ms20.h` order (a whole step; clears the sixteenths), NRPN 1 / knob = a knob's sixteenths (CC 99 = 1, CC 98 = the knob's number in `ms20.h` order, then CC 6 = 0–15, added to the value CC 16–51 set; CC 38 stays a knob, so there is no Data Entry LSB; an RPN select ends it), Program Change = preset select |
 
 ### The screen
 

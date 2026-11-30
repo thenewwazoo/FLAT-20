@@ -5,12 +5,14 @@
  *   SELECT                 parameter page (VCO 1, VCO 2, MIXER/FM, HIGH PASS, LOW PASS, MG/EG 1, EG 2, MORE, ESP, PATCH PANEL)
  *   ALGORITHM              mod wheel (-5..+5 V, stays where left)
  *   KNOB 1..4              current page parameters (PATCH PANEL: slot, source, dest, turn left to unplug)
+ *   SEL (held)             KNOB 1..4 fine: a sixteenth of a step a detent (not the switches, not the patch panel)
  *   HOME/FX/ENV/LFO/EDIT   jump to VCOs, filters, envelopes, MG, or patch panel/ESP
  *   PRESETS / SAVE         select/save one of 26 presets
  *   REC                    momentary switch (shorts to ground while held)
  *   PLAY                   key hold
  *   OCT- / OCT+            octave shift (MS-20 keyboard is C3..C6 at 8')
- *   MIDI IN                notes, pitch bend (±2), CC 1 = wheel upper half, CC 2 = full wheel (64 = center), CC 16..51 = knobs
+ *   MIDI IN                notes, pitch bend (±2), CC 1 = wheel upper half, CC 2 = full wheel (64 = center), CC 16..51 = knobs,
+ *                          NRPN 1 / knob (CC 99 1, CC 98 0..35, CC 6 0..15) = a knob's sixteenths past its CC value
  *
  * High-note priority, single-trigger. Main loop is integer-only; float is restricted to the audio ISR. */
 #if BOARD_SMK37
@@ -259,9 +261,18 @@ static const ms20_patch_t FACTORY[NPRESET] = {
 static ms20_patch_t bank[NPRESET];
 static struct { uint8_t oct, preset; } set = {0, 1};
 
-/* Bank in flash (blob 0): format version followed by NPRESET patches. Format 3 = 26 presets, jack-pair cables. */
-#define BANK_FORMAT 3u
-static struct { uint32_t format; ms20_patch_t bank[NPRESET]; } store;
+/* Bank in flash (blob 0): format version followed by NPRESET patches. Format 3 = 26 presets, jack-pair cables;
+ * format 4 = and the knobs' sixteenths (ms20_patch_t.f). Format 3 and the headerless bank before it still load, f 0:
+ * every knob where it was saved. */
+#define BANK_FORMAT 4u
+typedef struct { uint8_t p[MS_NPARAM], cable[MS_NCABLE][2]; char name[12]; } patch3_t;   /* a patch, format 3 and before */
+_Static_assert(sizeof(patch3_t) == 64u && __builtin_offsetof(ms20_patch_t, f) == sizeof(patch3_t), "f follows the old patch");
+static union {
+    struct { uint32_t format; ms20_patch_t bank[NPRESET]; } v4;
+    struct { uint32_t format; patch3_t bank[NPRESET]; } v3;
+    patch3_t v2[NPRESET];                       /* (before format 3: no header, cables as source and destination) */
+} store;
+_Static_assert(sizeof store <= SECTOR_MAX, "the bank fits its blob");
 /* a saved bank's slot that still holds an empty placeholder ("INIT nn", INIT's knobs, no cables) takes the factory
  * preset that has since been put there (FLAT ALEX went into 16 so); a slot anyone changed and saved stays as it is */
 static void bank_fill(void)
@@ -270,34 +281,44 @@ static void bank_fill(void)
     uint32_t i;
     for (i = 1; i < NPRESET; i++)
         if (!memcmp(bank[i].name, "INIT ", 5) && !memcmp(bank[i].p, FACTORY[0].p, sizeof bank[i].p) &&
+            !memcmp(bank[i].f, FACTORY[0].f, sizeof bank[i].f) &&
             !memcmp(bank[i].cable, none, sizeof none) && memcmp(bank[i].name, FACTORY[i].name, sizeof bank[i].name))
             memcpy(&bank[i], &FACTORY[i], sizeof bank[i]);
+}
+static void bank_old(const patch3_t *o)        /* a bank from before format 4: each knob where it was, f 0 */
+{
+    uint32_t i;
+    memset(bank, 0, sizeof bank);
+    for (i = 0; i < NPRESET; i++)
+        memcpy(&bank[i], &o[i], sizeof o[i]);
 }
 static int bank_load(void)
 {
     uint32_t i, c;
-    if (!blob_load(0, &store, sizeof store) && store.format == BANK_FORMAT) {
-        memcpy(bank, store.bank, sizeof bank);
-        bank_fill();
-        return 0;
-    }
-    if (blob_load(0, bank, sizeof bank))
+    if (!blob_load(0, &store.v4, sizeof store.v4) && store.v4.format == BANK_FORMAT) {
+        memcpy(bank, store.v4.bank, sizeof bank);
+    } else if (!blob_load(0, &store.v3, sizeof store.v3) && store.v3.format == 3u) {
+        bank_old(store.v3.bank);
+    } else if (!blob_load(0, store.v2, sizeof store.v2)) {
+        bank_old(store.v2);
+        for (i = 0; i < NPRESET; i++)
+            for (c = 0; c < MS_NCABLE; c++) {
+                uint32_t s0 = bank[i].cable[c][0], d0 = bank[i].cable[c][1];
+                int ok = s0 && s0 < MS_NSRC && d0 && d0 < MS_NDST;
+                bank[i].cable[c][0] = ok ? MS_JACK_OUT(s0) : 0u;
+                bank[i].cable[c][1] = ok ? MS_JACK_IN(d0) : 0u;
+            }
+    } else {
         return -1;
-    for (i = 0; i < NPRESET; i++)
-        for (c = 0; c < MS_NCABLE; c++) {
-            uint32_t s0 = bank[i].cable[c][0], d0 = bank[i].cable[c][1];
-            int ok = s0 && s0 < MS_NSRC && d0 && d0 < MS_NDST;
-            bank[i].cable[c][0] = ok ? MS_JACK_OUT(s0) : 0u;
-            bank[i].cable[c][1] = ok ? MS_JACK_IN(d0) : 0u;
-        }
+    }
     bank_fill();
     return 0;
 }
 static void bank_save(void)
 {
-    store.format = BANK_FORMAT;
-    memcpy(store.bank, bank, sizeof bank);
-    blob_save(0, &store, sizeof store);
+    store.v4.format = BANK_FORMAT;
+    memcpy(store.v4.bank, bank, sizeof bank);
+    blob_save(0, &store.v4, sizeof store.v4);
 }
 
 static void load_preset(uint32_t i)
@@ -395,23 +416,27 @@ static char *put_u(char *p, uint32_t v)
 
 static void value_text(uint32_t pi, char *b)
 {
-    uint32_t v = patch.p[pi];
+    uint32_t v = patch.p[pi], fine = patch.f[pi] != 0u, a;
+    int32_t x;
     const pinfo_t *f = &PINFO[pi];
     if (f->kind == K_ENUM) {
         *put_s(b, f->names[(v >> 5) & 3u]) = 0;
-    } else if (f->kind == K_BI) {
-        int32_t x = ((int32_t)v - 64) * 50 / 63;         /* -5.0 .. +5.0 */
-        uint32_t a = (uint32_t)(x < 0 ? -x : x);
-        *b++ = x < 0 ? '-' : '+';
-        b = put_u(b, a / 10u);
-        *b++ = '.';
-        *put_u(b, a % 10u) = 0;
-    } else {
-        uint32_t x = (v * 100u + 63u) / 127u;            /* 0.0 .. 10.0 */
-        b = put_u(b, x / 10u);
-        *b++ = '.';
-        *put_u(b, x % 10u) = 0;
+        return;
     }
+    if (f->kind == K_BI) {                               /* -5.0 .. +5.0; turned fine: -5.00 .. +5.00 */
+        x = fine ? ((int32_t)ms20_knob(&patch, pi) - 64 * (int32_t)MS_FINE) * 500 / (63 * (int32_t)MS_FINE)
+                 : ((int32_t)v - 64) * 50 / 63;
+        if (x < -500) x = -500;                          /* (0 is a little past -5: the scale's centre is 64) */
+        *b++ = x < 0 ? '-' : '+';
+        if (x < 0) x = -x;
+    } else {                                             /* 0.0 .. 10.0; 0.00 .. 10.00 */
+        x = fine ? (int32_t)((ms20_knob(&patch, pi) * 1000u + MS_KNOB_MAX / 2u) / MS_KNOB_MAX) : (int32_t)((v * 100u + 63u) / 127u);
+    }
+    a = fine ? 100u : 10u;
+    b = put_u(b, (uint32_t)x / a);
+    *b++ = '.';
+    if (fine) *b++ = (char)('0' + (uint32_t)x / 10u % 10u);
+    *put_u(b, (uint32_t)x % 10u) = 0;
 }
 
 /* -- drawing: positions in 1/16 pixel ("q"), a pixel's coverage out of 16 (4 x 4 samples) */
@@ -658,7 +683,7 @@ static void draw_knob(uint32_t pi, int32_t cx, int32_t cy)
             polar(qx, qy, 25 * 16, -150, &x0, &y0); mark(M_SAW, x0 - 16, y0);
             polar(qx, qy, 25 * 16, 150, &x0, &y0); mark(M_RAMP, x0 + 16, y0);
         }
-        a = -150 + (v * 300 + 63) / 127;
+        a = -150 + ((int32_t)ms20_knob(&patch, pi) * 300 + 63 * (int32_t)MS_FINE) / (int32_t)MS_KNOB_MAX;
     }
     cv_img(cx - KNOB_C, cy - KNOB_C, KNOB_N, KNOB_N, KNOB_PX);
     polar(qx, qy, 3 * 16, a, &x0, &y0);
@@ -1072,6 +1097,19 @@ static void draw_status(uint32_t lamps, uint32_t pct)
 /* ---- MIDI in */
 static uint32_t idle_ok, edited, midi_edit;
 
+/* CC 16..51 set a knob's step (its sixteenths to 0), as ever. The sixteenths: NRPN 1 / knob (CC 99 = 1, CC 98 = the
+ * knob in ms20.h's order, then CC 6 = 0..15; CC 38, data entry's LSB, is E1 DELAY's CC). An RPN (CC 101 / 100: a
+ * host setting the bend range with CC 6) or NRPN 127 / 127 lets go of it. */
+static uint32_t nrpn = 0x3FFFu;                 /* CC 99 << 7 | CC 98 */
+static void midi_fine(uint32_t v)
+{
+    uint32_t i = nrpn & 127u;
+    if (nrpn >> 7 != 1u || i >= MS_NPARAM || PINFO[i].kind == K_ENUM)
+        return;
+    ms20_set_knob(&patch, i, (int32_t)(patch.p[i] * MS_FINE + (v < MS_FINE ? v : MS_FINE - 1u)));
+    patch_commit();
+    midi_edit = (midi_edit & 0x100u) | 1u;
+}
 static void midi_in(void)
 {
     uint8_t st, d1, d2;
@@ -1088,7 +1126,16 @@ static void midi_in(void)
             if (d1 == 1u) { ctl.wheel = d2; midi_edit |= 0x100u; }
             else if (d1 == 2u) { ctl.wheel = ((int32_t)d2 - 64) * 2; midi_edit |= 0x100u; }   /* CC 2: the whole wheel, 64 = 0 V */
             else if (d1 == 64u) ctl.button = d2 >= 64u;
-            else if (d1 >= 16u && d1 < 16u + MS_NPARAM) { patch.p[d1 - 16u] = d2 & 127u; patch_commit(); midi_edit = (midi_edit & 0x100u) | 1u; }
+            else if (d1 >= 16u && d1 < 16u + MS_NPARAM) {
+                patch.p[d1 - 16u] = d2 & 127u;
+                patch.f[d1 - 16u] = 0;
+                patch_commit();
+                midi_edit = (midi_edit & 0x100u) | 1u;
+            }
+            else if (d1 == 99u) nrpn = (nrpn & 127u) | (uint32_t)d2 << 7;
+            else if (d1 == 98u) nrpn = (nrpn & ~127u) | d2;
+            else if (d1 == 101u || d1 == 100u) nrpn = 0x3FFFu;
+            else if (d1 == 6u) midi_fine(d2);
             else if (d1 == 123u) { nheld = 0; hold_on = 0; notes_update(); }
         } else if (ty == 0xC0u && d1 < NPRESET) {
             midi_edit = (midi_edit & 0x100u) | (2u + d1);   /* a program change: the preset */
@@ -1112,18 +1159,18 @@ static void app_idle(void)
         midi_in();
 }
 
-static void turn(uint32_t pi, int32_t e)        /* a knob: e detents */
+static void turn(uint32_t pi, int32_t e, int fine)   /* a knob: e detents; fine (SEL held): a sixteenth of a step each */
 {
     int32_t v = patch.p[pi];
     if (PINFO[pi].kind == K_ENUM) {
         v = (v >> 5) + e;
         v = v < 0 ? 0 : v > 3 ? 3 : v;
-        v = W(v);
-    } else {
-        v += e * (e > 2 || e < -2 ? 4 : 2);     /* a fast turn goes further */
-        v = v < 0 ? 0 : v > 127 ? 127 : v;
+        patch.p[pi] = (uint8_t)W(v);
+    } else {                                    /* a fast turn goes further; a coarse one keeps the sixteenths */
+        if (!fine)
+            e *= (e > 2 || e < -2 ? 4 : 2) * (int32_t)MS_FINE;
+        ms20_set_knob(&patch, pi, (int32_t)ms20_knob(&patch, pi) + e);
     }
-    patch.p[pi] = (uint8_t)v;
     patch_commit();
 }
 
@@ -1222,7 +1269,7 @@ static void app_main(void)
     wheel0 = ctl.wheel;
 
     for (;;) {
-        uint32_t keys, down, up, rel, b;
+        uint32_t keys, down, up, rel, b, fine;
         int32_t oct = (int8_t)set.oct, e;
         uint32_t base = (uint32_t)((int32_t)KEY0 + 12 * oct);
         platform_poll();
@@ -1280,11 +1327,12 @@ static void app_main(void)
             ctl.wheel = wv < -127 ? -127 : wv > 127 ? 127 : wv;
             redraw |= 8u;
         }
+        fine = (fm1_in.buttons >> BTN_SEL & 1u) && page != PG_PATCH;   /* SEL held: the knobs fine (its lamp lit) */
         for (k = 0; k < 4u; k++) {
             if ((e = fm1_enc_take(ENC_KNOB1 + k)) == 0)
                 continue;
             if (page != PG_PATCH) {
-                turn(PAGE[page].p[k], e);
+                turn(PAGE[page].p[k], e, (int)fine);
                 flash = 0;                      /* (on with the work: the name gives way to the graph) */
                 edited = 1;
                 redraw |= 0x100u << k;        /* (just that knob's column) */
@@ -1327,6 +1375,7 @@ static void app_main(void)
         fm1_led_key(BTN_PLAY, hold_on);
         fm1_led_key(BTN_REC, ctl.button);
         fm1_led_key(BTN_SAVE, edited);
+        fm1_led_key(BTN_SEL, (int)fine);
 
         link_service(fm1_ms);
         syn.scope_src[1] = page == PG_PATCH ? 0u : SCOPE[page].src[1];

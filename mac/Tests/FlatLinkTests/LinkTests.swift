@@ -39,6 +39,21 @@ func fixtureMessages() throws -> [(ms: Int, bytes: [UInt8])] {
     #expect(Set(sh.cables.compactMap { $0 }) == [Cable(source: .white, destination: .shIn), Cable(source: .mgRect, destination: .shClock), Cable(source: .sh, destination: .total)])
 }
 
+@MainActor @Test func fineTurnArrivesWithItsSixteenths() throws {
+    let states = try fixtureMessages().compactMap { m -> PatchState? in
+        if case .state(let s) = try? LinkDecoder.decode(m.bytes) { return s } else { return nil }
+    }
+    let sh = try #require(states.first { $0.name == "S&H RANDOM" })
+    #expect(sh.fine.allSatisfy { $0 == 0 } && sh[.lpPeak] == 76)          // a factory preset: whole steps
+    let f = try #require(states.last)
+    #expect(f[.lpPeak] == 76 && f.fine[Param.lpPeak.rawValue] == 5 && f.edited)   // SEL held, KNOB 2 five detents
+    #expect(abs(f.knob(.lpPeak) - (76 + 5.0 / 16) / 127) < 1e-12)
+    #expect(f.fine.enumerated().allSatisfy { $0.offset == Param.lpPeak.rawValue || $0.element == 0 })
+    let m = PanelModel(); m.animates = false
+    m.receive(try #require(try fixtureMessages().last { $0.bytes[6] == LinkFormat.state }).bytes, from: "x")
+    #expect(abs(m.shown[Param.lpPeak.rawValue] - (76 + 5.0 / 16) / 127) < 1e-12)
+}
+
 @Test func liveFollowsTheKey() throws {
     let lives = try fixtureMessages().compactMap { m -> LiveState? in
         if case .live(let l) = try? LinkDecoder.decode(m.bytes) { return l } else { return nil }

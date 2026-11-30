@@ -37,6 +37,8 @@ def main():
          "    /// STATE's flag: this firmware takes CABLES",
          "    public static let takesCables: UInt8 = %s" % define(l, "LINK_TAKES_CABLES"),
          "    public static let cables = %s" % ncable,
+         "    /// a knob's steps between two of its 0...127 (STATE's f[]: 0 ..< fine)",
+         "    public static let fine = %s" % define(h, "MS_FINE"),
          "}", "",
          "/// the FM-1's knobs and switches, in the firmware's order (ms20.h, P_*)",
          "public enum Param: Int, CaseIterable, Sendable {"]

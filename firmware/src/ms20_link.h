@@ -5,7 +5,8 @@
  *
  *   F0 7D 46 32 30 VER TYPE ... F7          (7D: non-commercial SysEx ID; "F20"; VER: LINK_VERSION)
  *
- *   TYPE 1, STATE   NPARAM NSRC NDST  p[NPARAM]  (jack jack) x NCABLE  preset flags octave+3  name[12]
+ *   TYPE 1, STATE   NPARAM NSRC NDST  p[NPARAM]  f[NPARAM]  (jack jack) x NCABLE  preset flags octave+3  name[12]
+ *                   p: knobs 0..127; f: each knob's sixteenths past p (0..15, ms20_patch_t.f; SEL held, NRPN).
  *                   jack IDs: 0 = unconnected, 1..NSRC-1 = outputs (SRC_*), NSRC..NJACK-1 = inputs (NSRC-1 + DST_*).
  *                   One zero end = dummy plug; both zero = empty slot.
  *                   flags: bit 0 = HOLD active, bit 1 = patch modified, bit 2 = firmware accepts CABLES.
@@ -17,20 +18,20 @@
  *                   Full patch panel state. Accepted only if all jack IDs are valid, no jack is used twice,
  *                   and no cable connects a jack to itself. Firmware responds with a STATE message.
  *
- * All payload bytes are 7-bit clean (knobs 0..127, ASCII name). NPARAM/NSRC/NDST let the host
+ * All payload bytes are 7-bit clean (knobs 0..127 and 0..15, ASCII name). NPARAM/NSRC/NDST let the host
  * detect schema mismatches. Bump LINK_VERSION on wire format changes. */
 #ifndef MS20_LINK_H
 #define MS20_LINK_H
 #include <stdint.h>
 #include "ms20.h"
 
-#define LINK_VERSION 2u                             /* v2: cables connect any two jacks (MS_JACK_*) */
+#define LINK_VERSION 3u                             /* v2: cables connect any two jacks (MS_JACK_*); v3: STATE has f[] */
 #define LINK_STATE 1u
 #define LINK_LIVE 2u
 #define LINK_CABLES 3u
 #define LINK_CABLES_LEN (7u + 2u + 2u * MS_NCABLE + 1u)
 #define LINK_TAKES_CABLES 4u    /* (STATE's flag) */
-#define LINK_STATE_LEN (7u + 3u + MS_NPARAM + 2u * MS_NCABLE + 3u + 12u + 1u)
+#define LINK_STATE_LEN (7u + 3u + 2u * MS_NPARAM + 2u * MS_NCABLE + 3u + 12u + 1u)
 #define LINK_LIVE_LEN (7u + 6u + 1u)
 #define LINK_MAX LINK_STATE_LEN
 /* If a host echoes SysEx back to the FM-1, it hits ota.c's frame decoder, which expects
@@ -64,6 +65,8 @@ static uint32_t link_state(uint8_t *o, const ms20_patch_t *p, const link_meta_t 
     o[n++] = (uint8_t)MS_NDST;
     for (i = 0; i < MS_NPARAM; i++)
         o[n++] = p->p[i] & 0x7Fu;
+    for (i = 0; i < MS_NPARAM; i++)
+        o[n++] = (uint8_t)(ms20_knob(p, i) % MS_FINE);
     for (i = 0; i < MS_NCABLE; i++) {
         uint32_t a = p->cable[i][0], b = p->cable[i][1];
         o[n++] = (uint8_t)(a < MS_NJACK && b < MS_NJACK ? a : 0u);

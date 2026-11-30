@@ -27,7 +27,8 @@
 #define MS_NCABLE 8u
 #define MS_VFS 2.5f                                 /* the volts at SIGNAL OUT that are +-1 in ms20_render's output */
 
-/* ---- the patch: every value 0..127 (a knob's 0 .. 10; a four-way switch's position in the upper two bits) */
+/* ---- the patch: every value 0..127 (a knob's 0 .. 10; a four-way switch's position in the upper two bits), and for a
+ * knob, f: sixteenths of a step past it (a pot turns smoothly; SEL held, flat20.c). A knob is p + f / 16, 0 .. 127 */
 enum {
     P_V1WAVE, P_V1PW, P_V1SCALE, P_PORTA,           /* VCO 1: TRI SAW PULSE NOISE; pulse width; 32' 16' 8' 4'; portamento */
     P_V2WAVE, P_V2PITCH, P_V2SCALE, P_TUNE,         /* VCO 2: SAW SQR PULSE RING; pitch; 16' 8' 4' 2'; master tune */
@@ -62,7 +63,23 @@ typedef struct {
     uint8_t p[MS_NPARAM];
     uint8_t cable[MS_NCABLE][2];                    /* jack pairs (MS_JACK_*); {0,0} = empty, one 0 = dummy plug */
     char name[12];
-} ms20_patch_t;                                     /* 64 bytes */
+    uint8_t f[MS_NPARAM];                           /* 0 .. MS_FINE - 1; 0 at 127 and on a switch (last: the 64 bytes
+                                                       before it are the patch as it was before f) */
+} ms20_patch_t;                                     /* 100 bytes */
+#define MS_FINE 16u
+#define MS_KNOB_MAX (127u * MS_FINE)
+/* a knob in sixteenths of a step, 0 .. MS_KNOB_MAX; and the other way, clamped */
+static inline uint32_t ms20_knob(const ms20_patch_t *pt, uint32_t i)
+{
+    uint32_t v = (uint32_t)pt->p[i] * MS_FINE + (pt->f[i] & (MS_FINE - 1u));
+    return v > MS_KNOB_MAX ? MS_KNOB_MAX : v;
+}
+static inline void ms20_set_knob(ms20_patch_t *pt, uint32_t i, int32_t v)
+{
+    v = v < 0 ? 0 : v > (int32_t)MS_KNOB_MAX ? (int32_t)MS_KNOB_MAX : v;
+    pt->p[i] = (uint8_t)((uint32_t)v / MS_FINE);
+    pt->f[i] = (uint8_t)((uint32_t)v % MS_FINE);
+}
 
 typedef struct {                                    /* what the player does (the main loop writes, the engine reads) */
     volatile int32_t note;                          /* MIDI note * 256 (with the bend); 48 = the keyboard's lowest C, 1 V */
@@ -430,7 +447,7 @@ static void ms20_render(ms20_t *s, const ms20_patch_t *pt, const ms20_ctl_t *ctl
     if (kbd > 1.f)
         kbd = 1.f;
     for (i = 0; i < MS_NPARAM; i++) {
-        float want = (float)pt->p[i] * (1.f / 127.f);
+        float want = (float)ms20_knob(pt, i) * (1.f / (float)MS_KNOB_MAX);   /* (f 0: exactly p / 127, as ever) */
         sm[i] = s->ok ? sm[i] + (want - sm[i]) * kbd : want;
     }
 

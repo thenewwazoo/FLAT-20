@@ -39,6 +39,8 @@ public struct Cable: Equatable, Hashable, Sendable {
 public struct PatchState: Equatable, Sendable {
     /// 0...127 per Param, in Param enum order.
     public var values: [UInt8]
+    /// each knob's sixteenths past its value (0 ..< LinkFormat.fine; SEL held on the FM-1, or NRPN)
+    public var fine: [UInt8]
     /// up to LinkFormat.cables slots; nil = the slot is empty
     public var cables: [Cable?]
     public var preset: Int
@@ -49,14 +51,21 @@ public struct PatchState: Equatable, Sendable {
     /// the firmware takes CABLES from the computer (older firmware: a panel only shows)
     public var takesCables: Bool
 
-    public init(values: [UInt8], cables: [Cable?], preset: Int, name: String, hold: Bool, edited: Bool, octave: Int, takesCables: Bool = false) {
-        self.values = values; self.cables = cables; self.preset = preset; self.name = name
+    public init(values: [UInt8], fine: [UInt8]? = nil, cables: [Cable?], preset: Int, name: String, hold: Bool, edited: Bool, octave: Int,
+                takesCables: Bool = false) {
+        self.values = values; self.fine = fine ?? Array(repeating: 0, count: values.count); self.cables = cables
+        self.preset = preset; self.name = name
         self.hold = hold; self.edited = edited; self.octave = octave; self.takesCables = takesCables
     }
 
     public subscript(_ p: Param) -> UInt8 { values[p.rawValue] }
+    /// a knob with its sixteenths: 0...1
+    public func knob(_ p: Param) -> Double {
+        let i = p.rawValue, f = i < fine.count ? Double(fine[i]) / Double(LinkFormat.fine) : 0
+        return min(1, (Double(values[i]) + f) / 127.0)
+    }
     /// a knob as its scale reads: 0...10
-    public func dial(_ p: Param) -> Double { Double(values[p.rawValue]) / 127.0 * 10.0 }
+    public func dial(_ p: Param) -> Double { knob(p) * 10.0 }
     /// a four-way switch's position: 0...3
     public func position(_ p: Param) -> Int { Int(values[p.rawValue] >> 5) & 3 }
 }
@@ -124,9 +133,10 @@ public enum LinkDecoder {
         guard Int(b[0]) == np, Int(b[1]) == ns, Int(b[2]) == nd else {
             throw .incompatible("the FM-1 has \(b[0]) knobs, \(b[1]) outputs, \(b[2]) inputs; this app knows \(np), \(ns), \(nd)")
         }
-        guard b.count == 3 + np + 2 * nc + 3 + 12 else { throw .malformed("STATE is \(b.count) bytes, not \(3 + np + 2 * nc + 15)") }
+        guard b.count == 3 + 2 * np + 2 * nc + 3 + 12 else { throw .malformed("STATE is \(b.count) bytes, not \(3 + 2 * np + 2 * nc + 15)") }
         var i = 3
         let values = Array(b[i..<(i + np)]); i += np
+        let fine = b[i..<(i + np)].map { min($0, UInt8(LinkFormat.fine - 1)) }; i += np
         var cables: [Cable?] = []
         for _ in 0..<nc {
             let x = JackID(number: Int(b[i])), y = JackID(number: Int(b[i + 1])); i += 2
@@ -134,7 +144,7 @@ public enum LinkDecoder {
         }
         let preset = Int(b[i]), flags = b[i + 1], octave = Int(b[i + 2]) - 3; i += 3
         let name = String(decoding: b[i..<(i + 12)].prefix { $0 != 0 }, as: UTF8.self)
-        return PatchState(values: values, cables: cables, preset: preset, name: name,
+        return PatchState(values: values, fine: fine, cables: cables, preset: preset, name: name,
                           hold: flags & 1 != 0, edited: flags & 2 != 0, octave: octave, takesCables: flags & LinkFormat.takesCables != 0)
     }
 
@@ -160,7 +170,7 @@ public enum LinkEncoder {
 }
 
 /// SysEx messages out of a MIDI byte stream: realtime bytes may sit inside a message, any other status byte ends an
-/// unfinished one, and a message that grows past `limit` is dropped (not ours: ours are under 100 bytes).
+/// unfinished one, and a message that grows past `limit` is dropped (not ours: ours are under 128 bytes).
 public struct SysExAssembler: Sendable {
     var buf: [UInt8] = []
     var on = false

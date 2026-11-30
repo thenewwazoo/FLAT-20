@@ -2,7 +2,7 @@
 
 <p align="center"><img src="../docs/mac-app.png" alt="FLAT-20 Panel: the front panel with three patch cables, a key held and the lamps lit"></p>
 
-A macOS companion app that displays the FM-1's current FLAT-20 state as an interactive MS-20 front panel over USB MIDI. It shows all knob positions, patch cables, panel wiring diagrams, active key, mod wheel, momentary switch, and LEDs, and lets you patch cables with the mouse.
+A macOS companion app that displays the FM-1's current FLAT-20 state as an interactive MS-20 front panel over USB MIDI. It shows all knob positions (to a sixteenth of a step), patch cables, panel wiring diagrams, active key, mod wheel, momentary switch, and LEDs, and lets you patch cables with the mouse.
 
 ## Patching with the mouse
 
@@ -23,17 +23,17 @@ mac/build.sh                         # builds mac/build/FLAT-20 Panel.app (ad-ho
 open "mac/build/FLAT-20 Panel.app"
 ```
 
-Connect the FM-1 over USB (running FLAT-20 0.2 or later). The panel populates within a second and dims automatically if no state packets arrive for 2.5 seconds. External MIDI keyboards connected to the FM-1's TRS MIDI IN or routed through macOS work normally—the FM-1 always reports its own live state.
+Connect the FM-1 over USB (running a FLAT-20 build that speaks link format 3, the one with `SEL` fine adjustment, or later). The panel populates within a second and dims automatically if no state packets arrive for 2.5 seconds. External MIDI keyboards connected to the FM-1's TRS MIDI IN or routed through macOS work normally—the FM-1 always reports its own live state.
 
 ## Protocol
 
 The firmware broadcasts its state via USB MIDI SysEx (`firmware/src/ms20_link.h`):
 
-- **`STATE`:** All 36 knobs/switches, 8 patch cables, preset index, hold state, and octave. Sent on any change and as a 1 Hz heartbeat.
+- **`STATE`:** All 36 knobs/switches (each knob with its sixteenths of a step, from fine adjustment with `SEL` held), 8 patch cables, preset index, hold state, and octave. Sent on any change and as a 1 Hz heartbeat.
 - **`LIVE`:** Active key, mod wheel, momentary switch, and LEDs. Sent on change.
 - **`CABLES` (Mac → FM-1):** Sent when you edit cables in the app. Contains the full 8-cable patch table. The firmware validates every jack ID and ensures no input has duplicate cables, applies the patch, and reflects it in the next `STATE` message (~5 ms round-trip).
 
-The app listens on all CoreMIDI sources for packets matching the FLAT-20 SysEx header. If the firmware's parameter or jack layout doesn't match the app's version, the window displays a mismatch notice instead of rendering garbage.
+The app listens on all CoreMIDI sources for packets matching the FLAT-20 SysEx header. If the firmware's link format, parameter or jack layout doesn't match the app's version, the window displays a mismatch notice instead of rendering garbage.
 
 ## Running without an FM-1
 
