@@ -103,7 +103,7 @@ All 16 factory presets were triggered over USB MIDI on a real FM-1, recorded ove
 Each page is a strip of the MS-20's panel: its section titles, four knobs with their printed scales (the FM-1's four knobs, left to right) and the exact value under each. Ten dots at the top show the page. Below the knobs, a graph of what the page does:
 
 - **VCO 1, VCO 2, mixer, high pass, low pass, ESP:** a live scope of that signal from inside the engine, held still by the oscillator it comes from, with its pitch. The filter pages show what goes in (blue, `IN`) and what comes out (orange, `OUT`), so `CUTOFF` and `PEAK` can be watched at work.
-- **MG / EG 1, EG 2, MORE:** the MG's waveforms and the envelopes' shapes, worked out from the knobs with the circuit's own resistors and capacitors, to scale.
+- **MG / EG 1, EG 2, MORE:** the MG's waveforms and its rate, and the envelopes' shapes, worked out from the knobs with the circuit's own resistors and capacitors, to scale. Each envelope graph spans a round time (`10 MS`, `20`, `50` … `100 S`, in its title), with a tall tick under it every second and short ones every tenth while there is room. Turning a time knob grows or shrinks its own segment; the span grows at once when the envelope outgrows it, and shrinks when the knobs have been still for a second, or straight away once the envelope is under a quarter of it.
 
 Along the bottom: the MS-20's lamps (MG, TRIG, ESP, PEAK) with HOLD and EDIT, the octave and the wheel; the battery sits top right. The preset's name shows over the graph for a moment when it changes. The patch panel's page lists the eight cables in the colours the Mac app gives them.
 
@@ -152,5 +152,7 @@ python3 tools/ms20fit/device_check.py
 ```
 
 The synth engine is a single self-contained header (`firmware/src/ms20.h`) using single-precision `float`, with no `libm` and no dynamic allocation. The exact same file runs in the FM-1 audio ISR (compiled with `-mcpu=r3 -mfprev1` for the chip's hardware FPU; float is not used anywhere else in the firmware) and in the host test suite. Internally it runs at 88.2 kHz (2x oversampled) and decimates to 44.1 kHz. The UI and hardware glue live in `firmware/src/flat20.c`.
+
+*In a browser:* FLAT-20 runs in [fm1-emu](https://joakimeriksson.github.io/fm1-emu/) (Open .fwsc…) with the emulated clock at 240 MHz; at the default clock its audio interrupt runs out of time.
 
 *Tip for macOS audio measurements:* Record the FM-1 using PortAudio (`tools/fm1_play_rec.py`), not `ffmpeg -f avfoundation`, which drops audio frames.

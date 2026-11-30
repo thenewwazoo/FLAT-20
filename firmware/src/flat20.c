@@ -321,10 +321,13 @@ static void bank_save(void)
     blob_save(0, &store.v4, sizeof store.v4);
 }
 
+static uint32_t eg_shown[2];                    /* the span EG1's and EG2's graphs show (eg_span); 0: start afresh */
+
 static void load_preset(uint32_t i)
 {
     memcpy(&patch, &bank[i % NPRESET], sizeof patch);
     patch_commit();
+    eg_shown[0] = eg_shown[1] = 0;              /* (another patch: its envelopes' own spans, no hysteresis) */
 }
 
 /* ---- notes (main loop). The MS-20's keyboard is a chain of resistors read from its top end: the highest key held
@@ -757,6 +760,9 @@ static uint32_t gr_inline;                      /* the right caption follows the
 static const char *gr_c2;                       /* the second graph's caption, under its half (C_OUT) */
 static char gr_r[24];
 static int32_t gr_mark[4], gr_nmark;            /* x of the dashed lines (the key let go) */
+static int16_t gr_tick[256];                    /* x of the envelopes' time ticks, under the trace (eg_ticks) */
+static uint8_t gr_tmaj[256];                    /* ... and which are the taller ones */
+static uint32_t gr_ntick;
 static int32_t gr_mid;                          /* a scope's 0 V line, or -1 */
 static int16_t snap[MS_SCOPE_N];
 
@@ -771,7 +777,7 @@ static void trace_clear(void)
     uint32_t t, x;
     for (t = 0; t < 2u; t++)
         for (x = 0; x < 240u; x++) gr_lo[t][x] = 1, gr_hi[t][x] = 0;   /* (lo > hi: nothing) */
-    gr_n = 0; gr_nmark = 0; gr_mid = -1; gr_l1 = gr_l2 = gr_cl = gr_cr = gr_c2 = 0; gr_inline = 0; gr_r[0] = 0;
+    gr_n = 0; gr_nmark = 0; gr_ntick = 0; gr_mid = -1; gr_l1 = gr_l2 = gr_cl = gr_cr = gr_c2 = 0; gr_inline = 0; gr_r[0] = 0;
 }
 
 /* an RC's time constant in microseconds: a pot of rmax ohms on an A taper at knob step v, rmin in series, c in nF */
@@ -789,26 +795,57 @@ static int32_t decay_q12(uint32_t t, uint32_t tau)   /* exp(-t / tau), Q12 */
     if (k >= 256u) return 0;
     return (int32_t)((EXP_Q12[k] * (16u - f) + EXP_Q12[k + 1u] * f) >> 4);
 }
-static char *put_time(char *p, uint32_t us)     /* "350 MS", "2.4 S" */
+/* An envelope graph's width in time: 10 MS, 20, 50, 100 ... 100 S, the title saying which (eg_title). Only crossing one
+ * of these rescales the graph, so a time knob shows as its segment growing or shrinking, not as the others squeezed to
+ * make room. And as an auto-ranging meter's range, with hysteresis: it grows the moment the envelope outgrows it, but
+ * shrinks under a turning knob only when the envelope has fallen below a quarter of it, and otherwise once the knobs
+ * have been still for EG_SETTLE_MS. The two thresholds are far apart, so a knob at the edge of two spans cannot make
+ * the graph flicker between them. env: 0 EG1, 1 EG2 */
+#define EG_SETTLE_MS 1000u
+static uint32_t t_turn, turn_settle;            /* the last knob edit (fm1_ms); a redraw owed when the knobs come to rest */
+static uint32_t eg_span(uint32_t env, uint32_t total)
 {
-    if (us < 1000000u) { p = put_u(p, (us + 500u) / 1000u); return put_s(p, " MS"); }
-    us = (us + 50000u) / 100000u;
-    p = put_u(p, us / 10u);
-    *p++ = '.';
-    p = put_u(p, us % 10u);
-    return put_s(p, " S");
+    static const uint32_t SPAN[] = {10000u, 20000u, 50000u, 100000u, 200000u, 500000u, 1000000u, 2000000u, 5000000u,
+                                    10000000u, 20000000u, 50000000u, 100000000u};
+    uint32_t i, want, cur = eg_shown[env];
+    for (i = 0; i + 1u < sizeof SPAN / sizeof SPAN[0] && SPAN[i] < total; i++) {}
+    want = SPAN[i];
+    if (cur < want) cur = want;
+    else if (want < cur && (fm1_ms - t_turn >= EG_SETTLE_MS || total < cur / 4u)) cur = want;
+    return eg_shown[env] = cur;
 }
+/* The time ticks under the trace: a tall one every second, at every span, and short ones at the tenths between them
+ * while they stay 3 px apart. For a graph from x0 that runs at us_px but stands still for plateau px at knee us (the
+ * key held). */
+static void eg_ticks(int32_t x0, int32_t w, uint32_t span, uint32_t us_px, uint32_t knee, int32_t plateau)
+{
+    uint32_t step = 100000u >= 3u * us_px ? 100000u : 1000000u, tt;
+    for (tt = 0; tt <= span && gr_ntick < sizeof gr_tick / sizeof gr_tick[0]; tt += step) {
+        int32_t x = (int32_t)(tt / us_px) + (tt > knee ? plateau : 0);
+        if (x >= w) break;
+        gr_tmaj[gr_ntick] = (uint8_t)(tt % 1000000u == 0u);
+        gr_tick[gr_ntick++] = (int16_t)(x0 + x);
+    }
+}
+static const char *eg_title(char *buf, const char *name, uint32_t env)   /* "EG 1  20 S", "EG 2  500 MS" */
+{
+    uint32_t span = eg_shown[env];
+    char *p = put_s(put_s(buf, name), "  ");
+    *(span < 1000000u ? put_s(put_u(p, span / 1000u), " MS") : put_s(put_u(p, span / 1000000u), " S")) = 0;
+    return buf;
+}
+static char gr_t1[32], gr_t2[32];               /* the envelope graphs' titles */
 
 /* EG2 (and its HOLD) across x0 .. x0 + w: attack to 5.07 V (it aims at 8.87 V), decay to SUSTAIN, the key held a while,
- * HOLD, release. Time runs to scale, but for the key held. */
-static void graph_eg2(uint32_t t, int32_t x0, int32_t w, int32_t top, int32_t h, int with_hold)
+ * HOLD, release. Time runs to scale (eg_span), but for the key held; returns the span. */
+static uint32_t graph_eg2(uint32_t t, int32_t x0, int32_t w, int32_t top, int32_t h, int with_hold)
 {
     uint32_t ta = tau_us(patch.p[P_E2_ATK], 2000000u, 678u, 6800u), td = tau_us(patch.p[P_E2_DEC], 1000000u, 1400u, 6800u);
     uint32_t tr = tau_us(patch.p[P_E2_REL], 1000000u, 400u, 6800u), sus = patch.p[P_E2_SUS] * 4960u / 127u;   /* mV */
     uint32_t hold = with_hold ? TAPER_Q16[patch.p[P_E2_HOLD]] * (13862000u >> 8) >> 8 : 0u;
-    uint32_t a = ta * 847u / 1000u, d = sus < 5070u ? 4u * td : 0u, r = 4u * tr, total = a + d + hold + r, us_px;
+    uint32_t a = ta * 847u / 1000u, d = sus < 5070u ? 4u * td : 0u, r = 4u * tr, span = eg_span(1u, a + d + hold + r), us_px;
     int32_t plateau = w / 6, x, py = top + h, gx;
-    us_px = total / (uint32_t)(w - plateau) + 1u;
+    us_px = span / (uint32_t)(w - plateau) + 1u;
     gx = x0 + (int32_t)((a + d) / us_px) + plateau;
     for (x = 0; x < w; x++) {
         uint32_t tt, mv;
@@ -829,16 +866,18 @@ static void graph_eg2(uint32_t t, int32_t x0, int32_t w, int32_t top, int32_t h,
         py = y;
     }
     gr_mark[gr_nmark++] = gx;
-    *put_time(gr_r, total) = 0;
+    eg_ticks(x0, w, span, us_px, a + d, plateau);
+    return span;
 }
-/* EG1 across x0 .. x0 + w: DELAY, an attack toward the top while the key is down, release; to scale but the key */
-static void graph_eg1(uint32_t t, int32_t x0, int32_t w, int32_t top, int32_t h, int with_delay)
+/* EG1 across x0 .. x0 + w: DELAY, an attack toward the top while the key is down, release; to scale (eg_span) but the
+ * key; returns the span */
+static uint32_t graph_eg1(uint32_t t, int32_t x0, int32_t w, int32_t top, int32_t h, int with_delay)
 {
     uint32_t ta = tau_us(patch.p[P_E1_ATK], 2000000u, 400u, 3300u), tr = tau_us(patch.p[P_E1_REL], 2000000u, 1067u, 3300u);
     uint32_t dl = with_delay ? TAPER_Q16[patch.p[P_E1_DELAY]] * (9426000u >> 8) >> 8 : 0u;
-    uint32_t a = 4u * ta, r = 4u * tr, total = dl + a + r, us_px, top_q12 = 4096u - (uint32_t)decay_q12(a, ta);
+    uint32_t a = 4u * ta, r = 4u * tr, span = eg_span(0u, dl + a + r), us_px, top_q12 = 4096u - (uint32_t)decay_q12(a, ta);
     int32_t plateau = w / 6, x, py = top + h;
-    us_px = total / (uint32_t)(w - plateau) + 1u;
+    us_px = span / (uint32_t)(w - plateau) + 1u;
     for (x = 0; x < w; x++) {
         int32_t xr = x - (int32_t)((dl + a) / us_px), y;
         uint32_t q;
@@ -855,6 +894,8 @@ static void graph_eg1(uint32_t t, int32_t x0, int32_t w, int32_t top, int32_t h,
         py = y;
     }
     gr_mark[gr_nmark++] = x0 + (int32_t)((dl + a) / us_px) + plateau;
+    eg_ticks(x0, w, span, us_px, dl + a, plateau);
+    return span;
 }
 /* the MG: its integrator ramps up through one side of WAVE FORM and down through the other (TRI), and the Schmitt
  * trigger's square follows (RECT); two cycles across x0 .. x0 + w. Also its rate, in Hz. */
@@ -979,27 +1020,27 @@ static uint32_t graph_compute(uint32_t pg)      /* 0: nothing new to show */
         }
         return graph_scope(GRAPH_TOP, GRAPH_HT, fs, scope_trig(pg));
     } else if (pg == 5u) {                      /* MG / EG 1 */
-        gr_l1 = "MG: TRI AND RECT";
         graph_mg(4, 112, GRAPH_TOP + 4, GRAPH_HT - 8);
+        *put_s(put_s(gr_t1, "MG  "), gr_r) = 0;  /* (its rate over its own graph: EG 1's title takes the right) */
+        gr_l1 = gr_t1; gr_r[0] = 0;
         gr_col[0] = C_OUT; gr_col[1] = C_IN; gr_n = 2;
-        gr_l2 = "EG 1";
         graph_eg1(0, 128, 108, GRAPH_TOP, GRAPH_HT, 1);
+        gr_l2 = eg_title(gr_t2, "EG 1", 0u);
         gr_cl = "MG TRI"; gr_ccl = C_OUT;
         gr_cr = "MG RECT"; gr_ccr = C_IN; gr_inline = 1;
         gr_c2 = "EG-1 OUT";
     } else if (pg == 6u) {                      /* EG 2 */
-        gr_l1 = "EG 2";
         graph_eg2(0, 4, 232, GRAPH_TOP, GRAPH_HT, 1);
+        gr_l1 = eg_title(gr_t1, "EG 2", 1u);
         gr_col[0] = C_OUT; gr_n = 1;
         gr_cl = "EG-2 OUT"; gr_ccl = C_OUT;
         gr_cr = "- - -  KEY UP"; gr_ccr = C_INK2;
     } else if (pg == 7u) {                      /* MORE: both envelopes with DELAY and HOLD */
-        gr_l1 = "EG 1";
         graph_eg1(0, 4, 112, GRAPH_TOP, GRAPH_HT, 1);
-        gr_l2 = "EG 2";
         graph_eg2(1, 124, 112, GRAPH_TOP, GRAPH_HT, 1);
+        gr_l1 = eg_title(gr_t1, "EG 1", 0u);
+        gr_l2 = eg_title(gr_t2, "EG 2", 1u);
         gr_col[0] = gr_col[1] = C_OUT; gr_n = 2;
-        gr_r[0] = 0;
         gr_cl = "EG-1 OUT"; gr_ccl = C_OUT;
         gr_c2 = "EG-2 OUT";
     }
@@ -1018,6 +1059,8 @@ static void graph_paint(int32_t y0, uint32_t h)   /* rows y0 .. y0 + h of the st
     }
     for (i = 0; i < gr_nmark; i++)              /* the key let go */
         for (x = 0; x <= (uint32_t)GRAPH_HT; x += 3u) cv_rect(gr_mark[i], GRAPH_TOP + (int32_t)x, 1, 1, C_INK2);
+    for (x = 0; x < gr_ntick; x++)              /* the envelopes' time ticks: seconds tall */
+        cv_rect(gr_tick[x], GRAPH_TOP + GRAPH_HT + 1, 1, gr_tmaj[x] ? 3 : 1, C_RULE);
     for (t = gr_n; t-- > 0;)
         for (x = 0; x < 240u; x++)
             if (gr_lo[t][x] <= gr_hi[t][x])
@@ -1335,6 +1378,7 @@ static void app_main(void)
                 turn(PAGE[page].p[k], e, (int)fine);
                 flash = 0;                      /* (on with the work: the name gives way to the graph) */
                 edited = 1;
+                t_turn = fm1_ms; turn_settle = 1;
                 redraw |= 0x100u << k;        /* (just that knob's column) */
                 continue;
             } else if (k == 0u) {
@@ -1360,8 +1404,10 @@ static void app_main(void)
         if (midi_edit == 1u) {                   /* a CC moved a knob */
             midi_edit = 0;
             edited = 1;
+            t_turn = fm1_ms; turn_settle = 1;
             redraw |= 2u;
         }
+        if (turn_settle && fm1_ms - t_turn >= EG_SETTLE_MS) { turn_settle = 0; redraw |= 16u; }   /* (a span may shrink) */
 
         for (k = 0; k < 27u; k++)
             fm1_led_key(KEY_LED(k), ctl.gate && last_note == base + k);
