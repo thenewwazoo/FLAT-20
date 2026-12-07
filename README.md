@@ -6,7 +6,7 @@ A component-level Korg MS-20 synthesizer firmware for the M-VAVE FM-1, built on 
 
 <p align="center"><img src="docs/screen.png" width="240" alt="FLAT-20's screen: the low-pass filter's page, its four knobs, a scope of what goes in and comes out, the lamps"></p>
 
-**Status: 0.4.0.** Hold `SEL` to turn any knob in sixteenths of a step (1.3 cents on VCO 2's `PITCH`, for a slow beat against VCO 1); saved presets keep the fine positions, and NRPN sets them over MIDI. The envelope graphs now keep their time scale while you turn a knob, so each knob moves only its own segment. 0.3 brought the screen in the MS-20's panel style and power-on and calibration as the MS-20's.
+**Status: 0.4.1.** Hold `SEL` to turn any knob in sixteenths of a step (1.3 cents on VCO 2's `PITCH`, for a slow beat against VCO 1); saved presets keep the fine positions, and NRPN sets them over MIDI. 0.4.1 makes the fine readout steady: three decimals while `SEL` is held or a knob sits between steps, every detent showing; and a coarse turn after fine ones snaps to the next step. The envelope graphs now keep their time scale while you turn a knob, so each knob moves only its own segment. 0.3 brought the screen in the MS-20's panel style and power-on and calibration as the MS-20's.
 
 ## Overview
 
@@ -78,7 +78,7 @@ Hardware recordings were used strictly to resolve parameters that aren't in the 
 | --- | --- |
 | `SELECT` | Switch parameter page: VCO 1, VCO 2, MIXER / FM, HIGH PASS, LOW PASS, MG / EG 1, EG 2, MORE, EXT SIGNAL PROC, PATCH PANEL |
 | `KNOB 1`–`4` | Adjust the four parameters on the current page (0.0 to 10.0, matching the MS-20 panel) |
-| `SEL` (hold) | Fine adjustment: while `SEL` is held (its light on), each `KNOB` detent moves a knob a sixteenth of a step (`PITCH`: 1.3 cents, for a slow-beating detune) and the value shows two decimals. The four-way switches and the `PATCH PANEL` page are not affected |
+| `SEL` (hold) | Fine adjustment: while `SEL` is held (its light on), each `KNOB` detent moves a knob a sixteenth of a step (`PITCH`: 1.3 cents, for a slow-beating detune) and the value shows three decimals, one change a detent (a sixteenth is 0.005 on the scale); it keeps them while the knob sits between steps. A coarse turn from there snaps to the next even step that way, back to one decimal. The four-way switches and the `PATCH PANEL` page are not affected |
 | `HOME`, `FX`, `ENV`, `LFO`, `EDIT` | Jump directly to VCOs, filters, envelopes, MG, or patch panel / ESP (press again to cycle within the group) |
 | `PATCH PANEL` page | `KNOB 1`: cable slot (1–8); `KNOB 2`: source jack; `KNOB 3`: destination jack; `KNOB 4`: turn left to unplug. Plugging into an input breaks its normalled internal connection, just like on the hardware. |
 | `ALGORITHM` | Mod wheel (-5 V to +5 V, shown at the bottom right of the screen) |

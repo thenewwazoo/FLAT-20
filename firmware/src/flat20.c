@@ -5,7 +5,8 @@
  *   SELECT                 parameter page (VCO 1, VCO 2, MIXER/FM, HIGH PASS, LOW PASS, MG/EG 1, EG 2, MORE, ESP, PATCH PANEL)
  *   ALGORITHM              mod wheel (-5..+5 V, stays where left)
  *   KNOB 1..4              current page parameters (PATCH PANEL: slot, source, dest, turn left to unplug)
- *   SEL (held)             KNOB 1..4 fine: a sixteenth of a step a detent (not the switches, not the patch panel)
+ *   SEL (held)             KNOB 1..4 fine: a sixteenth of a step a detent (not the switches, not the patch panel);
+ *                          a coarse turn after them snaps to the next even step
  *   HOME/FX/ENV/LFO/EDIT   jump to VCOs, filters, envelopes, MG, or patch panel/ESP
  *   PRESETS / SAVE         select/save one of 26 presets
  *   REC                    momentary switch (shorts to ground while held)
@@ -417,29 +418,34 @@ static char *put_u(char *p, uint32_t v)
     return p;
 }
 
+/* A knob's reading on its scale, from where it is in sixteenths, rounded to the nearest: one decimal (0.0 .. 10.0,
+ * -5.0 .. +5.0), or three while SEL is held or the knob has sixteenths, where a sixteenth is 0.005 of the scale
+ * (10 / 2032, 5 / 1008): each fine detent changes the reading, and a coarse one reads the same in both. */
+static uint32_t fine_view;                      /* SEL held on a knob page */
 static void value_text(uint32_t pi, char *b)
 {
-    uint32_t v = patch.p[pi], fine = patch.f[pi] != 0u, a;
+    uint32_t v = patch.p[pi], n = ms20_knob(&patch, pi), fine = fine_view || patch.f[pi] != 0u, a, d;
     int32_t x;
     const pinfo_t *f = &PINFO[pi];
     if (f->kind == K_ENUM) {
         *put_s(b, f->names[(v >> 5) & 3u]) = 0;
         return;
     }
-    if (f->kind == K_BI) {                               /* -5.0 .. +5.0; turned fine: -5.00 .. +5.00 */
-        x = fine ? ((int32_t)ms20_knob(&patch, pi) - 64 * (int32_t)MS_FINE) * 500 / (63 * (int32_t)MS_FINE)
-                 : ((int32_t)v - 64) * 50 / 63;
-        if (x < -500) x = -500;                          /* (0 is a little past -5: the scale's centre is 64) */
+    a = fine ? 1000u : 10u;                              /* (the scale's units, times a) */
+    if (f->kind == K_BI) {                               /* -5 .. +5: 64 is 0, 1 and 127 are -5 and +5 */
+        int32_t q = (int32_t)n - 64 * (int32_t)MS_FINE, r = 63 * (int32_t)MS_FINE;
+        x = (q * 5 * (int32_t)a + (q < 0 ? -r / 2 : r / 2)) / r;
+        if (x < -5 * (int32_t)a) x = -5 * (int32_t)a;    /* (0 is a little past -5) */
         *b++ = x < 0 ? '-' : '+';
         if (x < 0) x = -x;
-    } else {                                             /* 0.0 .. 10.0; 0.00 .. 10.00 */
-        x = fine ? (int32_t)((ms20_knob(&patch, pi) * 1000u + MS_KNOB_MAX / 2u) / MS_KNOB_MAX) : (int32_t)((v * 100u + 63u) / 127u);
+    } else {                                             /* 0 .. 10 */
+        x = (int32_t)((n * 10u * a + MS_KNOB_MAX / 2u) / MS_KNOB_MAX);
     }
-    a = fine ? 100u : 10u;
     b = put_u(b, (uint32_t)x / a);
     *b++ = '.';
-    if (fine) *b++ = (char)('0' + (uint32_t)x / 10u % 10u);
-    *put_u(b, (uint32_t)x % 10u) = 0;
+    for (d = a / 10u; d; d /= 10u)
+        *b++ = (char)('0' + (uint32_t)x / d % 10u);
+    *b = 0;
 }
 
 /* -- drawing: positions in 1/16 pixel ("q"), a pixel's coverage out of 16 (4 x 4 samples) */
@@ -1209,10 +1215,15 @@ static void turn(uint32_t pi, int32_t e, int fine)   /* a knob: e detents; fine 
         v = (v >> 5) + e;
         v = v < 0 ? 0 : v > 3 ? 3 : v;
         patch.p[pi] = (uint8_t)W(v);
-    } else {                                    /* a fast turn goes further; a coarse one keeps the sixteenths */
-        if (!fine)
-            e *= (e > 2 || e < -2 ? 4 : 2) * (int32_t)MS_FINE;
+    } else if (fine) {
         ms20_set_knob(&patch, pi, (int32_t)ms20_knob(&patch, pi) + e);
+    } else {                                    /* a coarse detent is two steps, a fast one four */
+        int32_t n = (int32_t)ms20_knob(&patch, pi), g = 2 * (int32_t)MS_FINE, s = (e > 2 || e < -2 ? 4 : 2) * (int32_t)MS_FINE;
+        if (patch.f[pi]) {                      /* off a fine position: the first detent snaps to the next even step */
+            n = e > 0 ? (n / g + 1) * g : n / g * g;   /* that way (a sixteenth is never on one) */
+            e += e > 0 ? -1 : 1;
+        }
+        ms20_set_knob(&patch, pi, n + e * s);
     }
     patch_commit();
 }
@@ -1371,6 +1382,7 @@ static void app_main(void)
             redraw |= 8u;
         }
         fine = (fm1_in.buttons >> BTN_SEL & 1u) && page != PG_PATCH;   /* SEL held: the knobs fine (its lamp lit) */
+        if (fine != fine_view) { fine_view = fine; redraw |= 15u << 8; }   /* (the readings in three decimals, or one) */
         for (k = 0; k < 4u; k++) {
             if ((e = fm1_enc_take(ENC_KNOB1 + k)) == 0)
                 continue;

@@ -328,8 +328,8 @@ def main():
     check("12 fine at the top: CUTOFF stays 127 (no sixteenths past it), one back is 126 and 15/16",
           kf(last(S, 740), "P_LP_CUT") == (127, 0) and kf(last(S, 790), "P_LP_CUT") == (126, 15), (kf(last(S, 740), "P_LP_CUT"), kf(last(S, 790), "P_LP_CUT")))
     check("12 fine at the bottom: MG stays 0", kf(last(S, 790), "P_LP_MG") == (0, 0), kf(last(S, 790), "P_LP_MG"))
-    check("12 SEL let go: a detent is two steps again and keeps the sixteenths (59 and 3/16)",
-          kf(last(S, 1100), "P_LP_PEAK") == (59, 3), kf(last(S, 1100), "P_LP_PEAK"))
+    check("12 SEL let go: a coarse detent from 57 and 3/16 snaps to the next even step up (58 and 0/16)",
+          kf(last(S, 1100), "P_LP_PEAK") == (58, 0), kf(last(S, 1100), "P_LP_PEAK"))
     check("12 turned all the way down coarse: 0 and 0/16", kf(last(S, 1500), "P_LP_PEAK") == (0, 0), kf(last(S, 1500), "P_LP_PEAK"))
     log = [list(map(int, l.split())) for l in open(os.path.join(TMP, "fine-log.txt"))]
     sel = lambda t0, t1: {l[3] >> SEL & 1 for l in log if t0 <= l[0] < t1}
