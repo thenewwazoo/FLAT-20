@@ -498,10 +498,12 @@ static void ms20_render(ms20_t *s, const ms20_patch_t *pt, const ms20_ctl_t *ctl
     /* A VCO's frequency is its control voltage through the SCALE resistors (100 k x 8, 0.1 %: 800 k .. 100 k) as a
      * current into C2 6200 p (VCO 1) or C11 3000 p (VCO 2): 130.81 Hz a volt at 8' on VCO 1. c1, c2: phase steps a volt.
      * MASTER TUNE: +-15 V through R36 10 M into the FM amplifier (R39 110 k), R40 5.11 k / R38 100: +-3.17 mV on the
-     * pair's base, +-0.177 octave. PITCH: +-15 V through R55 75 k onto R47 100: +-20 mV, +-1.115 octave. */
+     * pair's base, +-0.177 octave. PITCH: +-15 V through R55 75 k onto R47 100: +-20 mV, +-1.115 octave, 21.07 cents a
+ * step of 127; here 20 cents exactly (127 / 60 octaves end to end: -12.8 .. +12.6 semitones, 5 % short of the circuit),
+ * so that five steps are a semitone and the FM-1's knob can land on intervals (flat20.c: turn). */
     c1 = ms_exp2(22.6029f + ((float)(pt->p[P_V1SCALE] >> 5) - 2.f) + (sm[P_TUNE] - 0.5039f) * 0.3536f);
     c2 = ms_exp2(22.6029f + ((float)(pt->p[P_V2SCALE] >> 5) - 1.f) + (sm[P_TUNE] - 0.5039f) * 0.3536f
-               + (sm[P_V2PITCH] - 0.5039f) * 2.230f);
+               + (sm[P_V2PITCH] - 64.f / 127.f) * (127.f / 60.f));
     voff1 = ms20_voff((pt->p[P_V1SCALE] >> 5) & 3u, 2u);
     voff2 = ms20_voff((pt->p[P_V2SCALE] >> 5) & 3u, 1u);
     /* FM: 1 V on a knob at 10 is 1.1 * 100 / 5210 = 21.1 mV on the base: 1.178 octaves (17.92 mV an octave at 300 K) */

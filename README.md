@@ -6,7 +6,7 @@ A component-level Korg MS-20 synthesizer firmware for the M-VAVE FM-1, built on 
 
 <p align="center"><img src="docs/screen.png" width="240" alt="FLAT-20's screen: the low-pass filter's page, its four knobs, a scope of what goes in and comes out, the lamps"></p>
 
-**Status: 0.4.1.** Hold `SEL` to turn any knob in sixteenths of a step (1.3 cents on VCO 2's `PITCH`, for a slow beat against VCO 1); saved presets keep the fine positions, and NRPN sets them over MIDI. 0.4.1 makes the fine readout steady: three decimals while `SEL` is held or a knob sits between steps, every detent showing; and a coarse turn after fine ones snaps to the next step. The envelope graphs now keep their time scale while you turn a knob, so each knob moves only its own segment. 0.3 brought the screen in the MS-20's panel style and power-on and calibration as the MS-20's.
+**Status: 0.5.0.** VCO 2's `PITCH` lands on intervals: a coarse detent is a semitone, counted from the middle of the dial (seven up: a fifth), with `SEL` to detune between them; saved presets keep their pitch. Every name on the screen is now the MS-20 panel's own (`S&H CLOCK`, `VCA CONTROL INPUT`, `IN: VCO MIXER`), and scrolling a cable's end past jacks in use no longer unplugs them. `tools/fm1_patch.py` reads and writes the sound on a connected FM-1 by those names. 0.4 brought fine knobs on `SEL` and envelope graphs that keep their time scale; 0.3, the screen in the MS-20's panel style and power-on and calibration as the MS-20's.
 
 ## Overview
 
@@ -37,7 +37,7 @@ Key MS-20 behaviors that are faithfully modeled:
 - **Its own storage.** FLAT-20 keeps its presets and settings in its own part of the FM-1's flash; it does not read other firmwares' projects or samples, and theirs are left alone.
 - **Quality-of-life additions.** `PLAY` acts as a key hold, plus 26 presets, 8 patch cables, MIDI, and USB audio.
 - **Keyboard size.** The FM-1 has 27 keys vs. the MS-20's 37 (C3–C6 at 8'). Use `OCT-` / `OCT+` to shift, or play the full range over MIDI.
-- **Schematic vs. spec sheet discrepancies.** Where the service manual schematic and spec sheet disagree, the firmware follows the schematic: `MASTER TUNE` is ±212 cents (spec says ±100), `PITCH` is ±1.1 octaves, `HOLD` is 14 s (spec: 20 s), `DELAY` is 9.4 s (spec: 10 s), and `EG1 OUT` is 0 to +5 V (spec says -5 to 0 V; the front panel silkscreen agrees with 0 to +5 V).
+- **Schematic vs. spec sheet discrepancies.** Where the service manual schematic and spec sheet disagree, the firmware follows the schematic: `MASTER TUNE` is ±212 cents (spec says ±100), `HOLD` is 14 s (spec: 20 s), `DELAY` is 9.4 s (spec: 10 s), and `EG1 OUT` is 0 to +5 V (spec says -5 to 0 V; the front panel silkscreen agrees with 0 to +5 V).
 - **Unmeasured assumptions.** Noted in `docs/MS20-CIRCUIT.md`: the exact strength of signal-induced cutoff modulation in the KORG35 (taken from the transistor equation), the optocoupler response times, and the ESP F-to-V pulse width.
 
 ## Verification
@@ -55,7 +55,8 @@ Key MS-20 behaviors that are faithfully modeled:
 - Envelope voltages and RC time constants
 - Trigger inputs, track-and-hold, modulation VCA, and ESP F-to-V converter
 - 400 randomized patches checked for NaNs, infinities, and out-of-bounds samples
-- Fine adjustment: a knob without sixteenths reaches the engine exactly as before; one sixteenth of `PITCH` is 1.32 cents
+- Fine adjustment: a knob without sixteenths reaches the engine exactly as before; one sixteenth of `PITCH` is 1.25 cents
+- VCO 2's `PITCH` lands on intervals: 20 cents a step (the schematic's ±1.115 octaves would be 21.07, which no whole step of lands on a fifth; −12.8 to +12.6 semitones here), and each detent of a coarse turn is a semitone, counted from the middle of the dial. Saved presets from before keep their pitch
 
 ### Reference recordings
 
@@ -76,11 +77,11 @@ Hardware recordings were used strictly to resolve parameters that aren't in the 
 
 | Control | Function |
 | --- | --- |
-| `SELECT` | Switch parameter page: VCO 1, VCO 2, MIXER / FM, HIGH PASS, LOW PASS, MG / EG 1, EG 2, MORE, EXT SIGNAL PROC, PATCH PANEL |
-| `KNOB 1`–`4` | Adjust the four parameters on the current page (0.0 to 10.0, matching the MS-20 panel) |
-| `SEL` (hold) | Fine adjustment: while `SEL` is held (its light on), each `KNOB` detent moves a knob a sixteenth of a step (`PITCH`: 1.3 cents, for a slow-beating detune) and the value shows three decimals, one change a detent (a sixteenth is 0.005 on the scale); it keeps them while the knob sits between steps. A coarse turn from there snaps to the next even step that way, back to one decimal. The four-way switches and the `PATCH PANEL` page are not affected |
-| `HOME`, `FX`, `ENV`, `LFO`, `EDIT` | Jump directly to VCOs, filters, envelopes, MG, or patch panel / ESP (press again to cycle within the group) |
-| `PATCH PANEL` page | `KNOB 1`: cable slot (1–8); `KNOB 2`: source jack; `KNOB 3`: destination jack; `KNOB 4`: turn left to unplug. Plugging into an input breaks its normalled internal connection, just like on the hardware. |
+| `SELECT` | Switch page, in the panel's order: VOLTAGE CONTROLLED OSCILLATOR 1 (and PORTAMENTO), VOLTAGE CONTROLLED OSCILLATOR 2 (and MASTER TUNE), VCO MIXER and FREQUENCY MODULATION, VOLTAGE CONTROLLED HIGHPASS FILTER, VOLTAGE CONTROLLED LOWPASS FILTER, MODULATION GENERATOR and ENVELOPE GENERATOR 1, ENVELOPE GENERATOR 2, then EG 1's DELAY TIME, EG 2's HOLD TIME, VOLUME and the F-V CONVERTER's CV ADJUST, the EXTERNAL SIGNAL PROCESSOR, and the PATCH PANEL |
+| `KNOB 1`–`4` | Adjust the four parameters on the current page (0.0 to 10.0, matching the MS-20 panel). VCO 2's `PITCH` moves a semitone a detent, so turning it lands on intervals (seven detents up: a fifth; twelve: an octave, as far as it goes); hold `SEL` to detune between them |
+| `SEL` (hold) | Fine adjustment: while `SEL` is held (its light on), each `KNOB` detent moves a knob a sixteenth of a step (`PITCH`: 1.25 cents, for a slow-beating detune) and the value shows three decimals, one change a detent (a sixteenth is 0.005 on the scale); it keeps them while the knob sits between steps. A coarse turn from there snaps to the next even step that way (`PITCH`: the next semitone), back to one decimal. The four-way switches and the `PATCH PANEL` page are not affected |
+| `HOME`, `FX`, `ENV`, `LFO`, `EDIT` | Jump directly to the oscillators, the filters, the envelope generators, the modulation generator, or the patch panel and the external signal processor (press again to cycle within the group) |
+| `PATCH PANEL` page | `KNOB 1`: cable (1–8); `KNOB 2`: one end's jack; `KNOB 3`: the other end's jack; `KNOB 4`: turn left to unplug. Jacks go by the panel's own labels, with the name of their box where the label alone (`OUT`, `IN`, `CLOCK`) would not say which: `S&H CLOCK`, `VCA CONTROL INPUT`, `HP CUTOFF FREQ`, `ESP TRIG OUT`; the MG's two `OUT`s show the panel's picture of their wave. A jack takes one plug: stopping on one in use pulls the plug that was there, but turning on past it puts that plug back, so scrolling through the jacks leaves other cables alone. Plugging into an input breaks its normalled internal connection, just like on the hardware. |
 | `ALGORITHM` | Mod wheel (-5 V to +5 V, shown at the bottom right of the screen) |
 | `REC` | Momentary switch (shorts to ground while held) |
 | `PLAY` | Hold (latches the current key) |
@@ -92,8 +93,8 @@ Hardware recordings were used strictly to resolve parameters that aren't in the 
 
 Each page is a strip of the MS-20's panel: its section titles, four knobs with their printed scales (the FM-1's four knobs, left to right) and the exact value under each. Ten dots at the top show the page. Below the knobs, a graph of what the page does:
 
-- **VCO 1, VCO 2, mixer, high pass, low pass, ESP:** a live scope of that signal from inside the engine, held still by the oscillator it comes from, with its pitch. The filter pages show what goes in (blue, `IN`) and what comes out (orange, `OUT`), so `CUTOFF` and `PEAK` can be watched at work.
-- **MG / EG 1, EG 2, MORE:** the MG's waveforms and its rate, and the envelopes' shapes, worked out from the knobs with the circuit's own resistors and capacitors, to scale. Each envelope graph spans a round time (`10 MS`, `20`, `50` … `100 S`, in its title), with a tall tick under it every second and short ones every tenth while there is room. Turning a time knob grows or shrinks its own segment; the span grows at once when the envelope outgrows it, and shrinks when the knobs have been still for a second, or straight away once the envelope is under a quarter of it.
+- **The oscillators, the VCO mixer, the two filters and the external signal processor's band pass filter:** a live scope of that signal from inside the engine, held still by the oscillator it comes from, with its pitch. The filter pages show what goes in (blue, `IN`) and what comes out (orange, `OUT`), so `CUTOFF FREQUENCY` and `PEAK` can be watched at work.
+- **The modulation generator and the envelope generators:** the MG's waveforms and its rate, and the envelopes' shapes, worked out from the knobs with the circuit's own resistors and capacitors, to scale. Each envelope graph spans a round time (`10 MS`, `20`, `50` … `100 S`, in its title), with a tall tick under it every second and short ones every tenth while there is room. Turning a time knob grows or shrinks its own segment; the span grows at once when the envelope outgrows it, and shrinks when the knobs have been still for a second, or straight away once the envelope is under a quarter of it.
 
 Along the bottom: the MS-20's lamps (MG, TRIG, ESP, PEAK) with HOLD and EDIT, the octave and the wheel; the battery sits top right. The preset's name shows over the graph for a moment when it changes. The patch panel's page lists the eight cables in the colours the Mac app gives them.
 
@@ -123,6 +124,19 @@ These are patches in the spirit of each record, built from what is known of how 
 <p align="center"><img src="docs/mac-app.png" alt="FLAT-20 Panel: the whole front panel of the FM-1's patch, with three cables (MG to the S&amp;H clock, white noise into the S&amp;H, the S&amp;H into TOTAL), a key held on the keyboard and the lamps lit"></p>
 
 `mac/` contains a native macOS app that displays the FM-1's live state as a full MS-20 front panel over USB MIDI, including knobs, patch cables, LEDs, and active keys, and lets you patch cables with the mouse. See [mac/README.md](mac/README.md).
+
+`tools/fm1_patch.py` does the same from a script: it reads the sound on a USB-connected FM-1 (every knob as the screen reads it, the cables, the preset) and writes it back, whole or a knob at a time. Knobs and jacks go by the panel's names (a knob: its section's title and its own label, `VOLTAGE CONTROLLED HIGHPASS FILTER: MG/T.EXT`), and enough of each word, in order, to say which will do (`highpass mg`, `eg 2 hold`, `s&h cl`). It needs `mido` and `python-rtmidi`.
+
+```sh
+python3 tools/fm1_patch.py read                          # section by section, as the screen shows it
+python3 tools/fm1_patch.py read -o sound.json            # kept as JSON
+python3 tools/fm1_patch.py write sound.json              # sends only what differs, then checks the FM-1 has it
+python3 tools/fm1_patch.py set highpass mg=4.5 "eg 2 hold time=0" "vco 1 wave form=saw"
+python3 tools/fm1_patch.py cables "s&h out > total" "mg out square > s&h clock"
+python3 tools/fm1_patch.py names                         # every knob and jack, by name
+```
+
+Nothing it writes is saved to flash: press SAVE on the FM-1 to keep it in a preset.
 
 ## Building and testing
 

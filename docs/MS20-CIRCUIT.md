@@ -24,7 +24,7 @@ All internal signals in the engine are represented in real MS-20 voltages. Most 
 | `VCO 1+2 CV IN`, `VCO 2 CV IN` (linear response, switching jacks) | D spec, (1) | Plugging in disconnects keyboard CV (`VCO 2 CV IN` affects VCO 2 only) |
 | FM inputs: R43 / R44 (100 kΩ) into IC4 (R39 = 110 kΩ), R40 (5.11 kΩ) / R38 (100 Ω) to expo pair base | D (1) | 21.1 mV/V = 1.178 oct/V at knob 10 (17.92 mV/oct at 300 K) |
 | `MASTER TUNE`: VR11 (±15 V) through R36 (10 MΩ) into IC4 | D (1) | ±0.177 oct (±212 cents; spec sheet claims ±100 cents) |
-| `VCO 2 PITCH`: VR2 (±15 V) through R55 (75 kΩ) into R47 (100 Ω) | D (1) | ±1.115 oct (spec sheet claims ±1 oct) |
+| `VCO 2 PITCH`: VR2 (±15 V) through R55 (75 kΩ) into R47 (100 Ω) | D (1) | ±1.115 oct (spec sheet claims ±1 oct); FLAT-20 uses 20 cents a step (−12.8 to +12.6 semitones) so whole steps land on intervals |
 | `TOTAL`: buffer IC6 behind R71 (10 kΩ) / R72 (100 kΩ), normalled to MG triangle | D (1) | Gain × 0.909, routed to all three `MG / T.EXT` knobs |
 | `FREQ`: normalled to EG1 through R1 (1 kΩ) / R2 (2 kΩ) to ground | D (2) | -5 V at rest, 0 V at peak (raising `EG1 / EXT` makes notes climb into pitch) |
 | `PORTAMENTO`: VR10 (2 MΩ A) + R30 (680 Ω) into C6 (0.22 µF), gated by FET Q23 (on while key held) | D (1) | RC slew on linear Hz/V CV (up to 0.44 s); freezes when key is released |

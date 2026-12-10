@@ -2,9 +2,9 @@
 /* FLAT-20: Korg MS-20 firmware for the M-VAVE FM-1, built on Dinghy (Felucca/SLOOP/OberVave platform).
  * The synth engine is in ms20.h; this file implements the UI, parameter pages, patch panel, presets, and MIDI.
  *
- *   SELECT                 parameter page (VCO 1, VCO 2, MIXER/FM, HIGH PASS, LOW PASS, MG/EG 1, EG 2, MORE, ESP, PATCH PANEL)
+ *   SELECT                 parameter page (the panel's sections in its order: SECT)
  *   ALGORITHM              mod wheel (-5..+5 V, stays where left)
- *   KNOB 1..4              current page parameters (PATCH PANEL: slot, source, dest, turn left to unplug)
+ *   KNOB 1..4              the page's knobs (PATCH PANEL: cable, one end, the other end, turn left to unplug)
  *   SEL (held)             KNOB 1..4 fine: a sixteenth of a step a detent (not the switches, not the patch panel);
  *                          a coarse turn after them snaps to the next even step
  *   HOME/FX/ENV/LFO/EDIT   jump to VCOs, filters, envelopes, MG, or patch panel/ESP
@@ -34,6 +34,7 @@ static ms20_t syn;
 static ms20_patch_t patch;                      /* main-loop working copy; published to audio_patch[] via patch_commit() */
 static ms20_patch_t audio_patch[2];
 static volatile uint32_t audio_patch_idx;
+static struct { uint8_t on, c, end, k, m, j; } bump;   /* the patch page's last plug out of its jack (plug_end) */
 static ms20_ctl_t ctl;
 static volatile uint32_t cpu_peak;              /* the render's time for 256 frames, of 5800 us */
 static uint8_t syn_ok;
@@ -95,45 +96,49 @@ static void app_audio(int32_t *out, uint32_t n)
 
 /* ---- the controls: what the screen calls them and how it shows them */
 enum { K_DIAL, K_BI, K_ENUM };                  /* 0.0 .. 10.0; -5.0 .. +5.0; one of four names */
-typedef struct { const char *label; uint8_t kind; const char *const *names; } pinfo_t;
+typedef struct { uint8_t kind; const char *const *names; } pinfo_t;   /* (the panel's words for each: LOOK) */
 static const char *const N_W1[4] = {"TRI", "SAW", "PULSE", "NOISE"};
 static const char *const N_W2[4] = {"SAW", "SQR", "PULSE", "RING"};
 static const char *const N_S1[4] = {"32'", "16'", "8'", "4'"};
 static const char *const N_S2[4] = {"16'", "8'", "4'", "2'"};
 static const pinfo_t PINFO[MS_NPARAM] = {
-    [P_V1WAVE] = {"WAVE", K_ENUM, N_W1}, [P_V1PW] = {"PW", K_DIAL, 0}, [P_V1SCALE] = {"SCALE", K_ENUM, N_S1},
-    [P_PORTA] = {"PORTA", K_DIAL, 0}, [P_V2WAVE] = {"WAVE", K_ENUM, N_W2}, [P_V2PITCH] = {"PITCH", K_BI, 0},
-    [P_V2SCALE] = {"SCALE", K_ENUM, N_S2}, [P_TUNE] = {"TUNE", K_BI, 0}, [P_MIX1] = {"VCO 1", K_DIAL, 0},
-    [P_MIX2] = {"VCO 2", K_DIAL, 0}, [P_FM_MG] = {"FM MG", K_DIAL, 0}, [P_FM_EG] = {"FM EG1", K_DIAL, 0},
-    [P_HP_CUT] = {"CUTOFF", K_DIAL, 0}, [P_HP_PEAK] = {"PEAK", K_DIAL, 0}, [P_HP_MG] = {"MG", K_DIAL, 0},
-    [P_HP_EG] = {"EG2", K_DIAL, 0}, [P_LP_CUT] = {"CUTOFF", K_DIAL, 0}, [P_LP_PEAK] = {"PEAK", K_DIAL, 0},
-    [P_LP_MG] = {"MG", K_DIAL, 0}, [P_LP_EG] = {"EG2", K_DIAL, 0}, [P_MG_WAVE] = {"MG WAVE", K_DIAL, 0},
-    [P_MG_RATE] = {"MG RATE", K_DIAL, 0}, [P_E1_DELAY] = {"E1 DLY", K_DIAL, 0}, [P_E1_ATK] = {"E1 ATK", K_DIAL, 0},
-    [P_E1_REL] = {"E1 REL", K_DIAL, 0}, [P_E2_HOLD] = {"E2 HOLD", K_DIAL, 0}, [P_E2_ATK] = {"ATTACK", K_DIAL, 0},
-    [P_E2_DEC] = {"DECAY", K_DIAL, 0}, [P_E2_SUS] = {"SUSTAIN", K_DIAL, 0}, [P_E2_REL] = {"RELEASE", K_DIAL, 0},
-    [P_VOLUME] = {"VOLUME", K_DIAL, 0}, [P_ESP_CV] = {"CV ADJ", K_BI, 0},
-    [P_ESP_LEVEL] = {"LEVEL", K_DIAL, 0}, [P_ESP_LOW] = {"LOW CUT", K_DIAL, 0}, [P_ESP_HIGH] = {"HI CUT", K_DIAL, 0},
-    [P_ESP_THR] = {"THRESH", K_DIAL, 0},
+    [P_V1WAVE] = {K_ENUM, N_W1}, [P_V1PW] = {K_DIAL, 0}, [P_V1SCALE] = {K_ENUM, N_S1},
+    [P_PORTA] = {K_DIAL, 0}, [P_V2WAVE] = {K_ENUM, N_W2}, [P_V2PITCH] = {K_BI, 0},
+    [P_V2SCALE] = {K_ENUM, N_S2}, [P_TUNE] = {K_BI, 0}, [P_MIX1] = {K_DIAL, 0},
+    [P_MIX2] = {K_DIAL, 0}, [P_FM_MG] = {K_DIAL, 0}, [P_FM_EG] = {K_DIAL, 0},
+    [P_HP_CUT] = {K_DIAL, 0}, [P_HP_PEAK] = {K_DIAL, 0}, [P_HP_MG] = {K_DIAL, 0},
+    [P_HP_EG] = {K_DIAL, 0}, [P_LP_CUT] = {K_DIAL, 0}, [P_LP_PEAK] = {K_DIAL, 0},
+    [P_LP_MG] = {K_DIAL, 0}, [P_LP_EG] = {K_DIAL, 0}, [P_MG_WAVE] = {K_DIAL, 0},
+    [P_MG_RATE] = {K_DIAL, 0}, [P_E1_DELAY] = {K_DIAL, 0}, [P_E1_ATK] = {K_DIAL, 0},
+    [P_E1_REL] = {K_DIAL, 0}, [P_E2_HOLD] = {K_DIAL, 0}, [P_E2_ATK] = {K_DIAL, 0},
+    [P_E2_DEC] = {K_DIAL, 0}, [P_E2_SUS] = {K_DIAL, 0}, [P_E2_REL] = {K_DIAL, 0},
+    [P_VOLUME] = {K_DIAL, 0}, [P_ESP_CV] = {K_BI, 0},
+    [P_ESP_LEVEL] = {K_DIAL, 0}, [P_ESP_LOW] = {K_DIAL, 0}, [P_ESP_HIGH] = {K_DIAL, 0},
+    [P_ESP_THR] = {K_DIAL, 0},
 };
 #define NPAGE 10u
 #define PG_PATCH 9u
-static const struct { const char *name; uint8_t p[4]; } PAGE[NPAGE] = {
-    {"VCO 1", {P_V1WAVE, P_V1PW, P_V1SCALE, P_PORTA}},
-    {"VCO 2", {P_V2WAVE, P_V2PITCH, P_V2SCALE, P_TUNE}},
-    {"MIXER / FM", {P_MIX1, P_MIX2, P_FM_MG, P_FM_EG}},
-    {"HIGH PASS", {P_HP_CUT, P_HP_PEAK, P_HP_MG, P_HP_EG}},
-    {"LOW PASS", {P_LP_CUT, P_LP_PEAK, P_LP_MG, P_LP_EG}},
-    {"MG / EG 1", {P_MG_WAVE, P_MG_RATE, P_E1_ATK, P_E1_REL}},
-    {"EG 2", {P_E2_ATK, P_E2_DEC, P_E2_SUS, P_E2_REL}},
-    {"MORE", {P_E1_DELAY, P_E2_HOLD, P_VOLUME, P_ESP_CV}},
-    {"EXT SIGNAL PROC", {P_ESP_LEVEL, P_ESP_LOW, P_ESP_HIGH, P_ESP_THR}},
-    {"PATCH PANEL", {0, 0, 0, 0}},
+static const struct { uint8_t p[4]; } PAGE[NPAGE] = {   /* each page's knobs, in order; its titles: SECT */
+    {{P_V1WAVE, P_V1PW, P_V1SCALE, P_PORTA}},
+    {{P_V2WAVE, P_V2PITCH, P_V2SCALE, P_TUNE}},
+    {{P_MIX1, P_MIX2, P_FM_MG, P_FM_EG}},
+    {{P_HP_CUT, P_HP_PEAK, P_HP_MG, P_HP_EG}},
+    {{P_LP_CUT, P_LP_PEAK, P_LP_MG, P_LP_EG}},
+    {{P_MG_WAVE, P_MG_RATE, P_E1_ATK, P_E1_REL}},
+    {{P_E2_ATK, P_E2_DEC, P_E2_SUS, P_E2_REL}},
+    {{P_E1_DELAY, P_E2_HOLD, P_VOLUME, P_ESP_CV}},
+    {{P_ESP_LEVEL, P_ESP_LOW, P_ESP_HIGH, P_ESP_THR}},
+    {{0, 0, 0, 0}},
 };
-static const char *const SRC_NAME[MS_NSRC] = {"-", "KBD CV", "KBD TRIG", "MG TRI", "MG RECT", "EG1 OUT", "EG1 REV", "EG2 REV",
-    "S&H OUT", "VCA OUT", "WHITE", "PINK", "WHEEL", "SWITCH", "SIGNAL", "PHONES", "ESP AMP", "ESP BPF", "ESP F-V", "ESP ENV",
-    "ESP TRIG", "VCO 1 *", "VCO 2 *"};          /* (*: not a jack on an MS-20) */
-static const char *const DST_NAME[MS_NDST] = {"-", "TOTAL", "FREQ", "VCO1+2 CV", "VCO2 CV", "EXT SIG", "HP CUTOFF", "LP CUTOFF",
-    "INIT GAIN", "TRIG IN", "EG1 TRIG", "S&H IN", "S&H CLOCK", "VCA IN", "VCA CTRL", "ESP IN"};
+/* the jacks as the MS-20's panel prints them: its own label, after the name of the box it belongs to where the label alone
+ * (OUT, IN, CLOCK) would not say which jack. The MG's two OUTs are told apart on the panel by a picture of the wave:
+ * TRIANGLE and SQUARE here, the picture on the screen (jack_mark). (*: an FM-1 jack, not on an MS-20) */
+static const char *const SRC_NAME[MS_NSRC] = {"-", "KBD CV OUT", "KBD TRIG OUT", "MG OUT TRIANGLE", "MG OUT SQUARE",
+    "EG 1 OUT", "EG 1 REV OUT", "EG 2 REV OUT", "S&H OUT", "VCA OUT", "WHITE", "PINK", "WHEEL", "SWITCH", "SIGNAL OUT",
+    "PHONES", "AMP OUT", "BAND PASS OUT", "F-V CV OUT", "ENV OUT", "ESP TRIG OUT", "VCO 1 *", "VCO 2 *"};
+static const char *const DST_NAME[MS_NDST] = {"-", "TOTAL", "FREQ", "VCO 1+2 CV IN", "VCO 2 CV IN", "EXT SIGNAL IN",
+    "HP CUTOFF FREQ", "LP CUTOFF FREQ", "INITIAL GAIN", "TRIG IN", "EG 1 TRIG IN", "S&H IN", "S&H CLOCK", "VCA IN",
+    "VCA CONTROL INPUT", "SIGNAL IN"};
 static const char *jack_name(uint32_t j)
 {
     return j == 0u || j >= MS_NJACK ? "-" : j < MS_NSRC ? SRC_NAME[j] : DST_NAME[j - (MS_NSRC - 1u)];
@@ -157,7 +162,7 @@ static const ms20_patch_t FACTORY[NPRESET] = {
         .cable = {{MS_JACK_OUT(SRC_EG2_REV), MS_JACK_IN(DST_LP_CUT)}}},
     /* The "Da Funk" lead as the same series sets it: two sawtooths a fourth apart, both PEAKs at 8, and EG1's OUT
      * (0 V rising to +5 V) into the high-pass's CUTOFF FREQ: the high-pass sweeps up into every note. */
-    {.name = "DA FUNK", .p = {BASE, [P_V2SCALE] = W(0), [P_V2PITCH] = 97, [P_MIX1] = K(9), [P_MIX2] = K(9), [P_PORTA] = K(2.3),
+    {.name = "DA FUNK", .p = {BASE, [P_V2SCALE] = W(0), [P_V2PITCH] = 99, [P_MIX1] = K(9), [P_MIX2] = K(9), [P_PORTA] = K(2.3),
         [P_HP_CUT] = K(0.5), [P_HP_PEAK] = K(8), [P_HP_EG] = K(9), [P_LP_CUT] = K(9.5), [P_LP_PEAK] = K(8),
         [P_E1_ATK] = K(1.5), [P_E1_REL] = K(5), [P_E2_REL] = K(3)},
         .cable = {{MS_JACK_OUT(SRC_EG1), MS_JACK_IN(DST_HP_CUT)}}},
@@ -168,7 +173,7 @@ static const ms20_patch_t FACTORY[NPRESET] = {
     /* the high-pass singing along (PEAK just past where it starts), swept by the MG */
     {.name = "HP SQUEAL", .p = {BASE, [P_V1SCALE] = W(1), [P_HP_CUT] = K(4.5), [P_HP_PEAK] = K(9), [P_HP_MG] = K(6),
         [P_MG_RATE] = K(0.8), [P_E2_REL] = K(3)}},
-    {.name = "RING BELL", .p = {BASE, [P_V1WAVE] = W(2), [P_MIX1] = 0, [P_V2WAVE] = W(3), [P_V2PITCH] = 98, [P_MIX2] = K(10),
+    {.name = "RING BELL", .p = {BASE, [P_V1WAVE] = W(2), [P_MIX1] = 0, [P_V2WAVE] = W(3), [P_V2PITCH] = 100, [P_MIX2] = K(10),
         [P_LP_CUT] = K(7.5), [P_LP_EG] = K(5), [P_E2_DEC] = K(5), [P_E2_SUS] = 0, [P_E2_REL] = K(5)}},
     /* The MS-20's "sample and hold" follows while its clock is high: the MG's rectangle, made narrow by WAVE FORM,
      * lets a moment of noise through and holds it. S&H OUT into TOTAL: the MG / T.EXT knobs now turn it up. */
@@ -221,7 +226,7 @@ static const ms20_patch_t FACTORY[NPRESET] = {
         [P_MIX2] = K(9.5), [P_HP_CUT] = K(1.8), [P_HP_PEAK] = K(5.5), [P_LP_CUT] = K(3.8), [P_LP_PEAK] = K(7.2),
         [P_LP_EG] = K(8.5), [P_E2_DEC] = K(1.9), [P_E2_SUS] = K(1), [P_E2_REL] = K(1)}},
     /* Fad Gadget - "Collapsing New People" (1984): metallic ring-mod industrial bass/lead */
-    {.name = "FAD GADGET", .p = {BASE, [P_V1SCALE] = W(1), [P_V2WAVE] = W(3), [P_V2SCALE] = W(1), [P_V2PITCH] = 83,
+    {.name = "FAD GADGET", .p = {BASE, [P_V1SCALE] = W(1), [P_V2WAVE] = W(3), [P_V2SCALE] = W(1), [P_V2PITCH] = 84,
         [P_MIX1] = K(8.5), [P_MIX2] = K(6.5), [P_HP_CUT] = K(2.5), [P_HP_PEAK] = K(6), [P_LP_CUT] = K(4.8),
         [P_LP_PEAK] = K(7), [P_LP_EG] = K(8), [P_E2_DEC] = K(2.4), [P_E2_SUS] = K(1.5), [P_E2_REL] = K(1.5)}},
     /* Jean-Michel Jarre - "Equinoxe" / "Magnetic Fields" (1978-81): dual-filter cosmic lead (EG1 -> HPF) */
@@ -264,8 +269,9 @@ static struct { uint8_t oct, preset; } set = {0, 1};
 
 /* Bank in flash (blob 0): format version followed by NPRESET patches. Format 3 = 26 presets, jack-pair cables;
  * format 4 = and the knobs' sixteenths (ms20_patch_t.f). Format 3 and the headerless bank before it still load, f 0:
- * every knob where it was saved. */
-#define BANK_FORMAT 4u
+ * every knob where it was saved. Format 5: VCO 2's PITCH a step of 20 cents, not the circuit's 21.07 (ms20.h): a bank
+ * from before has each PITCH moved to where it sounds the same, to the nearest sixteenth (pitch_v5). */
+#define BANK_FORMAT 5u
 typedef struct { uint8_t p[MS_NPARAM], cable[MS_NCABLE][2]; char name[12]; } patch3_t;   /* a patch, format 3 and before */
 _Static_assert(sizeof(patch3_t) == 64u && __builtin_offsetof(ms20_patch_t, f) == sizeof(patch3_t), "f follows the old patch");
 static union {
@@ -293,11 +299,21 @@ static void bank_old(const patch3_t *o)        /* a bank from before format 4: e
     for (i = 0; i < NPRESET; i++)
         memcpy(&bank[i], &o[i], sizeof o[i]);
 }
+static void pitch_v5(void)                     /* PITCH in a bank from before format 5: the same pitch, in 1.25 cent sixteenths */
+{
+    uint32_t i;
+    for (i = 0; i < NPRESET; i++) {             /* (2.230 octaves / 2032 a sixteenth was 1.3169 cents: 669 / 635 of 1.25) */
+        int32_t q = (int32_t)ms20_knob(&bank[i], P_V2PITCH) - 64 * (int32_t)MS_FINE;
+        q = (q * 669 + (q < 0 ? -317 : 317)) / 635;
+        ms20_set_knob(&bank[i], P_V2PITCH, 64 * (int32_t)MS_FINE + q);
+    }
+}
 static int bank_load(void)
 {
-    uint32_t i, c;
-    if (!blob_load(0, &store.v4, sizeof store.v4) && store.v4.format == BANK_FORMAT) {
+    uint32_t i, c, old = 1;                     /* old: a bank from before format 5 */
+    if (!blob_load(0, &store.v4, sizeof store.v4) && (store.v4.format == BANK_FORMAT || store.v4.format == 4u)) {
         memcpy(bank, store.v4.bank, sizeof bank);
+        old = store.v4.format == 4u;
     } else if (!blob_load(0, &store.v3, sizeof store.v3) && store.v3.format == 3u) {
         bank_old(store.v3.bank);
     } else if (!blob_load(0, store.v2, sizeof store.v2)) {
@@ -312,6 +328,7 @@ static int bank_load(void)
     } else {
         return -1;
     }
+    if (old) pitch_v5();
     bank_fill();
     return 0;
 }
@@ -327,6 +344,7 @@ static uint32_t eg_shown[2];                    /* the span EG1's and EG2's grap
 static void load_preset(uint32_t i)
 {
     memcpy(&patch, &bank[i % NPRESET], sizeof patch);
+    bump.on = 0;
     patch_commit();
     eg_shown[0] = eg_shown[1] = 0;              /* (another patch: its envelopes' own spans, no hysteresis) */
 }
@@ -524,31 +542,32 @@ static void vline(int32_t x, int32_t y, int32_t h, uint16_t c) { cv_rect(x, y, 1
 
 /* the switches' and the scales' little pictures, centred on (x, y) in q: as printed on the panel */
 enum { M_TRI = 1, M_SAW, M_RAMP, M_SQR, M_PULSE, M_NARROW, M_NOISE, M_PWM };
+static uint16_t mark_ink = C_INK;             /* (the MG graph's caption draws them in its traces' colours) */
 static void mark(int32_t m, int32_t x, int32_t y)
 {
     const int32_t w = 56, h = 42, s = 9;        /* half width, half height, stroke (q) */
     switch (m) {
-    case M_TRI: cv_seg(x - w, y + h, x, y - h, s, C_INK); cv_seg(x, y - h, x + w, y + h, s, C_INK); break;
-    case M_SAW: cv_seg(x - w, y + h, x - w, y - h, s, C_INK); cv_seg(x - w, y - h, x + w, y + h, s, C_INK); break;
-    case M_RAMP: cv_seg(x - w, y + h, x + w, y - h, s, C_INK); cv_seg(x + w, y - h, x + w, y + h, s, C_INK); break;
+    case M_TRI: cv_seg(x - w, y + h, x, y - h, s, mark_ink); cv_seg(x, y - h, x + w, y + h, s, mark_ink); break;
+    case M_SAW: cv_seg(x - w, y + h, x - w, y - h, s, mark_ink); cv_seg(x - w, y - h, x + w, y + h, s, mark_ink); break;
+    case M_RAMP: cv_seg(x - w, y + h, x + w, y - h, s, mark_ink); cv_seg(x + w, y - h, x + w, y + h, s, mark_ink); break;
     case M_SQR: case M_PULSE: case M_NARROW: {
         int32_t f = m == M_SQR ? 0 : m == M_PULSE ? -w * 5 / 10 : -w * 7 / 10;
-        cv_seg(x - w, y + h, x - w, y - h, s, C_INK); cv_seg(x - w, y - h, x + f, y - h, s, C_INK);
-        cv_seg(x + f, y - h, x + f, y + h, s, C_INK); cv_seg(x + f, y + h, x + w, y + h, s, C_INK);
+        cv_seg(x - w, y + h, x - w, y - h, s, mark_ink); cv_seg(x - w, y - h, x + f, y - h, s, mark_ink);
+        cv_seg(x + f, y - h, x + f, y + h, s, mark_ink); cv_seg(x + f, y + h, x + w, y + h, s, mark_ink);
         break;
     }
     case M_NOISE: {
         static const int8_t ys[8] = {0, -10, 6, -4, 10, -8, 3, 0};
         int32_t i;
         for (i = 0; i < 7; i++)
-            cv_seg(x - w + i * 2 * w / 7, y + ys[i] * h / 10, x - w + (i + 1) * 2 * w / 7, y + ys[i + 1] * h / 10, s, C_INK);
+            cv_seg(x - w + i * 2 * w / 7, y + ys[i] * h / 10, x - w + (i + 1) * 2 * w / 7, y + ys[i + 1] * h / 10, s, mark_ink);
         break;
     }
     case M_PWM:                                 /* a pulse whose width moves: an arrow across its top */
         mark(M_PULSE, x, y);
-        cv_seg(x - w, y - h - 24, x + w, y - h - 24, 7, C_INK);
-        cv_seg(x + w, y - h - 24, x + w - 20, y - h - 40, 7, C_INK);
-        cv_seg(x - w, y - h - 24, x - w + 20, y - h - 40, 7, C_INK);
+        cv_seg(x - w, y - h - 24, x + w, y - h - 24, 7, mark_ink);
+        cv_seg(x + w, y - h - 24, x + w - 20, y - h - 40, 7, mark_ink);
+        cv_seg(x - w, y - h - 24, x - w + 20, y - h - 40, 7, mark_ink);
         break;
     }
 }
@@ -586,7 +605,7 @@ static const sect_t SECT[NPAGE][4] = {
     {{"VOLTAGE CONTROLLED", "LOWPASS FILTER", 0, 4}},
     {{"MODULATION", "GENERATOR", 0, 2}, {"ENVELOPE", "GENERATOR 1", 2, 2}},
     {{"ENVELOPE", "GENERATOR 2", 0, 4}},
-    {{"EG 1", 0, 0, 1}, {"EG 2", 0, 1, 1}, {"OUTPUT", 0, 2, 1}, {"F-V", "CONVERTER", 3, 1}},
+    {{"EG 1", 0, 0, 1}, {"EG 2", 0, 1, 1}, {"", 0, 2, 1}, {"F-V", "CONVERTER", 3, 1}},   /* (VOLUME: no box on the panel) */
     {{"EXTERNAL SIGNAL", "PROCESSOR", 0, 4}},
     {{"PATCH PANEL", 0, 0, 4}},
 };
@@ -716,6 +735,19 @@ static void draw_col(uint32_t pg, uint32_t k)   /* one knob's column of the band
     cv_blit(k * (uint32_t)COL_W, 0);
 }
 
+/* one end of a cable on the patch page: the jack's name in w pixels (smaller if it must be), the MG's OUTs with the
+ * picture of their wave as the panel has it; "LOOSE" if only the other end is in, "-" if neither */
+static void jack_text(int32_t x, int32_t y, int32_t w, uint32_t j, uint32_t other, uint16_t col)
+{
+    const char *n = j ? jack_name(j) : other ? "LOOSE" : "-";
+    const felucca_font_t *f;
+    int32_t m = j == MS_JACK_OUT(SRC_MG_TRI) ? M_TRI : j == MS_JACK_OUT(SRC_MG_RECT) ? M_SQR : 0;
+    if (m) n = "MG OUT";
+    f = text_w(&FONT_TTL, n) + (m ? 18 : 0) > w ? &FONT_LBL : &FONT_TTL;
+    x = cv_text(x, y, f, n, j ? col : C_INK2);
+    if (m) mark(m, (x + 9) * 16, (y + 4) * 16);
+}
+
 static void draw_patch(uint32_t sel, int32_t y0, uint32_t h)   /* the patch panel: eight cables, the chosen one lit */
 {
     uint32_t c;
@@ -729,13 +761,13 @@ static void draw_patch(uint32_t sel, int32_t y0, uint32_t h)   /* the patch pane
         uint16_t col = a || b ? C_INK : C_INK2;
         if (c == sel) cv_rect(2, y, 236, 22, C_SEL);
         text_c(10, y + 7, &FONT_LBL, (const char[]){(char)('1' + c), 0}, C_INK2);
-        if (a || b) cv_seg(20 * 16, q, 28 * 16, q, 48, CABLE_C[c]);   /* the cable's colour, as on the Mac panel */
-        else cv_seg(20 * 16, q, 28 * 16, q, 10, C_RULE);
-        cv_text(36, y + 7, &FONT_TTL, a ? jack_name(a) : b ? "LOOSE" : "-", a ? col : C_INK2);
-        cv_seg(124 * 16, q, 138 * 16, q, 9, C_INK2);       /* the panel's arrow */
-        cv_seg(138 * 16, q, 133 * 16, q - 56, 9, C_INK2);
-        cv_seg(138 * 16, q, 133 * 16, q + 56, 9, C_INK2);
-        cv_text(146, y + 7, &FONT_TTL, b ? jack_name(b) : a ? "LOOSE" : "-", b ? col : C_INK2);
+        if (a || b) cv_seg(18 * 16, q, 26 * 16, q, 48, CABLE_C[c]);   /* the cable's colour, as on the Mac panel */
+        else cv_seg(18 * 16, q, 26 * 16, q, 10, C_RULE);
+        jack_text(32, y + 7, 92, a, b, col);
+        cv_seg(127 * 16, q, 139 * 16, q, 9, C_INK2);       /* the panel's arrow */
+        cv_seg(139 * 16, q, 134 * 16, q - 56, 9, C_INK2);
+        cv_seg(139 * 16, q, 134 * 16, q + 56, 9, C_INK2);
+        jack_text(144, y + 7, 92, b, a, col);
     }
     cv_oy = 0;
     cv_blit(0, (uint32_t)y0);
@@ -990,13 +1022,13 @@ static uint32_t graph_scope(int32_t top, int32_t h, const int32_t fs[2], uint32_
 /* each page's scope: OUT, the signal (C_OUT), and IN, what went into that stage (C_IN), their full scales (mV) and
  * captions. (The filters work at a few hundred millivolts inside the KORG35: their scale is twenty times finer.) */
 static const struct { uint8_t src[2]; uint16_t fs[2]; const char *name, *scale, *out, *in; } SCOPE[NPAGE] = {
-    {{SRC_VCO1, 0}, {5000, 0}, "VCO 1", "+-5 V", "VCO-1 OUT", 0},
-    {{SRC_VCO2, 0}, {5000, 0}, "VCO 2", "+-5 V", "VCO-2 OUT", 0},
-    {{MS_SCOPE_MIX, 0}, {5000, 0}, "MIXER", "+-5 V", "VCO 1 + VCO 2 -> FILT INPUT", 0},
-    {{MS_SCOPE_HP, MS_SCOPE_MIX}, {250, 5000}, "HIGH PASS", "+-0.25 V", "OUT: HP OUTPUT", "IN: FILT INPUT"},
-    {{MS_SCOPE_LP, MS_SCOPE_HP}, {250, 250}, "LOW PASS", "+-0.25 V", "OUT: LP OUTPUT", "IN: HP OUTPUT"},
+    {{SRC_VCO1, 0}, {5000, 0}, "VCO 1", "+-5 V", "VCO 1", 0},
+    {{SRC_VCO2, 0}, {5000, 0}, "VCO 2", "+-5 V", "VCO 2", 0},
+    {{MS_SCOPE_MIX, 0}, {5000, 0}, "VCO MIXER", "+-5 V", "VCO MIXER -> HP FILTER", 0},
+    {{MS_SCOPE_HP, MS_SCOPE_MIX}, {250, 5000}, "HP FILTER", "+-0.25 V", "OUT: HP FILTER", "IN: VCO MIXER"},
+    {{MS_SCOPE_LP, MS_SCOPE_HP}, {250, 250}, "LP FILTER", "+-0.25 V", "OUT: LP FILTER", "IN: HP FILTER"},
     {{0, 0}, {0, 0}, 0, 0, 0, 0}, {{0, 0}, {0, 0}, 0, 0, 0, 0}, {{0, 0}, {0, 0}, 0, 0, 0, 0},
-    {{SRC_ESP_BPF, 0}, {5000, 0}, "ESP", "+-5 V", "ESP BAND PASS OUT", 0},
+    {{SRC_ESP_BPF, 0}, {5000, 0}, "BAND PASS FILTER", "+-5 V", "BAND PASS OUT", 0},
     {{0, 0}, {0, 0}, 0, 0, 0, 0},
 };
 #define GRAPH_TOP 11                            /* the traces' area in the strip */
@@ -1032,14 +1064,14 @@ static uint32_t graph_compute(uint32_t pg)      /* 0: nothing new to show */
         gr_col[0] = C_OUT; gr_col[1] = C_IN; gr_n = 2;
         graph_eg1(0, 128, 108, GRAPH_TOP, GRAPH_HT, 1);
         gr_l2 = eg_title(gr_t2, "EG 1", 0u);
-        gr_cl = "MG TRI"; gr_ccl = C_OUT;
-        gr_cr = "MG RECT"; gr_ccr = C_IN; gr_inline = 1;
-        gr_c2 = "EG-1 OUT";
+        gr_cl = "MG OUT"; gr_ccl = C_INK2;      /* (and the panel's pictures of its two waves: gr_inline) */
+        gr_inline = 1;
+        gr_c2 = "EG 1 OUT";
     } else if (pg == 6u) {                      /* EG 2 */
         graph_eg2(0, 4, 232, GRAPH_TOP, GRAPH_HT, 1);
         gr_l1 = eg_title(gr_t1, "EG 2", 1u);
         gr_col[0] = C_OUT; gr_n = 1;
-        gr_cl = "EG-2 OUT"; gr_ccl = C_OUT;
+        gr_cl = "EG 2"; gr_ccl = C_OUT;
         gr_cr = "- - -  KEY UP"; gr_ccr = C_INK2;
     } else if (pg == 7u) {                      /* MORE: both envelopes with DELAY and HOLD */
         graph_eg1(0, 4, 112, GRAPH_TOP, GRAPH_HT, 1);
@@ -1047,8 +1079,8 @@ static uint32_t graph_compute(uint32_t pg)      /* 0: nothing new to show */
         gr_l1 = eg_title(gr_t1, "EG 1", 0u);
         gr_l2 = eg_title(gr_t2, "EG 2", 1u);
         gr_col[0] = gr_col[1] = C_OUT; gr_n = 2;
-        gr_cl = "EG-1 OUT"; gr_ccl = C_OUT;
-        gr_c2 = "EG-2 OUT";
+        gr_cl = "EG 1 OUT"; gr_ccl = C_OUT;
+        gr_c2 = "EG 2";
     }
     return 1;
 }
@@ -1075,8 +1107,14 @@ static void graph_paint(int32_t y0, uint32_t h)   /* rows y0 .. y0 + h of the st
     if (gr_l2) cv_text(gr_mid >= 0 ? 8 + text_w(&FONT_LBL, gr_l1) : 128, 0, &FONT_LBL, gr_l2, gr_mid >= 0 ? C_RULE : C_INK2);
     if (gr_cl) cv_text(4, GRAPH_TOP + GRAPH_HT + 4, &FONT_NUM, gr_cl, gr_ccl);
     if (gr_c2) cv_text(128, GRAPH_TOP + GRAPH_HT + 4, &FONT_NUM, gr_c2, C_OUT);
-    if (gr_cr)                                  /* (the MG's RECT: beside TRI, under its own half) */
-        cv_text(gr_inline ? 10 + text_w(&FONT_NUM, gr_cl) : 236 - text_w(&FONT_NUM, gr_cr), GRAPH_TOP + GRAPH_HT + 4, &FONT_NUM, gr_cr, gr_ccr);
+    if (gr_inline) {                            /* the MG: MG OUT and its two waves as the panel draws them, each in the
+                                                   colour of its trace */
+        int32_t x = 4 + text_w(&FONT_NUM, gr_cl) + 10, y = (GRAPH_TOP + GRAPH_HT + 4 + 3) * 16;
+        mark_ink = C_OUT; mark(M_TRI, x * 16, y);
+        mark_ink = C_IN; mark(M_SQR, (x + 14) * 16, y);
+        mark_ink = C_INK;
+    } else if (gr_cr)
+        cv_text(236 - text_w(&FONT_NUM, gr_cr), GRAPH_TOP + GRAPH_HT + 4, &FONT_NUM, gr_cr, gr_ccr);
     if (gr_r[0]) cv_text(236 - text_w(&FONT_LBL, gr_r), 0, &FONT_LBL, gr_r, C_INK2);
     cv_oy = 0;
     cv_blit(0, GRAPH_Y + (uint32_t)y0);
@@ -1197,6 +1235,7 @@ static int app_sysex(const uint8_t *p, uint32_t n)
     if (n < 6u || p[0] != LINK_ID || p[5] != LINK_CABLES)
         return 0;                               /* not ours: the update code's, or nobody's */
     if (!link_cables_take(p, n, patch.cable)) {
+        bump.on = 0;
         patch_commit();
         midi_edit = (midi_edit & 0x100u) | 1u;  /* (the main loop redraws and marks the sound edited) */
     }
@@ -1217,6 +1256,21 @@ static void turn(uint32_t pi, int32_t e, int fine)   /* a knob: e detents; fine 
         patch.p[pi] = (uint8_t)W(v);
     } else if (fine) {
         ms20_set_knob(&patch, pi, (int32_t)ms20_knob(&patch, pi) + e);
+    } else if (pi == P_V2PITCH) {               /* VCO 2's PITCH: a detent is a semitone (five steps of 20 cents, ms20.h), on
+                                                   the semitones from the middle, so turning it lands on intervals: 35 steps
+                                                   up a fifth, 60 an octave. Off one (SEL, MIDI, an old patch), the first
+                                                   detent goes to the next semitone that way; no further than an octave */
+        int32_t n = (int32_t)ms20_knob(&patch, pi), c = 64 * (int32_t)MS_FINE, g = 5 * (int32_t)MS_FINE, r = n - c, k, t;
+        k = r >= 0 ? r / g : -((-r + g - 1) / g);   /* the semitone at or below (floor) */
+        if (k * g != r) {
+            k += e > 0 ? 1 : 0;
+            e += e > 0 ? -1 : 1;
+        }
+        k += e;
+        k = k > 12 ? 12 : k < -12 ? -12 : k;
+        t = c + k * g;
+        if ((e > 0 && t < n) || (e < 0 && t > n)) t = n;   /* (past the octave already: no turning back for it) */
+        ms20_set_knob(&patch, pi, t);
     } else {                                    /* a coarse detent is two steps, a fast one four */
         int32_t n = (int32_t)ms20_knob(&patch, pi), g = 2 * (int32_t)MS_FINE, s = (e > 2 || e < -2 ? 4 : 2) * (int32_t)MS_FINE;
         if (patch.f[pi]) {                      /* off a fine position: the first detent snaps to the next even step */
@@ -1269,17 +1323,26 @@ static void link_service(uint32_t now)
 }
 
 /* the patch page's KNOB 2 / KNOB 3: one end of the chosen cable to the next jack (any jack, or none: a loose end). A jack
- * takes one plug, so one already in it comes out (that cable keeps its other end, loose) */
+ * takes one plug, so one already in it comes out (that cable keeps its other end, loose); but only for as long as the
+ * moving plug stays there. Turned on past it, the plug it bumped goes back in, so scrolling through the jacks to the one
+ * wanted leaves the cables passed on the way as they were. Anything else on the page, or leaving it, keeps the bump. */
 static void plug_end(uint32_t c, uint32_t end, int32_t e)
 {
-    uint32_t j = (uint32_t)((int32_t)patch.cable[c][end] + e + 4 * (int32_t)MS_NJACK) % MS_NJACK, k, m;
+    uint32_t j, k, m;
+    if (bump.on && bump.c == c && bump.end == end && patch.cable[c][end] == bump.j && !patch.cable[bump.k][bump.m])
+        patch.cable[bump.k][bump.m] = bump.j;           /* (moving on: what it bumped goes back) */
+    bump.on = 0;
+    j = (uint32_t)((int32_t)patch.cable[c][end] + e + 4 * (int32_t)MS_NJACK) % MS_NJACK;
     if (j && j == patch.cable[c][end ^ 1u])          /* (not both ends in one jack: step past it) */
         j = (uint32_t)((int32_t)j + (e > 0 ? 1 : -1) + (int32_t)MS_NJACK) % MS_NJACK;
     patch.cable[c][end] = (uint8_t)j;
     for (k = 0; k < MS_NCABLE; k++)
         for (m = 0; m < 2u; m++)
-            if (j && (k != c || m != end) && patch.cable[k][m] == j)
+            if (j && (k != c || m != end) && patch.cable[k][m] == j) {
                 patch.cable[k][m] = 0;
+                bump.on = 1; bump.c = (uint8_t)c; bump.end = (uint8_t)end;
+                bump.k = (uint8_t)k; bump.m = (uint8_t)m; bump.j = (uint8_t)j;
+            }
     patch_commit();
 }
 
@@ -1381,6 +1444,7 @@ static void app_main(void)
             ctl.wheel = wv < -127 ? -127 : wv > 127 ? 127 : wv;
             redraw |= 8u;
         }
+        if (page != PG_PATCH) bump.on = 0;      /* (off the patch panel: a plug bumped there stays out) */
         fine = (fm1_in.buttons >> BTN_SEL & 1u) && page != PG_PATCH;   /* SEL held: the knobs fine (its lamp lit) */
         if (fine != fine_view) { fine_view = fine; redraw |= 15u << 8; }   /* (the readings in three decimals, or one) */
         for (k = 0; k < 4u; k++) {
@@ -1394,6 +1458,7 @@ static void app_main(void)
                 redraw |= 0x100u << k;        /* (just that knob's column) */
                 continue;
             } else if (k == 0u) {
+                bump.on = 0;                    /* (another cable: the bump stands) */
                 sel = (uint32_t)((int32_t)sel + e + 64) % MS_NCABLE;
                 redraw |= 2u;
                 continue;
@@ -1402,6 +1467,7 @@ static void app_main(void)
             } else if (k == 2u) {
                 plug_end(sel, 1u, e);
             } else if (e < 0) {
+                bump.on = 0;
                 patch.cable[sel][0] = patch.cable[sel][1] = 0;
                 patch_commit();
             } else {

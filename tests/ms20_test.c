@@ -108,10 +108,11 @@ static void test_pitch(void)
         run(&p, 0.8);
         CHECK(fabs(cents(pitch(buf + N(0.3), N(0.5)), 110.0 * (1 << i))) < (i == 1 ? 1.5 : 10), "VCO 2 scale %d: %.2f Hz", i, pitch(buf + N(0.3), N(0.5)));
     }
-    /* PITCH: +-1.115 octave (R55 75 k onto R47 100 at 18 mV an octave); MASTER TUNE: +-0.177 */
+    /* PITCH: 20 cents a step, 63 steps up at +5 (the circuit's R55 75 k onto R47 100 would be +-1.115 octave: ms20.h);
+     * MASTER TUNE: +-0.177 */
     fresh(); ctl.note = 57 * 256; ctl.gate = 1; p.p[P_V2SCALE] = W(1); p.p[P_V2PITCH] = 127;
     run(&p, 0.8);
-    CHECK(fabs(cents(pitch(buf + N(0.3), N(0.5)), 220.0) - 1200 * 1.115 * 63 / 63.5) < 15, "PITCH at +5: %+.0f cents", cents(pitch(buf + N(0.3), N(0.5)), 220.0));
+    CHECK(fabs(cents(pitch(buf + N(0.3), N(0.5)), 220.0) - 63 * 20.0) < 15, "PITCH at +5: %+.0f cents", cents(pitch(buf + N(0.3), N(0.5)), 220.0));
     p = init_patch(); p.p[P_TUNE] = 127;
     fresh(); ctl.note = 69 * 256; ctl.gate = 1;
     run(&p, 0.8);
@@ -434,7 +435,7 @@ static void test_panel(void)
 }
 
 /* A knob's sixteenths (ms20_patch_t.f; SEL held on the FM-1): with none, the engine gets exactly p / 127, as before
- * there were any; with them, VCO 2's PITCH moves 2.230 octaves / 2032 a sixteenth: 1.32 cents */
+ * there were any; with them, VCO 2's PITCH moves a sixteenth of its 20 cent step: 1.25 cents */
 static void test_fine(void)
 {
     ms20_patch_t p = init_patch(), q;
@@ -460,9 +461,19 @@ static void test_fine(void)
                     run(&q, 1.5), pitch(buf + N(0.3), N(1.2)))
     f0 = V2HZ(0); f1 = V2HZ(1); f5 = V2HZ(5); f16 = V2HZ(16);
 #undef V2HZ
-    CHECK(fabs(cents(f1, f0) - 2.230 * 1200 / 2032) < 0.1, "PITCH one sixteenth up: %+.3f cents (%.3f)", cents(f1, f0), 2.230 * 1200 / 2032);
-    CHECK(fabs(cents(f5, f0) - 5 * 2.230 * 1200 / 2032) < 0.1, "five sixteenths: %+.3f cents (a slow beat: %.3f Hz)", cents(f5, f0), f5 - f0);
-    CHECK(fabs(cents(f16, f0) - 2.230 * 1200 / 127) < 0.1, "sixteen: a whole step, %+.2f cents", cents(f16, f0));
+    CHECK(fabs(cents(f1, f0) - 1.25) < 0.1, "PITCH one sixteenth up: %+.3f cents (1.25)", cents(f1, f0));
+    CHECK(fabs(cents(f5, f0) - 5 * 1.25) < 0.1, "five sixteenths: %+.3f cents (a slow beat: %.3f Hz)", cents(f5, f0), f5 - f0);
+    CHECK(fabs(cents(f16, f0) - 20.0) < 0.1, "sixteen: a whole step, %+.2f cents", cents(f16, f0));
+    {   /* five steps a semitone, from the middle: the FM-1's PITCH lands on intervals (flat20.c: turn) */
+        static const struct { int st; const char *name; } iv[] = {{7, "a fifth"}, {12, "an octave"}, {-5, "a fourth down"},
+                                                                 {4, "a major third"}, {-12, "an octave down"}};
+        for (i = 0; i < sizeof iv / sizeof iv[0]; i++) {
+            double f;
+            q = p; q.p[P_V2PITCH] = (uint8_t)(64 + 5 * iv[i].st); q.f[P_V2PITCH] = 0;
+            fresh(); ctl.note = 57 * 256; ctl.gate = 1; run(&q, 1.5); f = pitch(buf + N(0.3), N(1.2));
+            CHECK(fabs(cents(f, f0) - 100.0 * iv[i].st) < 0.3, "PITCH %u: %s, %+.2f cents", 64 + 5 * iv[i].st, iv[i].name, cents(f, f0));
+        }
+    }
 }
 
 static void test_fuzz(void)                         /* any knobs, any cables, keys and wheel: finite, bounded, and it recovers */

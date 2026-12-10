@@ -43,9 +43,14 @@ def jname(j):
     if j < NJACK: return DST_NAMES.get(j - NSRC + 1, "?in%d" % j)
     return "?%d" % j
 def cname(c): return (jname(c[0]), jname(c[1]))
-def plug_end(cab, c, end, e):
-    """model of plug_end() in flat20.c: cab is a list of [a, b]; returns a new list"""
+def plug_end(cab, c, end, e, bump=None):
+    """model of plug_end() in flat20.c: cab is a list of [a, b]; returns a new list. bump: a dict carried from one
+    call to the next while the same end keeps turning (the plug it last knocked out goes back in when it moves on)"""
     cab = [list(x) for x in cab]
+    if bump is None: bump = {}
+    b = bump.pop("b", None)
+    if b and b[0] == c and b[1] == end and cab[c][end] == b[4] and not cab[b[2]][b[3]]:
+        cab[b[2]][b[3]] = b[4]
     j = (cab[c][end] + e + 4 * NJACK) % NJACK
     if j and j == cab[c][end ^ 1]:
         j = (j + (1 if e > 0 else -1) + NJACK) % NJACK
@@ -54,6 +59,7 @@ def plug_end(cab, c, end, e):
         for m in range(2):
             if j and (k != c or m != end) and cab[k][m] == j:
                 cab[k][m] = 0
+                bump["b"] = (c, end, k, m, j)
     return [tuple(x) for x in cab]
 STATE_LEN = 7 + 3 + 2 * NPARAM + 2 * NCABLE + 3 + 12 + 1
 LIVE_LEN = 14
@@ -201,6 +207,24 @@ def main():
     check("6 KNOB2 +1 on preset 6: model of plug_end (steals, steps past)", got and got[-1][1]["cab"] == b, (got and got[-1][1]["cab"], b))
     other = lambda cab: sorted(j for c in cab for j in c if j)
     check("6 no jack ever has two plugs after editing", got and len(other(got[-1][1]["cab"])) == len(set(other(got[-1][1]["cab"]))), got and got[-1][1]["cab"])
+    # scrolling KNOB 2 through a jack another cable holds: out while the plug is there, back in when it moves on
+    d = (jout("SRC_MG_RECT") - jout("SRC_WHITE")) % NJACK
+    msgs, _, _ = run("patch4", ["300 midi 0xC0 6 0", "600 btn 6", "800 enc 3 %d" % d, "1200 enc 3 1", "1600 enc 3 -1",
+                                "2000 enc 2 1", "2200 enc 2 -1", "2400 btn 6", "2800 btn 6", "3200 enc 3 1", "3600 end"])
+    all_msgs += msgs
+    S = states(msgs)
+    at = lambda t: ([d for tt, d in S if tt <= t] or [{}])[-1]
+    bm = {}
+    s1 = plug_end(base, 0, 0, d, bm)
+    s2 = plug_end(s1, 0, 0, 1, bm)
+    s3 = plug_end(s2, 0, 0, -1, bm)
+    check("6 KNOB2 onto cable 1's jack (%s): cable 1's first end out" % jname(s1[0][0]),
+          s1[0][0] == jout("SRC_MG_RECT") and s1[1][0] == 0 and at(1100).get("cab") == s1, (at(1100).get("cab"), s1))
+    check("6 KNOB2 on past it: cable 1 back as it was", s2[1] == base[1] and at(1500).get("cab") == s2, (at(1500).get("cab"), s2))
+    check("6 KNOB2 back onto it: cable 1 out again", s3[1][0] == 0 and at(1900).get("cab") == s3, (at(1900).get("cab"), s3))
+    # (KNOB 1 to cable 1 and back, EDIT off the page and back: the bump stands; cable 0 then moves on)
+    check("6 after KNOB 1 or leaving the page, the plug bumped stays out", at(3500).get("cab") == plug_end(s3, 0, 0, 1, {}),
+          (at(3500).get("cab"), plug_end(s3, 0, 0, 1, {})))
 
     # 7. LIVE
     msgs, _, _ = run("live", ["500 keys 1", "900 keys 0", "1200 enc 1 1", "1600 enc 1 3", "2000 midi 0xB0 64 127", "2300 midi 0xB0 64 0", "3000 end"])
@@ -355,6 +379,26 @@ def main():
     log = [list(map(int, l.split())) for l in open(os.path.join(TMP, "fine_sw-log.txt"))]
     check("12 SEL's LED dark on the patch panel's page", {l[3] >> SEL & 1 for l in log if 1250 <= l[0] < 1400} == {0})
 
+    # 12b. VCO 2's PITCH: a coarse detent a semitone (five steps), on the semitones from the middle, so turning lands on
+    # intervals; a fast turn no faster; off one, the first detent goes to the next semitone that way; an octave at most
+    msgs, _, _ = run("pitch", ["200 btn %d" % HOME, "300 btn %d" % HOME,      # (VOLTAGE CONTROLLED OSCILLATOR 2: PITCH, KNOB 2)
+                               "500 enc 3 7",                                  # 64 -> a fifth up, 99
+                               "700 btndown %d" % SEL, "800 enc 3 3", "900 btnup %d" % SEL,   # 99 and 3/16
+                               "1100 enc 3 1",                                 # -> 104, the next semitone up
+                               "1300 btndown %d" % SEL, "1400 enc 3 3", "1500 btnup %d" % SEL,   # 104 and 3/16
+                               "1700 enc 3 -1",                                # -> 104, the semitone it was past
+                               "1900 enc 3 20",                                # -> 124, an octave up, no further
+                               "2100 enc 3 -30",                               # -> 4, an octave down, no further
+                               "2400 end"])
+    all_msgs += msgs
+    S = states(msgs)
+    for t, want, what in ((650, (99, 0), "7 detents up: 99, a fifth"), (1000, (99, 3), "SEL 3 detents: 99 and 3/16"),
+                          (1250, (104, 0), "then a coarse detent up: 104, the next semitone"),
+                          (1600, (104, 3), "SEL 3 more: 104 and 3/16"), (1850, (104, 0), "a coarse detent down: back to 104"),
+                          (2050, (124, 0), "20 detents up: 124, the octave, no further"),
+                          (2350, (4, 0), "30 down: 4, the octave below, no further")):
+        check("12b PITCH: %s" % what, kf(last(S, t), "P_V2PITCH") == want, kf(last(S, t), "P_V2PITCH"))
+
     # 13. MIDI: CC 16..51 a whole step (the sixteenths to 0); NRPN 1 / knob the sixteenths
     cc = lambda t, n, v: "%d midi 0xB0 %d %d" % (t, n, v)
     PK = E["P_LP_PEAK"]
@@ -377,7 +421,8 @@ def main():
     check("13 NRPN on a knob at 127: no sixteenths past it", kf(last(S, 1850), "P_LP_CUT") == (127, 0), kf(last(S, 1850), "P_LP_CUT"))
     check("13 CC 16..51 as ever: 100 and 0/16", kf(last(S, 2100), "P_LP_PEAK") == (100, 0), kf(last(S, 2100), "P_LP_PEAK"))
 
-    # 14. every factory preset is whole steps; a saved bank from before (format 3, or none) loads as it was saved
+    # 14. every factory preset is whole steps; a saved bank from before (format 4, 3, or none) loads as it was saved, but
+    # for VCO 2's PITCH, now 20 cents a step: it is moved to where it sounds the same (flat20.c: pitch_v5)
     msgs, _, _ = run("factory", ["%d midi 0xC0 %d 0" % (200 + 100 * i, i) for i in range(26)] + ["3000 end"])
     S = states(msgs)
     names = {s["name"] for _, s in S}
@@ -391,22 +436,38 @@ def main():
         cabs = cab1 if jacks else [(E["SRC_EG2_REV"], E["DST_LP_CUT"]), (E["SRC_WHITE"], E["DST_SH_IN"])] + [(0, 0)] * (NCABLE - 2)
         return b"".join(old_patch(slot1, cabs, "OLD ONE") if i == 1 else blank(i) for i in range(26))
     cab1 = [(jout("SRC_EG2_REV"), jin("DST_LP_CUT")), (jout("SRC_WHITE"), jin("DST_SH_IN"))] + [(0, 0)] * (NCABLE - 2)
-    for nm, blob in [("format 3", struct.pack("<I", 3) + bank(mine, cab1, True)), ("headerless (before format 3)", bank(mine, cab1, False))]:
+    V2 = E["P_V2PITCH"]
+    def pitch_v5(p, f):                    # (2.230 octaves / 2032 a sixteenth, as 1.25 cent sixteenths: the same pitch)
+        q = (p * FINE + f) - 64 * FINE
+        q = int((q * 669 + (-317 if q < 0 else 317)) / 635)
+        n = max(0, min(127 * FINE, 64 * FINE + q))
+        return n // FINE, n % FINE
+    pv, fv = pitch_v5(mine[V2], 0)
+    want_p = mine[:V2] + [pv] + mine[V2 + 1:]
+    want_f = [0] * NPARAM; want_f[V2] = fv
+    v4 = lambda: struct.pack("<I", 4) + b"".join((old_patch(mine, cab1, "OLD ONE") + bytes(NPARAM)) if i == 1 else
+                                                 (blank(i) + bytes(NPARAM)) for i in range(26))
+    check("14 PITCH %d saved before format 5 (%+.1f cents) loads as %d and %d/16 (%+.2f cents)" % (mine[V2],
+          (mine[V2] - 64) * 2.230 * 1200 / 127, pv, fv, (pv * FINE + fv - 64 * FINE) * 1.25),
+          abs((mine[V2] - 64) * 2.230 * 1200 / 127 - (pv * FINE + fv - 64 * FINE) * 1.25) < 0.63)
+    for nm, blob in [("format 4", v4()), ("format 3", struct.pack("<I", 3) + bank(mine, cab1, True)),
+                     ("headerless (before format 3)", bank(mine, cab1, False))]:
         path = os.path.join(TMP, "blob0.bin")
         open(path, "wb").write(blob)
         msgs, out, _ = run("old", ["300 midi 0xC0 2 0", "600 midi 0xC0 1 0", "700 btndown %d" % SEL, "800 enc 3 3", "900 btnup %d" % SEL,
                                    "1000 btn %d" % SAVE, "4500 end"], {"DINGHY_BLOB0": path})
         S = states(msgs)
         s0 = last(S, 250)
-        check("14 %s bank: preset 1 as saved (its knobs, every f 0, cables, name)" % nm,
-              s0 and s0["p"] == mine and not any(s0["f"]) and s0["cab"] == cab1 and s0["name"] == "OLD ONE", s0 and (s0["p"], s0["f"], s0["cab"], s0["name"]))
+        check("14 %s bank: preset 1 as saved (its knobs, PITCH where it sounded, cables, name)" % nm,
+              s0 and s0["p"] == want_p and s0["f"] == want_f and s0["cab"] == cab1 and s0["name"] == "OLD ONE", s0 and (s0["p"], s0["f"], s0["cab"], s0["name"]))
         check("14 %s bank: an INIT placeholder in slot 3 takes DA FUNK" % nm, last(S, 550).get("name") == "DA FUNK", last(S, 550).get("name"))
-        check("14 %s bank: saved again as format 4 (4 + 26 x 100 bytes)" % nm, "blob 0 saved (%d B)" % (4 + 26 * (64 + NPARAM)) in out,
+        check("14 %s bank: saved again as format 5 (4 + 26 x 100 bytes)" % nm, "blob 0 saved (%d B)" % (4 + 26 * (64 + NPARAM)) in out,
               [l for l in out.splitlines() if "saved" in l])
         msgs, _, _ = run("old2", ["500 end"], {"DINGHY_BLOB0": path})
         s1 = last(states(msgs), 250)
         check("14 %s bank, saved and read again: the fine turn kept (PEAK %d and 3/16), the rest as it was" % (nm, mine[PK]),
-              s1 and s1["p"] == mine and s1["f"][PK] == 3 and sum(s1["f"]) == 3 and s1["cab"] == cab1, s1 and (s1["p"], s1["f"]))
+              s1 and s1["p"] == want_p and s1["f"][PK] == 3 and s1["f"][V2] == fv and sum(s1["f"]) == 3 + fv and s1["cab"] == cab1,
+              s1 and (s1["p"], s1["f"]))
 
     shutil.rmtree(TMP, ignore_errors=True)
     print("%d checks, %d failed" % (checks, fails))

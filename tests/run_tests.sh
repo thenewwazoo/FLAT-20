@@ -20,6 +20,7 @@ run() { echo "== $1"; shift; "$@" || fail=1; }
 ${CC:-cc} -O2 -Wall -Ifirmware/src -o "$OUT/ms20_test" tests/ms20_test.c -lm
 run "the engine against the MS-20's circuit (pitch in Hz / V, triggers, filters, envelopes, the patch panel)" "$OUT/ms20_test"
 run "the panel link: what the FM-1 tells a computer (STATE, LIVE, rates, echo safety)" ${PYTHON:-python3} tests/link_test.py
+run "tools/fm1_patch.py: what it writes, through the firmware, comes back as asked" ${PYTHON:-python3} tests/patch_tool_test.py
 run "the panel app's lists of knobs and jacks match ms20.h (mac/Sources/FlatLink/Generated.swift)" ${PYTHON:-python3} tools/gen_link_swift.py --check
 if [ "$(uname -s)" = Darwin ] && command -v swift >/dev/null 2>&1; then   # (SwiftUI, AppKit, CoreMIDI: macOS only)
     run "the panel app (mac/): decoding the firmware's messages, the model, every jack on the panel" sh -c "cd mac && swift test -q"
