@@ -6,7 +6,7 @@ A component-level Korg MS-20 synthesizer firmware for the M-VAVE FM-1, built on 
 
 <p align="center"><img src="docs/screen.png" width="240" alt="FLAT-20's screen: the low-pass filter's page, its four knobs, a scope of what goes in and comes out, the lamps"></p>
 
-**Status: 0.5.0.** VCO 2's `PITCH` lands on intervals: a coarse detent is a semitone, counted from the middle of the dial (seven up: a fifth), with `SEL` to detune between them; saved presets keep their pitch. Every name on the screen is now the MS-20 panel's own (`S&H CLOCK`, `VCA CONTROL INPUT`, `IN: VCO MIXER`), and scrolling a cable's end past jacks in use no longer unplugs them. `tools/fm1_patch.py` reads and writes the sound on a connected FM-1 by those names. 0.4 brought fine knobs on `SEL` and envelope graphs that keep their time scale; 0.3, the screen in the MS-20's panel style and power-on and calibration as the MS-20's.
+**Status: 0.5.1.** Your keyboard's pitch wheel is the MS-20's wheel, all of it (the MS-20 has no pitch bender: patch `WHEEL` into `FREQ` to bend), and `tools/fm1_install.py` keeps the patch FLAT-20 is playing across an install. 0.5.0: VCO 2's `PITCH` lands on intervals: a coarse detent is a semitone, counted from the middle of the dial (seven up: a fifth), with `SEL` to detune between them; saved presets keep their pitch. Every name on the screen is now the MS-20 panel's own (`S&H CLOCK`, `VCA CONTROL INPUT`, `IN: VCO MIXER`), and scrolling a cable's end past jacks in use no longer unplugs them. `tools/fm1_patch.py` reads and writes the sound on a connected FM-1 by those names. 0.4 brought fine knobs on `SEL` and envelope graphs that keep their time scale; 0.3, the screen in the MS-20's panel style and power-on and calibration as the MS-20's.
 
 ## Overview
 
@@ -87,7 +87,7 @@ Hardware recordings were used strictly to resolve parameters that aren't in the 
 | `PLAY` | Hold (latches the current key) |
 | `PRESETS`, `SAVE` | Select one of 26 presets; `SAVE` writes to flash once audio goes silent |
 | `OCT-`, `OCT+` | Shift keyboard octave |
-| MIDI IN (USB & TRS) | Notes (MIDI 48 = lowest C), pitch bend (±2 semitones), CC 1 = upper half of wheel, CC 2 = full wheel (64 = center), CC 64 = momentary switch, CC 16–51 = all panel knobs in `ms20.h` order (a whole step; clears the sixteenths), NRPN 1 / knob = a knob's sixteenths (CC 99 = 1, CC 98 = the knob's number in `ms20.h` order, then CC 6 = 0–15, added to the value CC 16–51 set; CC 38 stays a knob, so there is no Data Entry LSB; an RPN select ends it), Program Change = preset select |
+| MIDI IN (USB & TRS) | Notes (MIDI 48 = lowest C), pitch bend = the whole wheel (−5 V to +5 V, 0 V at rest; the MS-20 has no pitch bender, so patch `WHEEL` into `FREQ` to bend), CC 1 = upper half of wheel, CC 2 = full wheel (64 = center), CC 64 = momentary switch, CC 16–51 = all panel knobs in `ms20.h` order (a whole step; clears the sixteenths), NRPN 1 / knob = a knob's sixteenths (CC 99 = 1, CC 98 = the knob's number in `ms20.h` order, then CC 6 = 0–15, added to the value CC 16–51 set; CC 38 stays a knob, so there is no Data Entry LSB; an RPN select ends it), Program Change = preset select |
 
 ### The screen
 
@@ -144,7 +144,7 @@ First set up the JieLi toolchain and AC79 SDK (plus Docker if you are on macOS);
 
 ```sh
 ./build.sh                                          # builds build/flat20.fwsc (identity FM-1_1978)
-python3 tools/fm1_install.py build/flat20.fwsc      # flashes to the FM-1 over USB
+python3 tools/fm1_install.py build/flat20.fwsc      # flashes to the FM-1 over USB, keeping the sound it was playing
 sh tests/run_tests.sh                               # runs engine and platform tests on the host
 
 # Render any patch directly to a WAV file on the host

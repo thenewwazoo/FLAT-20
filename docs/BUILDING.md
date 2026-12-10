@@ -39,7 +39,7 @@ the command line.
 
 ```sh
 ./build.sh                                       # -> build/flat20.fwsc (fails on what would brick the FM-1)
-python3 tools/fm1_install.py build/flat20.fwsc   # over USB; asks before it writes, restarts into the build
+python3 tools/fm1_install.py build/flat20.fwsc   # over USB; asks before it writes, restarts into the build, puts the sound back (--fresh: not)
 python3 tools/fm1_install.py --info              # what runs on the connected FM-1
 ```
 

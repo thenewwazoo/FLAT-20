@@ -12,7 +12,8 @@
  *   REC                    momentary switch (shorts to ground while held)
  *   PLAY                   key hold
  *   OCT- / OCT+            octave shift (MS-20 keyboard is C3..C6 at 8')
- *   MIDI IN                notes, pitch bend (±2), CC 1 = wheel upper half, CC 2 = full wheel (64 = center), CC 16..51 = knobs,
+ *   MIDI IN                notes, pitch bend = the whole wheel (8192 = 0 V; the MS-20 has no bender: patch WHEEL to FREQ),
+ *                          CC 1 = wheel upper half, CC 2 = full wheel (64 = center), CC 16..51 = knobs,
  *                          NRPN 1 / knob (CC 99 1, CC 98 0..35, CC 6 0..15) = a knob's sixteenths past its CC value
  *
  * High-note priority, single-trigger. Main loop is integer-only; float is restricted to the audio ISR. */
@@ -353,7 +354,6 @@ static void load_preset(uint32_t i)
  * is the one that counts, and its trigger is "a key is down", so playing legato does not start the envelopes again. */
 #define NHELD 16u
 static uint8_t held[NHELD], nheld, hold_on;
-static int32_t bend;                            /* 1/256 semitone */
 static uint32_t last_note = 255;
 
 static void notes_update(void)
@@ -364,11 +364,11 @@ static void notes_update(void)
         for (i = 1; i < nheld; i++)
             if (held[i] > last_note)
                 last_note = held[i];
-        ctl.note = (int32_t)last_note * 256 + bend;
+        ctl.note = (int32_t)last_note * 256;
         ctl.gate = 1;
     } else {
         if (last_note < 128u)
-            ctl.note = (int32_t)last_note * 256 + bend;
+            ctl.note = (int32_t)last_note * 256;
         if (!hold_on)
             ctl.gate = 0;
     }
@@ -1206,9 +1206,13 @@ static void midi_in(void)
             continue;
         if (ty == 0x90u && d2) play(d1);
         else if (ty == 0x80u || ty == 0x90u) stop(d1);
-        else if (ty == 0xE0u) {                  /* the bend: +-2 semitones */
-            bend = ((int32_t)(d1 | (uint32_t)d2 << 7) - 8192) / 16;
-            notes_update();
+        else if (ty == 0xE0u) {                  /* the bender: the MS-20's wheel, all of it (-5 .. +5 V, 0 V where it
+                                                   springs back to); it has no bender of its own, so a bend is the WHEEL
+                                                   jack patched somewhere (to FREQ: the pitch), as on its panel */
+            int32_t v = (int32_t)(d1 | (uint32_t)d2 << 7) - 8192;
+            v = (v * 127 + (v < 0 ? -4096 : 4096)) / 8191;
+            ctl.wheel = v < -127 ? -127 : v > 127 ? 127 : v;
+            midi_edit |= 0x100u;
         } else if (ty == 0xB0u) {
             if (d1 == 1u) { ctl.wheel = d2; midi_edit |= 0x100u; }
             else if (d1 == 2u) { ctl.wheel = ((int32_t)d2 - 64) * 2; midi_edit |= 0x100u; }   /* CC 2: the whole wheel, 64 = 0 V */

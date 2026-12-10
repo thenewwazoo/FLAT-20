@@ -240,6 +240,16 @@ def main():
     on, off = after(L, 2000, 2100), after(L, 2300, 2400)
     check("7 MIDI CC 64 127 sets button, 0 clears", on and on[-1][1]["button"] == 1 and off and off[-1][1]["button"] == 0, (on, off))
 
+    # the bender is the MS-20's wheel, all of it (the MS-20 has none: a bend is WHEEL patched to FREQ), not a pitch bend
+    msgs, _, _ = run("bender", ["300 keys 1", "500 midi 0xE0 127 127", "800 midi 0xE0 0 0", "1100 midi 0xE0 0 64",
+                                "1400 midi 0xE0 0 96", "1800 end"])
+    all_msgs += msgs
+    L = lives(msgs)
+    for t, want, what in ((500, 127, "all the way up: +127 (+5 V)"), (800, -127, "all the way down: -127 (-5 V)"),
+                          (1100, 0, "back to the middle (8192): 0 V"), (1400, 64, "three quarters up (0x3000): +64")):
+        d = after(L, t, t + 100)
+        check("7 bender %s" % what, d and d[-1][1]["wheel"] == want, d and d[-1][1]["wheel"])
+
     # 8. rate limit
     dirs = [-1] * 70 + [1] * 30          # 127 down to 0 (clamped), then up: the end value is not just a clamp
     ev = ["%d enc 2 %d" % (1000 + 5 * i, d) for i, d in enumerate(dirs)] + ["2500 end"]

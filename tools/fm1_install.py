@@ -15,6 +15,11 @@ the FM-1 restarts and the installed identity is checked.
 If the FM-1 is still in update mode (an earlier install was cut off), the
 install finishes the write. Needs mido with python-rtmidi.
 
+FLAT-20 on the FM-1: the sound it is playing (every knob, the cables, the
+preset) is kept before the install and put back after it, then checked; also
+in a file, in case it cannot be (fm1_patch.py write FILE puts it back).
+--fresh leaves the FM-1 as the new firmware starts.
+
 Exit codes: 0 done, 1 cancelled or other error, 2 bad arguments or package,
 3 FM-1 not found, 4 connection lost or the device stopped, 5 timeout (no
 loader / no restart), 6 wrong model, another identity after the install, or the
@@ -25,9 +30,12 @@ Packages: 20 interleave blocks (FM-1, SLOOP, SMK-37 Pro up to v011) or more (the
 v016 has 36: the extra markers are 0x7D); the count is detected and checked with the files' CRCs.
 """
 import argparse
+import json
+import os
 import queue
 import re
 import sys
+import tempfile
 import time
 
 HS_QUERY = bytes([0xF0, 0x00, 0x32, 0x45, 0x00, 0x00, 0x00, 0x40, 0x7F, 0xF7])
@@ -45,7 +53,7 @@ OWN_LOADER_RE = re.compile(r"ota-(FM-1|SMK-37 Pro|SMK-37 Elite|MKE-P37)_9\d\d", 
 # seconds; the tests shorten them
 DELAY = {"open": 0.3, "start": 2.0, "reply": 0.01, "loader": 3.0, "reboot": 3.0, "retry": 1.0,
          "poll": 1.0, "hs": 1.0, "idle_check": 8.0, "idle_write": 180.0,
-         "wait_loader": 30.0, "wait_reboot": 40.0}
+         "wait_loader": 30.0, "wait_reboot": 40.0, "state": 1.5, "state_back": 8.0}
 
 EXIT = {"usage": 2, "badpkg": 2, "notfound": 3, "model": 6, "lost": 4, "stopped": 4, "badreq": 4,
         "noloader": 5, "noreturn": 5, "mismatch": 6, "foreign": 6}
@@ -524,6 +532,71 @@ class Progress:
             self.line = False
 
 
+# ------------------------------------------------- FLAT-20: the sound kept ---
+# FLAT-20 tells a computer its sound once a second (STATE, firmware/src/ms20_link.h); tools/fm1_patch.py reads and
+# writes it. Any other firmware sends no STATE, and the install goes as it always has.
+
+def _flat20():
+    try:
+        sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+        import fm1_patch
+        return fm1_patch
+    except Exception:              # (not in a FLAT-20 tree: nothing to keep)
+        return None
+
+
+def keep_sound(link, out):
+    """the sound on a running FLAT-20, from its next STATE: (fm1_patch, state, file), or None"""
+    fp = _flat20()
+    if not fp:
+        return None
+    end = time.monotonic() + DELAY["state"]
+    while (left := end - time.monotonic()) > 0:
+        pkt = link.read(left)
+        if pkt is None:
+            break
+        try:
+            st = fp.parse_state(pkt[1:-1])
+        except SystemExit:         # (another FLAT-20, with other knobs: its sound means something else here)
+            print("the sound on it is from a FLAT-20 with other knobs: not kept", file=out)
+            return None
+        if st:
+            path = os.path.join(tempfile.gettempdir(), "flat20-sound-%s.json" % time.strftime("%Y%m%d-%H%M%S"))
+            with open(path, "w") as f:
+                f.write(json.dumps(fp.to_json(st), indent=1) + "\n")
+            print("keeping the sound: %02d %s%s, %d cables (also in %s)" % (st["preset"] + 1, st["name"],
+                  " *" if st["edited"] else "", sum(1 for c in st["cab"] if c[0] or c[1]), path), file=out)
+            return fp, st, path
+    return None
+
+
+def put_sound_back(kept, port, out):
+    """after the install: the preset as it was, then every knob and cable, and a check that the FM-1 has them"""
+    fp, st, path = kept
+    by_hand = "put it back with: python3 tools/fm1_patch.py write %s" % path
+    try:
+        fm = fp.FM1(port)
+        cur = fm.state(timeout=DELAY["state_back"])
+        knobs = dict(enumerate(st["n"]))
+        msgs = fp.messages(None if cur["preset"] != st["preset"] else cur, knobs, list(st["cab"]),
+                           st["preset"] if cur["preset"] != st["preset"] else None)
+        if msgs:
+            fm.send(msgs)
+        end = time.monotonic() + 3.0
+        while True:
+            now = fm.state(timeout=2.5, newer=True) if msgs else cur
+            if (now["n"] == st["n"] and now["cab"] == st["cab"] and now["preset"] == st["preset"]) or time.monotonic() >= end:
+                break
+    except SystemExit as e:        # (fm1_patch: no FM-1, no STATE, another schema)
+        print("the sound was not put back (%s): %s" % (e, by_hand), file=out)
+        return False
+    if now["n"] != st["n"] or now["cab"] != st["cab"]:
+        print("the sound was not all put back: %s" % by_hand, file=out)
+        return False
+    print("the sound is back: %02d %s, every knob and cable as before" % (st["preset"] + 1, st["name"]), file=out)
+    return True
+
+
 def run(a, backend, out, ask):
     up = Updater(backend, a.port)
     if a.info:
@@ -545,11 +618,14 @@ def run(a, backend, out, ask):
         dev.link.close()
         print("cancelled", file=out)
         return 1
+    kept = None if dev.id.loader or a.fresh else keep_sound(dev.link, out)
     prog = Progress(out)
     try:
         up.install(dev, image, product, prog)
     finally:
         prog.end()
+    if kept:
+        put_sound_back(kept, a.port, out)
     return 0
 
 
@@ -567,6 +643,7 @@ def main(argv=None, backend=None, out=sys.stdout, ask=ask_tty):
     ap.add_argument("--port", metavar="NAME", help="MIDI port to use (part of its name)")
     ap.add_argument("--yes", action="store_true", help="do not ask for confirmation")
     ap.add_argument("--force", action="store_true", help="install a package without the Felucca loader marker")
+    ap.add_argument("--fresh", action="store_true", help="FLAT-20: do not put the sound it was playing back after the install")
     a = ap.parse_args(argv)
     if bool(a.info) == bool(a.package):
         ap.error("give a PACKAGE.fwsc or --info")
