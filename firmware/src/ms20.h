@@ -101,6 +101,7 @@ typedef struct {
     float e1, e2, e1_t, e2_t;                       /* EG1 0..1; EG2 in volts; EG1's delay and EG2's hold (samples left) */
     uint8_t e1_st, e2_st, gate1, gate2, key2, mg_up, esp_gate, esp_pos, esp_pk, ok, lamp;   /* esp_pk: PEAK (TR5) on */
     float mg, sh, pk, wheel, mvca;
+    float nz_g, nz_gp, nz_g8, nz_g6, nz_gk, nz_z[3]; /* the noise generator (ms20_noise_init): its level, its three poles' k / (1 + k), their states; the pink filter's */
     ms20_k35_t hp, lp;
     float hp_dc, lp_dc, vca_i, vca_c, vca_u, out_lp, out_dc, line_dc;   /* out_dc: C33's charge; line_dc: LINE OUT's coupling capacitor */
     float fm_x, fm_y, hp_t, lp_t;                   /* kept between samples: the FM's exponential, the filters' tan(pi f / fs) */
@@ -308,12 +309,95 @@ static const float MS20_VCA[130] = {
     1.936f, 1.951f, 1.966f, 1.980f, 1.995f, 2.009f, 2.023f, 2.037f, 2.051f, 2.065f, 2.079f, 2.092f, 2.106f, 2.119f,
     2.132f, 2.145f, 2.158f, 2.171f, 2.184f, 2.196f, 2.209f, 2.209f};
 
+/* ---- the noise generator (KLM-128, NOISE GENERATOR, top left of the diagram)
+ * +15 V -> R31 100 k -> C5 10 uF / 16 V to ground -> R32 1 M -> TR3 (2SC644R): its emitter-base junction held in reverse
+ * breakdown, its base on ground, its collector free. The breakdown current, a few microamps, is the noise. C6 1 uF / 50 V
+ * puts it into the base of TR2 (2SC1685): R34 4.7 k from +15 V to its collector, R33 2.2 M || C7 47 p from its collector
+ * back to its base (shunt feedback, which also sets its bias). C8 10 uF / 16 V takes the collector through R36 10 k into
+ * IC4's virtual ground (pins 5-7, 1/2 4558); VR3 100 k (trimmer, its wiper on the output) is the feedback. Pin 7 is
+ * W.NOISE (J25, through R37 1 k, "5 V p-p"), VCO 1's NOISE, and the pink filter's input (R35 6.8 k).
+ *
+ * TR2's bias, with hFE = h. The parts list gives the rank: "2SC-1685S" (and "2SC-644R"); Matsushita's 2SC1684/1685 data
+ * sheet classes S as hFE1 290 .. 460 (10 V, 2 mA):
+ *   (15 - Vc) / R34 = (h + 1)(Vc - Vbe) / R33   ->   Vc = 8.70 V, Ic = 1.34 mA, gm = Ic / VT = 51.7 mS, r_pi = h / gm = 7.06 k
+ * and C_pi = gm / (2 pi fT) - Cob = 51.3 p (the sheet: fT 150 MHz, Cob 3.5 pF typical). Small signal, the noise as a
+ * current i into the base (R32 1 M to C5, an AC ground, in parallel with it; C6 in series), the collector loaded by R34 and
+ * R36 (C8 a short, R36 on a virtual ground):
+ *   Vc / i = (Yf - gm) / (Yf (GL + g_pi + gm) + GL g_pi),   Yf = 1/R33 + s (C7 + Cob),   GL = 1/R34 + 1/R36,
+ *   g_pi = 1/r_pi + 1/R32 + s C_pi
+ * Its loop gain is small: T = h (R34 || R36) / R33 = 0.53, so the gain is not R33 (2.2 M) but 757 k, and its pole not at
+ * 1 / (2 pi R33 C7) = 1.54 kHz but (1 + T) / T times that, 4.10 kHz. (Its zero, gm / (C7 + Cob), and C_pi's second pole,
+ * both about 163 MHz, are past TR2's fT, 150 MHz, where this model of it ends; below 20 kHz they move it by under
+ * 0.01 dB: left out.) IC4 turns R36's current into volts: -VR3 / R36, flat in the audio band (a 4558's 3 MHz over a
+ * noise gain of at most 11).
+ * Below the audio band: C8 into R36 + the stage's output resistance (R34 || (R33 + r_pi') / (1 + gm r_pi') = 2.65 k,
+ * r_pi' = r_pi || R32): 1.26 Hz; C6 into R32 + the stage's input resistance (r_pi || R33 / (1 + gm (R34 || R36)) =
+ * 4.61 k): 0.158 Hz. Each a first-order high-pass; taken one after another their product is the circuit's within
+ * 0.002 dB from 5 Hz up.
+ * ASSUMED (docs/MS20-CIRCUIT.md, A): TR3's noise is a white current (the shot noise of the avalanche current, flat
+ * through the audio band) from a junction whose own resistance is high against the 4.6 k it drives; the diagram gives
+ * it no spectrum. hFE: where in the S rank's 290 .. 460 this unit's TR2 sits: 365, the geometric middle (the pole:
+ * 4.79 kHz at 290, 3.55 kHz at 460). Vbe 0.65 V (0.6 .. 0.7 V moves Ic by 0.7 %). TR2's output resistance (the sheet
+ * gives no hoe): none.
+ * Digital: three one-pole filters, trapezoidal (prewarped at each pole), on the white source; against the circuit's
+ * pole the response is within 0.06 dB to 6.3 kHz, then under it by 0.27 dB at 10 kHz, 0.90 at 16 kHz, 1.56 at 20 kHz
+ * (the bilinear transform's squeeze toward 44.1 kHz). VR3 is the factory's: it is set so W.NOISE is 5 V p-p, which
+ * FLAT-20 has always read as the peaks of the sum of two uniform sources, +-2.5 V: an rms of 5 / (2 sqrt 6) = 1.02 V.
+ * The low-pass's power for white input is k / (1 + k) (k = tan(pi fp / fs)); the source is scaled by its inverse, so
+ * the rms stays 1.02 V (the two high-passes take 0.03 % of the power: ignored).
+ * The pink filter after it: R35 6.8 k into IC4 (pins 1-3) with R28 220 k || C2 0.022 uF: R28 / R35 = 32.35 below
+ * 1 / (2 pi R28 C2) = 32.9 Hz, the same kind of trapezoidal one-pole (nz_gk). */
+#define NZ_R32 1e6f
+#define NZ_C6 1e-6f
+#define NZ_R33 2.2e6f
+#define NZ_C7 47e-12f
+#define NZ_R34 4.7e3f
+#define NZ_C8 10e-6f
+#define NZ_R36 10e3f
+#define NZ_H 365.f                                  /* 2SC1685S hFE: sqrt(290 * 460), the S rank (A: where in it) */
+#define NZ_FT 150e6f                                /* 2SC1685 fT, typical */
+#define NZ_COB 3.5e-12f                             /* 2SC1685 Cob, typical (10 V) */
+#define NZ_VBE 0.65f                                /* (A) */
+#define NZ_R35 6.8e3f
+#define NZ_R28 220e3f
+#define NZ_C2 0.022e-6f
+static void ms20_noise_init(ms20_t *s)
+{
+    float vc = (15.f * NZ_R33 + (NZ_H + 1.f) * NZ_R34 * NZ_VBE) / (NZ_R33 + (NZ_H + 1.f) * NZ_R34);
+    float gm = NZ_H * (vc - NZ_VBE) / NZ_R33 * (1.f / 0.02585f);
+    float gpi = gm / NZ_H, cpi = gm * (1.f / (6.2831853f * NZ_FT)) - NZ_COB;
+    float gp = gpi + 1.f / NZ_R32, gl = 1.f / NZ_R34 + 1.f / NZ_R36, rp = 1.f / gp, rl = 1.f / gl;
+    float c0 = (gl + gp + gm) / NZ_R33 + gl * gp;
+    float c1 = (NZ_C7 + NZ_COB) * (gl + gp + gm) + cpi * (1.f / NZ_R33 + gl);
+    float zo = 1.f / (1.f / NZ_R34 + (1.f + gm * rp) / (NZ_R33 + rp));       /* the stage's output resistance */
+    float zi = 1.f / (gpi + (1.f + gm * rl) / (NZ_R33 + rl));               /* and its input resistance */
+    float k = ms_tan(c0 / c1 * (0.5f / MS_FS));                             /* tan(pi fp / fs), fp = c0 / (2 pi c1) */
+    float k8 = ms_tan(0.5f / (MS_FS * NZ_C8 * (NZ_R36 + zo))), k6 = ms_tan(0.5f / (MS_FS * NZ_C6 * (NZ_R32 + zi)));
+    s->nz_gp = k / (1.f + k);
+    s->nz_g8 = k8 / (1.f + k8);
+    s->nz_g6 = k6 / (1.f + k6);
+    s->nz_g = 1.25f * ms_exp2(0.5f * ms_log2((1.f + k) / k));
+    k = ms_tan(0.5f / (MS_FS * NZ_R28 * NZ_C2));                           /* the pink filter's pole */
+    s->nz_gk = k / (1.f + k);
+}
+/* a sample of it, volts at IC4 pin 7: white -> TR2's pole -> C8 -> C6 (all linear, so their order is no matter) */
+static inline float ms20_noise(ms20_t *s)
+{
+    float x = (ms_noise(&s->rng) + ms_noise(&s->rng)) * s->nz_g, v, y;
+    float *z = s->nz_z;
+    v = (x - z[0]) * s->nz_gp; y = v + z[0]; z[0] = y + v;           /* low-pass, TR2 */
+    v = (y - z[1]) * s->nz_g8; x = v + z[1]; z[1] = x + v; y -= x;   /* high-pass, C8 */
+    v = (y - z[2]) * s->nz_g6; x = v + z[2]; z[2] = x + v;           /* high-pass, C6 */
+    return y - x;
+}
+
 static void ms20_init(ms20_t *s)
 {
     uint32_t i;
     uint8_t *b = (uint8_t *)s;
     for (i = 0; i < sizeof *s; i++)
         b[i] = 0;
+    ms20_noise_init(s);
     s->rng = 0x2F6E2B1u;
     s->cv = 0.f;                                    /* C6, the keyboard's hold capacitor, discharged: no key yet */
     s->mg_up = 1;
@@ -654,11 +738,13 @@ static void ms20_render(ms20_t *s, const ms20_patch_t *pt, const ms20_ctl_t *ctl
         }
         mg_rect = s->mg_up ? 0.f : 5.2f;            /* the trigger's output through R145 4.3 k / R146 2.7 k, D14: high while the triangle falls */
 
-        /* The noise generator: a transistor's junction, amplified to 5 V peak to peak. "Pink" is that through R35 6.8 k
-         * into an integrator leaking through R28 220 k (C2 0.022 uF): 6 dB an octave from 33 Hz on, not 3. */
-        white = (ms_noise(&s->rng) + ms_noise(&s->rng)) * 1.25f;
-        s->pk += (white * 32.35f - s->pk) * 0.002343f;
-        pink = ms_clamp(-s->pk, -13.5f, 13.5f);
+        /* The noise generator (ms20_noise: TR3's junction through TR2 and IC4, 5 V p-p at W.NOISE). "Pink" is IC4's
+         * output through R35 6.8 k into an integrator leaking through R28 220 k (C2 0.022 uF): 6 dB an octave from 33 Hz on, not 3. */
+        white = ms20_noise(s);
+        u = (white * (NZ_R28 / NZ_R35) - s->pk) * s->nz_gk;     /* (trapezoidal; s->pk its state) */
+        pink = u + s->pk;
+        s->pk = pink + u;
+        pink = ms_clamp(-pink, -13.5f, 13.5f);
 
         /* the triggers. TRIG IN is wired to the keyboard's, EG1 TRIG IN to TRIG IN's jack */
         g2 = MS_TRIG(DST_TRIG, kgate);

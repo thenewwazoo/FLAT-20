@@ -85,6 +85,16 @@ static double dB(double a) { return 20 * log10(a + 1e-12); }
 static double cents(double f, double ref) { return 1200 * log2(f / ref); }
 static double peak(const float *x, uint32_t n) { double m = 0; uint32_t i; for (i = 0; i < n; i++) if (fabs(x[i]) > m) m = fabs(x[i]); return m; }
 
+/* The noise generator (KLM-128): TR3's junction, TR2 (2SC1685S: the parts list's rank, hFE 290 .. 460, 365 taken) with R33 2.2 M || C7 47 p from collector to base and
+ * R34 4.7 k, C8 into R36 10 k and IC4 (ms20_noise_init). The circuit's answer, worked out here again from the parts:
+ * TR2's bias, then the pole of Vc / i = (Yf - gm) / (Yf (GL + g_pi + gm) + GL g_pi), c0 / (2 pi c1) */
+static double noise_pole(void)
+{
+    const double h = 365, r32 = 1e6, r33 = 2.2e6, c7 = 47e-12, cob = 3.5e-12, r34 = 4.7e3, r36 = 10e3, vbe = 0.65;
+    double vc = (15 * r33 + (h + 1) * r34 * vbe) / (r33 + (h + 1) * r34), gm = h * (vc - vbe) / r33 / 0.02585;
+    double gp = gm / h + 1 / r32, gl = 1 / r34 + 1 / r36, cpi = gm / (2 * M_PI * 150e6) - cob;
+    return ((gl + gp + gm) / r33 + gl * gp) / (2 * M_PI * ((c7 + cob) * (gl + gp + gm) + cpi * (1 / r33 + gl)));
+}
 static void test_pitch(void)
 {
     ms20_patch_t p = init_patch();
@@ -361,7 +371,13 @@ static void test_vca(void)
     {
         double lo = 0, hi = 0;
         int k;
-        for (k = 0; k < 60; k++) { lo += pow(level_at(buf + N(1.0), N(5.0), 900 + 7 * k), 2); hi += pow(level_at(buf + N(1.0), N(5.0), 8842 + 7 * k), 2); }
+        double fp = noise_pole();
+        /* (each probe over the noise's own spectrum at that frequency: TR2's pole, noise_pole) */
+        for (k = 0; k < 60; k++) {
+            double fl = 900 + 7 * k, fh = 8842 + 7 * k;
+            lo += pow(level_at(buf + N(1.0), N(5.0), fl), 2) * (1 + fl * fl / (fp * fp));
+            hi += pow(level_at(buf + N(1.0), N(5.0), fh), 2) * (1 + fh * fh / (fp * fp));
+        }
         /* (-3.0 dB of its own, on top of the low-pass's -4.5 dB there even at CUTOFF 10: two real poles, 15.3 kHz) */
         CHECK(fabs(10 * log10(hi / lo) + 7.5) < 1.6, "8.8 kHz against 1 kHz: %.1f dB", 10 * log10(hi / lo));
     }
@@ -494,6 +510,76 @@ static void test_fine(void)
             fresh(); ctl.note = 57 * 256; ctl.gate = 1; run(&q, 1.5); f = pitch(buf + N(0.3), N(1.2));
             CHECK(fabs(cents(f, f0) - 100.0 * iv[i].st) < 0.3, "PITCH %u: %s, %+.2f cents", 64 + 5 * iv[i].st, iv[i].name, cents(f, f0));
         }
+    }
+}
+
+static void test_noise(void)
+{
+    /* the spectrum at IC4's output, 88.2 kHz (the engine's own rate: ms20_noise straight), 60 s: the power in
+     * one-third-octave bands (an RBJ band-pass each, constant peak gain) against the circuit's single pole, the band-pass's
+     * response integrated over the circuit's spectrum (the high-passes, 1.2 Hz and 0.16 Hz, are nothing at 200 Hz) */
+    static const double fc[4] = {200, 1600, 6300, 12500};
+    static const double tol[4] = {0.25, 0.25, 0.25, 0.8};   /* (12.5 kHz: the trapezoidal pole is 0.49 dB under the circuit's there) */
+    double b0[4], b2[4], a1[4], a2[4], st[4][4] = {{0}}, pw[4] = {0}, want[4], fp = noise_pole(), tot = 0, pk = 0;
+    uint32_t i, j, n = (uint32_t)(60 * MS_FS);
+    ms20_patch_t p = init_patch();
+    for (j = 0; j < 4; j++) {
+        double w0 = 2 * M_PI * fc[j] / MS_FS, al = sin(w0) * sinh(log(2) / 2 / 3 * w0 / sin(w0)), a0 = 1 + al;
+        b0[j] = al / a0; b2[j] = -al / a0; a1[j] = -2 * cos(w0) / a0; a2[j] = (1 - al) / a0;
+    }
+    fresh();
+    for (i = 0; i < n; i++) {
+        double x = ms20_noise(&syn);
+        tot += x * x;
+        if (fabs(x) > pk) pk = fabs(x);
+        for (j = 0; j < 4; j++) {                    /* direct form I */
+            double y = b0[j] * x + b2[j] * st[j][1] - a1[j] * st[j][2] - a2[j] * st[j][3];
+            st[j][1] = st[j][0]; st[j][0] = x; st[j][3] = st[j][2]; st[j][2] = y;
+            if (i > 88200) pw[j] += y * y;
+        }
+    }
+    for (j = 0; j < 4; j++) {
+        double s = 0, f;
+        for (f = 1; f < MS_FS / 2; f += 1) {
+            double w = 2 * M_PI * f / MS_FS, cr = 1 + a1[j] * cos(w) + a2[j] * cos(2 * w), ci = -a1[j] * sin(w) - a2[j] * sin(2 * w);
+            double nr = b0[j] + b2[j] * cos(2 * w), ni = -b2[j] * sin(2 * w);
+            s += (nr * nr + ni * ni) / (cr * cr + ci * ci) / (1 + f * f / (fp * fp));
+        }
+        want[j] = s;
+    }
+    {
+        double k = syn.nz_gp / (1 - syn.nz_gp), fe = atan(k) * MS_FS / M_PI;   /* the engine's, unwarped */
+        CHECK(fabs(fp - 4103) < 5 && fabs(fe / fp - 1) < 1e-3, "TR2's pole (R33 || C7 against a loop gain of 0.53): %.0f Hz, the engine's %.0f", fp, fe);
+    }
+    for (j = 1; j < 4; j++) {
+        double got = 10 * log10(pw[j] / pw[0]), w = 10 * log10(want[j] / want[0]);
+        CHECK(fabs(got - w) < tol[j], "white noise at %.0f Hz against 200 Hz: %.2f dB, the circuit's %.2f", fc[j], got, w);
+    }
+    /* 5 V p-p at W.NOISE (VR3, the factory's): FLAT-20's reading of it, +-2.5 V as the peaks of two uniform sources
+     * summed, an rms of 5 / (2 sqrt 6) = 1.021 V. Through the jack (R37, open): the same signal, and VCO 1's NOISE */
+    CHECK(fabs(sqrt(tot / n) / (5 / (2 * sqrt(6))) - 1) < 0.01, "W.NOISE at IC4: %.3f V rms (5 V p-p: 1.021), peaks %.2f V", sqrt(tot / n), pk);
+    {
+        double t2 = 0, pq = 0, wp = 0, f, s = 0;
+        uint32_t m = N(10.0), same = 0;
+        p.p[P_V1WAVE] = W(3);
+        fresh(); tap_src = SRC_WHITE; blk = 1;
+        for (i = 0; i < m; i++) {
+            ms20_render(&syn, &p, &ctl, buf, 1);
+            t2 += (double)syn.sv[SRC_WHITE] * syn.sv[SRC_WHITE];
+            same += syn.sv[SRC_VCO1] == syn.sv[SRC_WHITE];
+            if (i > N(1.0)) pq += (double)syn.sv[SRC_PINK] * syn.sv[SRC_PINK];
+        }
+        CHECK(fabs(sqrt(t2 / m) / 1.0206 - 1) < 0.02, "W.NOISE through the panel: %.3f V rms", sqrt(t2 / m));
+        CHECK(same == m, "VCO 1's NOISE is W.NOISE: %u of %u samples", same, m);
+        /* P.NOISE: IC4's output through R35 6.8 k into R28 220 k || C2 0.022 uF: x 32.35 below 32.9 Hz (trapezoidal, as the
+         * engine has it). Its rms against the circuit's, from the white's spectrum (the pole above, 1.021 V rms) */
+        for (f = 0.5; f < MS_FS / 2; f += 0.5) {
+            double sw = 1 / (1 + f * f / (fp * fp)), fk = 1 / (2 * M_PI * 220e3 * 0.022e-6);
+            s += sw; wp += sw * (220.0 / 6.8) * (220.0 / 6.8) / (1 + f * f / (fk * fk));
+        }
+        wp = sqrt(wp / s) * 1.0206;
+        pq = sqrt(pq / (m - N(1.0) - 1));
+        CHECK(fabs(pq / wp - 1) < 0.06, "P.NOISE from the new white: %.2f V rms, the circuit's %.2f", pq, wp);
     }
 }
 
@@ -700,6 +786,7 @@ int main(void)
     test_wiring();
     test_line_out();
     test_fine();
+    test_noise();
     test_fuzz();
     printf("%d checks, %d failed\n", checks, fails);
     return fails != 0;
