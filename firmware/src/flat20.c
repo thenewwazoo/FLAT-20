@@ -946,14 +946,17 @@ static const char *eg_title(char *buf, const char *name, uint32_t env)   /* "EG 
 }
 static char gr_t1[32], gr_t2[32];               /* the envelope graphs' titles */
 
-/* EG2 (and its HOLD) across x0 .. x0 + w: attack to 5.07 V (it aims at 8.87 V), decay to SUSTAIN, the key held a while,
- * HOLD, release. Time runs to scale (eg_span), but for the key held; returns the span. */
+/* EG2 (and its HOLD) across x0 .. x0 + w: attack to 5.42 V (it aims at 8.87 V: ms20.h, EG_TH2), decay to SUSTAIN, the
+ * key held a while, HOLD, release. The switches' resistances as ms20.h's eg_ron has them (218 ohms at the attack's P
+ * channel, two of some 205 at the decay's, 221 at the release's). HOLD here is 0.77 of VR34 x C42 (the circuit's C42
+ * from ~0.3 V to 8.25 V of the 11 M-loaded 15 V: 0.78 at 3, 0.76 at 5, 0.87 at 10; a picture). Time runs to scale
+ * (eg_span), but for the key held; returns the span. */
 static uint32_t graph_eg2(uint32_t t, int32_t x0, int32_t w, int32_t top, int32_t h, int with_hold)
 {
-    uint32_t ta = tau_us(patch.p[P_E2_ATK], 2000000u, 678u, 6800u), td = tau_us(patch.p[P_E2_DEC], 1000000u, 1400u, 6800u);
-    uint32_t tr = tau_us(patch.p[P_E2_REL], 1000000u, 400u, 6800u), sus = patch.p[P_E2_SUS] * 4960u / 127u;   /* mV */
-    uint32_t hold = with_hold ? TAPER_Q16[patch.p[P_E2_HOLD]] * (13862000u >> 8) >> 8 : 0u;
-    uint32_t a = ta * 847u / 1000u, d = sus < 5070u ? 4u * td : 0u, r = 4u * tr, span = eg_span(1u, a + d + hold + r), us_px;
+    uint32_t ta = tau_us(patch.p[P_E2_ATK], 2000000u, 496u, 6800u), td = tau_us(patch.p[P_E2_DEC], 1000000u, 1410u, 6800u);
+    uint32_t tr = tau_us(patch.p[P_E2_REL], 1000000u, 221u, 6800u), sus = patch.p[P_E2_SUS] * 4930u / 127u;   /* mV */
+    uint32_t hold = with_hold ? TAPER_Q16[patch.p[P_E2_HOLD]] * (15400000u >> 8) >> 8 : 0u;
+    uint32_t a = ta * 944u / 1000u, d = sus < 5420u ? 4u * td : 0u, r = 4u * tr, span = eg_span(1u, a + d + hold + r), us_px;
     int32_t plateau = w / 6, x, py = top + h, gx;
     us_px = span / (uint32_t)(w - plateau) + 1u;
     gx = x0 + (int32_t)((a + d) / us_px) + plateau;
@@ -963,15 +966,15 @@ static uint32_t graph_eg2(uint32_t t, int32_t x0, int32_t w, int32_t top, int32_
         if (xr < 0) {                           /* attack, decay */
             tt = (uint32_t)x * us_px;
             if (tt < a) mv = 8870u - (uint32_t)(8870 * decay_q12(tt, ta) >> 12);
-            else mv = sus + (uint32_t)((int32_t)(5070u - sus) * decay_q12(tt - a, td) >> 12);
+            else mv = sus + (uint32_t)((int32_t)(5420u - sus) * decay_q12(tt - a, td) >> 12);
         } else if (xr < plateau) {
-            mv = sus + (uint32_t)((int32_t)(5070u - sus) * decay_q12(d, td) >> 12);
+            mv = sus + (uint32_t)((int32_t)(5420u - sus) * decay_q12(d, td) >> 12);
         } else {                                /* the key let go: HOLD, then the release */
-            uint32_t lv = sus + (uint32_t)((int32_t)(5070u - sus) * decay_q12(d, td) >> 12);
+            uint32_t lv = sus + (uint32_t)((int32_t)(5420u - sus) * decay_q12(d, td) >> 12);
             tt = (uint32_t)(xr - plateau) * us_px;
             mv = tt < hold ? lv : (uint32_t)((int32_t)lv * decay_q12(tt - hold, tr) >> 12);
         }
-        y = top + h - (int32_t)(mv > 5070u ? 5070u : mv) * h / 5070;
+        y = top + h - (int32_t)(mv > 5420u ? 5420u : mv) * h / 5420;
         trace_pt(t, x0 + x, y, x ? py : y);
         py = y;
     }
@@ -980,11 +983,12 @@ static uint32_t graph_eg2(uint32_t t, int32_t x0, int32_t w, int32_t top, int32_
     return span;
 }
 /* EG1 across x0 .. x0 + w: DELAY, an attack toward the top while the key is down, release; to scale (eg_span) but the
- * key; returns the span */
+ * key; returns the span. DELAY here is 0.83 of VR27 x C39 (the circuit's, ms20.h EG_R155: 0.82 .. 0.89 across the knob;
+ * a picture) */
 static uint32_t graph_eg1(uint32_t t, int32_t x0, int32_t w, int32_t top, int32_t h, int with_delay)
 {
-    uint32_t ta = tau_us(patch.p[P_E1_ATK], 2000000u, 400u, 3300u), tr = tau_us(patch.p[P_E1_REL], 2000000u, 1067u, 3300u);
-    uint32_t dl = with_delay ? TAPER_Q16[patch.p[P_E1_DELAY]] * (9426000u >> 8) >> 8 : 0u;
+    uint32_t ta = tau_us(patch.p[P_E1_ATK], 2000000u, 221u, 3300u), tr = tau_us(patch.p[P_E1_REL], 2000000u, 859u, 3300u);
+    uint32_t dl = with_delay ? TAPER_Q16[patch.p[P_E1_DELAY]] * (11300000u >> 8) >> 8 : 0u;
     uint32_t a = 4u * ta, r = 4u * tr, span = eg_span(0u, dl + a + r), us_px, top_q12 = 4096u - (uint32_t)decay_q12(a, ta);
     int32_t plateau = w / 6, x, py = top + h;
     us_px = span / (uint32_t)(w - plateau) + 1u;

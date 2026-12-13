@@ -38,7 +38,7 @@ Key MS-20 behaviors that are faithfully modeled:
 - **Its own storage.** FLAT-20 keeps its presets and settings in its own part of the FM-1's flash; it does not read other firmwares' projects or samples, and theirs are left alone.
 - **Quality-of-life additions.** `PLAY` acts as a key hold, plus 27 presets, 8 patch cables, MIDI, and USB audio.
 - **Keyboard size.** The FM-1 has 27 keys vs. the MS-20's 37 (C3–C6 at 8'). Use `OCT-` / `OCT+` to shift, or play the full range over MIDI.
-- **Schematic vs. spec sheet discrepancies.** Where the service manual schematic and spec sheet disagree, the firmware follows the schematic: `MASTER TUNE` is ±212 cents (spec says ±100), `HOLD` is 14 s (spec: 20 s), `DELAY` is 9.4 s (spec: 10 s), and `EG1 OUT` is 0 to +5 V (spec says -5 to 0 V; the front panel silkscreen agrees with 0 to +5 V).
+- **Schematic vs. spec sheet discrepancies.** Where the service manual schematic and spec sheet disagree, the firmware follows the schematic: `MASTER TUNE` is ±212 cents (spec says ±100), `HOLD` is 17.4 s (spec: 20 s), `DELAY` is 12.1 s (spec: 10 s), and `EG1 OUT` is 0 to +5 V (spec says -5 to 0 V; the front panel silkscreen agrees with 0 to +5 V).
 - **Unmeasured assumptions.** Noted in `docs/MS20-CIRCUIT.md`: the exact strength of signal-induced cutoff modulation in the KORG35 (taken from the transistor equation), the optocoupler response times, and the ESP F-to-V's factory trim (VR2, which the service manual never sets: the schematic bounds the pulse to 0.19–0.31 ms; the model takes the setting where `CV ADJUST` 10 matches the keyboard's Hz/V).
 
 ## Verification

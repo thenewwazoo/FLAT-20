@@ -13,6 +13,8 @@
  *   - VCA is a single series transistor into an I-to-V amp with an 8.8 kHz roll-off. Closed below ~0.5 V EG2;
  *     INITIAL GAIN is diode-ORed with EG2 (D22 into the node EG2 feeds: the larger wins, not the sum).
  *   - EG1 normalled to VCOs is -5..0 V (OUT jack is 0..+5 V) and opens the optocoupler modulation VCA.
+ *     EG2 peaks at 5.42 V (Q21) and opens 7.17 ms after its trigger (the C43 edge pulse that lets it retrigger
+ *     through HOLD); EG1 at once. DELAY and HOLD are the Schmitt triggers on C39 / C42 as drawn (EG_R155, EG_C40).
  *     "Sample & Hold" is a track-and-hold (tracks while clock is high, holds while low).
  *
  * Runs internally at 88.2 kHz (2x oversampled) and decimates to 44.1 kHz via half-band FIR.
@@ -98,8 +100,14 @@ typedef struct {
     uint32_t ph1, ph2, rng;
     float cv, sv[MS_NSRC];                          /* the keyboard's voltage after PORTAMENTO; the outputs' volts, last sample */
     float jv[MS_NDST];                              /* each plugged input's volts: what its cable's jacks settle at, last sample */
-    float e1, e2, e1_t, e2_t;                       /* EG1 0..1; EG2 in volts; EG1's delay and EG2's hold (samples left) */
-    uint8_t e1_st, e2_st, gate1, gate2, key2, mg_up, esp_gate, esp_pos, esp_pk, ok, lamp;   /* esp_pk: PEAK (TR5) on */
+    /* the envelope generators (EG_*): e1 EG1, 0 at rest .. 1 at the top (C38 from +10 V to 0 V); e2 EG2 (C40) in volts;
+     * c39 DELAY's capacitor, y39 the node over R194 (VR27, D25, R167); c42 HOLD's capacitor, u42 D30's volts while
+     * IC23 discharges it; c43 the trigger's edge capacitor (Q22's collector less D28's anode) */
+    float e1, e2, c39, y39, c42, u42, c43;
+    /* gate1 / gate2: each EG's input triggered (Q20 / Q22 off); e1g IC19's output (EG1's attack); e2g EG2's gate after
+     * HOLD and the edge pulse (IC23 to IC22 pin 3), e2nb its complement's state (IC23's Schmitt: R188's end); e2l Q21's
+     * latch (IC23 pin 10 low: the attack); e2_st EG2's stage for the screen (1 attack, 2 decay, 3 release, 0 at rest) */
+    uint8_t e2_st, gate1, gate2, e1g, e2g, e2nb, e2l, mg_up, esp_gate, esp_pos, esp_pk, ok, lamp;   /* esp_pk: PEAK (TR5) on */
     float mg, sh, pk, wheel, mvca;
     float kt13, kt17, kt18;                         /* the keyboard's trigger (KLM-127): IC13's output, C17, IC18's output (volts) */
     float nz_g, nz_gp, nz_g8, nz_g6, nz_gk, nz_z[3]; /* the noise generator (ms20_noise_init): its level, its three poles' k / (1 + k), their states; the pink filter's */
@@ -306,8 +314,8 @@ static const float MS20_TRI[66] = {
  * then R124 to the base. The base current Ib: Vth = Ib (R124 + 90.9 k) + VT ln(1 + m Ib / Is), m = bF bR / (bF + bR + 1)
  * (Ebers-Moll: the base-emitter junction's current is m Ib while the emitter carries nothing). The table: log2 of Ib
  * in microamps, Vth 0 .. 10.24 V in steps of 0.04 (the VCA refines it with a Newton step). The knee: Vbe 0.45 .. 0.55 V.
- * With R126 (Orange, Yellow) and the same bR, Ib is 1.41 times as much (5.28 against 3.74 uA at EG2's peak): 2.5 dB
- * louder, a reverse limit 4.75 V out of IC11 against 3.36 V; Korg's table says those parts need it, which reads as bR
+ * With R126 (Orange, Yellow) and the same bR, Ib is 1.41 times as much (5.68 against 4.02 uA at EG2's peak, 5.42 V):
+ * 2.5 dB louder, a reverse limit 5.11 V out of IC11 against 3.62 V; Korg's table says those parts need it, which reads as bR
  * going down with the rank about as much (A). */
 #define VCA_BF 283.f                                /* Q19's hFE: GR, 200-400 (the geometric middle) */
 #define VCA_BR 5.f                                  /* (A) */
@@ -477,6 +485,113 @@ static inline float ms20_noise(ms20_t *s)
 #define KT_TH2 (MS_VTRIG - 2.f * 100e3f * KT_IEG)   /* R80: both EGs on the node */
 #define KT_TH1 (MS_VTRIG - 100e3f * KT_IEG)         /* R80: EG2 alone (a plug in EG1 TRIG IN) */
 
+/* ---- The envelope generators (KLM-127). "+" on this board is +15 V (IC16, 7815); the CMOS (IC19, IC22 CD4007; IC23
+ * CD4069) runs from +15 V and ground. Each EG's input transistor (Q20 / Q22, see MS_VTRIG) is on at rest and off while
+ * its input is triggered.
+ * The switches. The CD4007's third pair (gate 10, P source 11, N source 9, common drain 12) and IC22's other two
+ * N-channels are used as analog switches into the timing capacitors. Their on-resistance is not on the data sheet as
+ * such; its static table gives, at 25 C, typical, the current at a small voltage across a channel with its gate at the
+ * supply: 1 mA at 0.4 V (VDD 5), 2.6 mA at 0.5 V (10), 6.8 mA at 1.5 V (15), the same for both kinds (IOL, IOH; the
+ * CD4069UB's table is the same). EG_RON: the voltage over the current at the row whose gate drive is nearest, linear in
+ * conductance between rows: 400, 192, 221 ohms at 5, 10, 15 V (15 V's figure is taken at 1.5 V across, a little into the
+ * curve's bend: Fig. 5 has its slope at the origin some 25 % steeper. A: the table's number). Where a switch's resistance
+ * matters (its pot near 0) the voltage across it is volts and the channel leaves the linear region (Fig. 5: some
+ * 27 mA at VGS 15 V): EG1's ATTACK at 0 then takes 0.15 ms longer to its middle; not modelled. A P-channel here has its
+ * source below the supply (IC19 pin 11 at 10 V, IC22 pin 11 at 8.87 V) with its substrate on +15 V: the body effect
+ * raises its threshold and its resistance some; the data sheet does not give it (A: not modelled).
+ * The thresholds. A CD4007 / CD4069 inverter turns at half its supply, 7.5 V (A: the typical transfer curves are
+ * centred there; the table bounds it to 2.5 .. 12.5 V). The diodes are 1S1555s (D22's law). */
+#define EG_VTH 7.5f
+static inline float eg_ron(float vgs)
+{
+    return 1.f / (vgs < 10.f ? 2.5e-3f + (vgs - 5.f) * (2.6e-3f / 0.5f - 2.5e-3f) * 0.2f
+                             : 2.6e-3f / 0.5f + (vgs - 10.f) * (6.8e-3f / 1.5f - 2.6e-3f / 0.5f) * 0.2f);
+}
+/* a 1S1555 across a node fed I0 through conductance G: its volts u, G u + Is (e^(u / nVT) - 1) = I0. Newton down from an
+ * upper bound (convex: it comes down monotonically): u's last value while the node only falls (a warm start, one step),
+ * or, new, the smaller of I0 / G and the diode taking it all (three) */
+static inline float eg_diode(float g, float i0, float u, uint32_t warm)
+{
+    float e, top = i0 / g;
+    uint32_t it, n = warm ? 1u : 3u;
+    if (i0 <= 0.f) return top;                      /* (reverse: the diode carries nothing) */
+    if (!warm) { u = D22_NVT * 0.6931472f * ms_log2(1.f + i0 * (1.f / D22_IS)); }
+    if (u > top) u = top;
+    for (it = 0; it < n; it++) {
+        e = D22_IS * ms_exp2(u * (1.442695f / D22_NVT));
+        u -= (g * u + e - D22_IS - i0) / (g + e * (1.f / D22_NVT));
+    }
+    return u;
+}
+/* EG1 (KLM-127, bottom right).
+ *  - DELAY: Q20's collector (R155 2.2 k from +15 V) is node X; VR27 (DELAY, 2 M A) and D25 (anode on Y) both join X to
+ *    node Y; R194 3.3 k from Y to C39 6.8 uF; R167 1 M from Y to IC19's first inverter (pins 6 -> 13 / 8), whose output
+ *    goes through the second (3 -> 1 / 5); R166 10 M from that output back to pin 6: a Schmitt trigger, pin 6 = (10 Y +
+ *    out) / 11, turning up at Y = 8.25 V and down at 6.75 V. At rest Q20 is on (X low: C39 is emptied through R194 and
+ *    D25, and through VR27). Triggered, Q20 lets go: C39 charges through R155 + VR27 + R194, and Y stands above it by
+ *    R194's share: (15 - C39) x 3.3 k / (5.5 k + VR27); at C39 = 0 that is 9.0 V with VR27 at 0, over 8.25 V, so DELAY
+ *    at 0 is no delay. Y's last 11 M (R167 + R166, to the output, low until it turns) is in it. At 10 (2 M) the attack
+ *    starts 12.1 s after the trigger. Q20 saturates: its base gets (15 - Vbe - D23) through R158 + R157 less R156's
+ *    0.65 V / 33 k, 29.3 uA; at hFE 365 (2SC1685S: 290 .. 460) that is 10.7 mA against R155's 6.8 mA plus C39's
+ *    3.7 mA at most (at the lowest hFE it lets go for the first ms of emptying a full C39: not modelled).
+ *  - IC19's output is the gate of the third pair (pin 10): high, the N-channel (pin 9, VR28 ATTACK 2 M A to ground)
+ *    takes C38 3.3 uF down to 0 V; low, the P-channel (pin 11, VR29 RELEASE 2 M A from R159 1 k / R160 2 k: 10 V behind
+ *    667 ohms) takes it back to 10 V.
+ *  - IC18a (TL082) follows C38: R164 / R165 2.7 k halve it to REV OUT (J11: +5 V .. 0, 1.35 k). IC18b (R163 20 k,
+ *    R162 15 k) gives -0.75 of it, -7.5 V at rest, 0 V at the top, to the KLM-128: R1 1 k / R2 2 k to ground, to the VCOs'
+ *    FREQ normal (-5 .. 0 V behind 667 ohms); R19 1 k / R18 2 k to +15 V, EG1 OUT (J12: 0 .. +5 V, 667 ohms); R20 10 k /
+ *    R21 20 k to +15 V, the modulation VCA's CONTROL normal (0 .. +5 V behind 6.67 k). */
+#define EG_R155 2.2e3f
+#define EG_R194 3.3e3f
+#define EG_C39 6.8e-6f
+#define EG_R11M (10e6f + 1e6f)                      /* R166 + R167 (EG1), R188 + R190 (EG2's HOLD) */
+#define EG_C38 3.3e-6f
+#define EG_R1VCO (1e3f * 2e3f / 3e3f)               /* R1 / R2: FREQ's normal; R19 / R18 the same (MS_ROUT) */
+#define EG_RMVCA (10e3f * 20e3f / 30e3f)            /* R20 / R21: CONTROL INPUT's normal */
+/* EG2 (KLM-127, left).
+ *  - Its input (Q22) and HOLD: Q22's collector (R185 10 k from +15 V), high while triggered, feeds IC23 (CD4069) pin 1;
+ *    that inverter's output (pin 2) charges C42 10 uF through VR34 (HOLD TIME, 2 M A) and empties it at once through D30
+ *    (VR34 bridged). C42 goes through R190 1 M to an inverter with R188 10 M back from the next one's output, a Schmitt
+ *    trigger (8.25 V up, 6.75 V down, as IC19's); R189 100 k between them. With the input triggered, C42 is low: the
+ *    gate is on; let go, C42 rises through VR34 and the gate ends when it reaches 8.25 V: 17.4 s at 10 (R188 + R190's
+ *    11 M to the then-low output in it), from the bottom D30 left it at.
+ *  - An edge pulse: C43 .022 uF from Q22's collector to R191 1 M (to ground) and D28 into R192 1 M and IC23 pin 13; its
+ *    output (12) pulls the Schmitt's second input (R189's end) low through D29 while pin 13 is over 7.5 V: as Q22 lets
+ *    go C43 throws pin 13 up to 14.7 V - D28 and it decays with C43 (R185 + R191 || R192), 11.2 ms; D28 drops 0.348 V at
+ *    the 7.5 uA it carries there (pin 13 at 7.5 V through R192): 7.17 ms. All that time the gate is held off: at every
+ *    new trigger EG2's gate opens 7.17 ms late (also when HOLD had kept it on: a gap, and so a new attack). After the
+ *    trigger ends C43 empties through R191 (22 ms): a trigger soon after the last gets a shorter pulse.
+ *  - The gate (the third inverter's output, high = on) is the gate of IC22's decay switch (pins 3 / 4 / 5) and, through
+ *    C41 .0033 uF and D26, Q21's latch: R184 100 k from +15 V to Q21's collector, R200 47 k, R183 100 k into IC23 pin 11,
+ *    whose output (10) drives IC22's third pair (pin 10) and R182 100 k back to Q21's base. The gate's rising edge throws
+ *    pin 11 up through C41 (R200 x C41 = 0.16 ms, against the CMOS's tenths of a us): pin 10 goes low, R182 takes Q21's
+ *    base down, Q21 lets go, R184 holds pin 11 up: the attack (pin 11 the P-channel, from R180 470 / R179 680, 8.87 V
+ *    behind 278 ohms, through VR33 ATTACK 2 M A). Q21's base also has R181 43 k from IC21 (C40's follower) and R176
+ *    150 k from -15 V: it comes on, ending the attack, at IC21 = 43 k (0.65 V (1 / 43 k + 1 / 150 k + 1 / 100 k) +
+ *    15 V / 150 k) = 5.42 V (Vbe 0.65 V, A; its base current, 75 uA / hFE into 25 k, adds 5 mV: not counted). Then pin
+ *    10 is high, R182 holds Q21 on whatever EG2 does, and C40 goes through the N-channel (pin 9), the decay switch
+ *    (pins 5 -> 4), R178 1 k and VR32 (DECAY, 1 M A) to SUSTAIN's wiper. The gate low pulls pin 11 down through D26
+ *    (ending an attack too) and turns on IC22's first N-channel (pins 6 / 7 / 8: gate from the Schmitt's output): C40
+ *    goes to ground through VR30 (RELEASE, 1 M A; the scan prints "VR31 1MA" here and "VR31 10KB" at SUSTAIN: by the
+ *    panel's order, HOLD VR34 .. RELEASE VR30, RELEASE is VR30).
+ *  - SUSTAIN: VR31 10 k B with R168 2.7 k across it, under R169 from +15 V (the scan reads 43 k, which gives 0 .. 0.71 V;
+ *    4.3 k gives the 0 .. 4.96 V the rest of the circuit asks for: A); its wiper also feeds IC20a's + input through
+ *    R171 100 k / R172 100 k (200 k to ground): open 0 .. 4.93 V, behind up to 2.8 k, which the decay current also
+ *    crosses. IC20a (R177 100 k from IC21, R173 100 k back) gives wiper - EG2: REV OUT through R170 1 k (J23); IC20b
+ *    (R174 / R175 10 k, + on ground) inverts it, EG2 - wiper, TO VCF through R161 1 k: the filters' EG2 / EXT normals,
+ *    both pots' tops in parallel while both jacks are empty. */
+#define EG_C40 6.8e-6f
+#define EG_VA (15.f * 680.f / 1150.f)               /* R180 470, R179 680: 8.87 V */
+#define EG_RA (470.f * 680.f / 1150.f)              /* 278 ohms */
+#define EG_TH2 (43e3f * (0.65f * (1.f / 43e3f + 1.f / 150e3f + 1.f / 100e3f) + 15.f / 150e3f))   /* R181, R176, R182: 5.42 V */
+#define EG_C42 10e-6f
+#define EG_C43 0.022e-6f
+#define EG_R185 10e3f
+#define EG_R191 1e6f
+#define EG_R192 1e6f
+#define EG_VD28 0.3479f                             /* D28 at 7.5 uA: nVT ln(1 + 7.5 uA / Is) */
+#define EG_R161 1e3f
+
 static void ms20_init(ms20_t *s)
 {
     uint32_t i;
@@ -487,6 +602,8 @@ static void ms20_init(ms20_t *s)
     s->rng = 0x2F6E2B1u;
     s->cv = 0.f;                                    /* C6, the keyboard's hold capacitor, discharged: no key yet */
     s->kt13 = s->kt17 = s->kt18 = KT_VSAT;          /* no key: IC13 high, C17 charged to it, IC18 high (TRIG OUT +5 V) */
+    s->c42 = 15.f;                                  /* HOLD's capacitor charged, its Schmitt's output high: EG2's gate off */
+    s->e2nb = 1;
     s->mg_up = 1;
     s->fm_y = 1.f;
     s->hp_t = s->lp_t = 0.01f;
@@ -707,7 +824,7 @@ static void ms20_render(ms20_t *s, const ms20_patch_t *pt, const ms20_ctl_t *ctl
     static const float HB[6] = {0.3098484f, -0.0830214f, 0.0314702f, -0.0105175f, 0.0024218f, -0.0001716f};
     ms20_nets_t nets;
     float *sm = s->sm;
-    float kbd, porta, r_e1a, r_e1r, r_e2a, r_e2d, r_e2r, e1_delay, e2_hold, sus, mg_su, mg_sd, be_hp, be_lp, pw_v, vol, vol_k;
+    float kbd, porta, r_e1a, r_e1r, r_e2a, r_e2d, r_e2r, e1_ga, e1_rp, e1_g, e2_rd, e2_gd, e2_go, e2_gc, sus, sus_r, k_freq, k_mvca, k_vcf, mg_su, mg_sd, be_hp, be_lp, pw_v, vol, vol_k;
     float c1, c2, e2f, hp_base, lp_base, a_fm_mg, a_fm_eg, a_hp_mg, a_hp_eg, a_lp_mg, a_lp_eg, lv1, lv2, rs1, rs2, sc = 0.f, sc2 = 0.f, voff1, voff2;
     float esp_g, esp_k17, esp_klo, esp_khi, esp_kfv, esp_thr, esp_adj, wheel_v = (float)ctl->wheel * (5.f / 127.f);
     uint32_t i, w1 = pt->p[P_V1WAVE] >> 5, w2 = pt->p[P_V2WAVE] >> 5, pw, esp_on, kgate = ctl->gate, btn = ctl->button;
@@ -731,21 +848,40 @@ static void ms20_render(ms20_t *s, const ms20_patch_t *pt, const ms20_ctl_t *ctl
     s->ok = 1;
     porta = ms_rc(sm[P_PORTA], 2e6f, 680.f, 0.22e-6f);   /* VR10 2 M A + R30 680 into C6 0.22 uF: up to 0.44 s */
 
-    /* EG1: C38 3.3 uF, ATTACK (VR28) and RELEASE (VR29) 2 M A through the 4007's switches (some 400 ohms on) */
-    r_e1a = ms_rc(sm[P_E1_ATK], 2e6f, 400.f, 3.3e-6f);
-    r_e1r = ms_rc(sm[P_E1_REL], 2e6f, 1067.f, 3.3e-6f);  /* (from R159 1 k / R160 2 k: 667 ohms) */
-    /* EG2: C40 6.8 uF. ATTACK (VR33 2 M A) from R180 470 / R179 680 (8.87 V, 278 ohms) until 5.07 V (R181 43 k,
-     * R176 150 k to -15 V, Q21); DECAY VR32 1 M A + R178 1 k; RELEASE VR30 1 M A */
-    r_e2a = ms_rc(sm[P_E2_ATK], 2e6f, 678.f, 6.8e-6f);
-    r_e2d = ms_rc(sm[P_E2_DEC], 1e6f, 1400.f, 6.8e-6f);
-    r_e2r = ms_rc(sm[P_E2_REL], 1e6f, 400.f, 6.8e-6f);
-    /* DELAY: VR27 2 M A, C39 6.8 uF, to a CMOS gate's threshold (half the supply): 0.69 RC, 9.4 s at 10.
-     * HOLD: VR34 2 M A, C42 10 uF, the same way: 13.9 s at 10 (the specifications say 10 and 20) */
-    e1_delay = ms_taper(sm[P_E1_DELAY]) * (2e6f * 6.8e-6f * 0.6931f * MS_FS);
-    e2_hold = ms_taper(sm[P_E2_HOLD]) * (2e6f * 10e-6f * 0.6931f * MS_FS);
-    /* SUSTAIN: VR31 10 k B with R168 2.7 k across it, under R169 4.3 k from +15 V: 0 .. 4.96 V. It is also what EG2
-     * is measured against on its way to the filters (below). */
-    sus = sm[P_E2_SUS] * 4.96f;
+    /* The envelope generators (see EG_VTH), their pots and switches for the block. EG1: ATTACK VR28 and the N-channel
+     * (gate +15 V, source near ground); RELEASE VR29, R159 / R160's 667 ohms and the P-channel (its source at 10 V). */
+    r_e1a = ms_rc(sm[P_E1_ATK], 2e6f, eg_ron(15.f), EG_C38);
+    r_e1r = ms_rc(sm[P_E1_REL], 2e6f, 1e3f * 2e3f / 3e3f + eg_ron(10.f), EG_C38);
+    e1_ga = 1.f / (EG_R155 + ms_taper(sm[P_E1_DELAY]) * 2e6f);   /* R155 + VR27: C39's way up (a conductance) */
+    e1_rp = 1.f / (e1_ga + 1.f / EG_R194 + 1.f / EG_R11M);          /* ... and Y's resistance then */
+    e1_g = 1.f / EG_R194 + 1.f / (ms_taper(sm[P_E1_DELAY]) * 2e6f + 1.f) + 1.f / EG_R11M;   /* Y's conductance with X down (+1 ohm: a guard, Q20's Vce is a few) */
+    /* EG2: ATTACK VR33 from 8.87 V behind 278 ohms and the P-channel (source at 8.87 V); RELEASE VR30 and an
+     * N-channel. SUSTAIN's wiper (VR31 10 k B, s of the track below it) behind what is above it (R169 4.3 k from +15 V,
+     * R168 2.7 k, the track over it) and below it, loaded by R171 + R172: sus volts behind sus_r. DECAY: VR32, R178 1 k,
+     * two N-channels (sources near sus) and the wiper's own sus_r. */
+    r_e2a = ms_rc(sm[P_E2_ATK], 2e6f, EG_RA + eg_ron(EG_VA), EG_C40);
+    r_e2r = ms_rc(sm[P_E2_REL], 1e6f, eg_ron(15.f), EG_C40);
+    {
+        const float r1 = 4.3e3f * 2.7e3f / 7e3f, v1 = 15.f * 2.7e3f / 7e3f;   /* R169, R168 */
+        float lo = sm[P_E2_SUS] * 10e3f, vt = v1 * lo / (r1 + 10e3f), rt = (r1 + 10e3f - lo) * lo / (r1 + 10e3f);
+        sus = vt * 200e3f / (200e3f + rt);
+        sus_r = rt * 200e3f / (200e3f + rt);
+        e2_rd = 1e3f + ms_taper(sm[P_E2_DEC]) * 1e6f + 2.f * eg_ron(15.f - sus);
+        r_e2d = 1.f / (1.f + (e2_rd + sus_r) * EG_C40 * MS_FS);
+    }
+    e2_gd = ms_taper(sm[P_E2_HOLD]) * 2e6f + 1.f;        /* VR34 (+1 ohm: a guard, with D30 across it at 0) */
+    e2_go = 1.f / eg_ron(15.f);                          /* IC23's output channel (pin 2), a conductance */
+    e2_gc = 1.f / (e2_gd + 1.f / e2_go);                 /* C42's way up: VR34 and the channel */
+    e2_gd = 1.f / e2_gd + e2_go;                         /* ... and down, the node between VR34 || D30 and the channel */
+    /* The EGs' normals as their inputs load them: EG1 to FREQ (R1 / R2, 667 ohms, into the top of EG1 / EXT), EG1 to
+     * CONTROL INPUT (R20 / R21, 6.67 k), EG2 TO VCF (R161 1 k into the EG2 / EXT pots of the filters whose jacks are empty) */
+    k_freq = ms20_rterm(DST_FREQ, pt);
+    k_freq = k_freq / (k_freq + EG_R1VCO);
+    k_mvca = MS_TERM[DST_MVCA_CTL][1] / (MS_TERM[DST_MVCA_CTL][1] + EG_RMVCA);
+    {
+        float g = (nets.plug[DST_HP_CUT] ? 0.f : 1.f / ms20_rterm(DST_HP_CUT, pt)) + (nets.plug[DST_LP_CUT] ? 0.f : 1.f / ms20_rterm(DST_LP_CUT, pt));
+        k_vcf = 1.f / (1.f + EG_R161 * g);
+    }
 
     /* The modulation generator: an integrator (C22 0.1 uF) and a Schmitt trigger (R149 20 k / R150 100 k: it turns at
      * +-2.7 V, 5.4 V peak to peak). FREQUENCY (VR25, 10 k B, between R147 2.2 k and R148 48) takes a part of the
@@ -825,7 +961,7 @@ static void ms20_render(ms20_t *s, const ms20_patch_t *pt, const ms20_ctl_t *ctl
     esp_adj = (1.f + 10.f * ms_taper(sm[P_ESP_CV])) * (1.f / 11.47f); /* CV ADJUST: VR4 10 k A over R38 1 k, R36 470 above */
 
     for (i = 0; i < 2u * n; i++) {
-        float mg_rect, v_tb, v_freq, cv, cv2, fm, o1, o2, sq1, x, y, g, e1v, white, pink, f, u, vx, v;
+        float mg_rect, v_tb, v_freq, cv, cv2, fm, o1, o2, sq1, x, y, g, e1v, vw, white, pink, f, u, vx, v;
         uint32_t inc1, inc2, g1, g2;
 
         /* the modulation generator */
@@ -866,41 +1002,75 @@ static void ms20_render(ms20_t *s, const ms20_patch_t *pt, const ms20_ctl_t *ctl
          * EG1 TRIG IN empty, EG1 reads TRIG IN's net, and that net carries EG1's input: ms20_rterm) */
         g2 = nets.plug[DST_TRIG] ? s->jv[DST_TRIG] < MS_VTRIG : s->kt18 < (nets.plug[DST_EG1_TRIG] ? KT_TH1 : KT_TH2);
         g1 = MS_TRIG(DST_EG1_TRIG, g2);
-        if (g1 && !s->gate1) { s->e1_st = 1; s->e1_t = e1_delay; }
-        if (!g1 && s->gate1) s->e1_st = 3;
+        /* EG1's DELAY (EG_R155): node Y over C39, read by IC19's Schmitt (pin 6 = (10 Y + its output) / 11). With Q20 off,
+         * R155 + VR27 from +15 V, R194 to C39 and the 11 M to the output; with Q20 on, X is down and VR27 and D25 take Y
+         * to it. IC19's output high: the attack */
+        {
+            float vo = s->e1g ? 15.f : 0.f, y;
+            if (g1)
+                y = (15.f * e1_ga + s->c39 * (1.f / EG_R194) + vo * (1.f / EG_R11M)) * e1_rp;
+            else
+                y = eg_diode(e1_g, s->c39 * (1.f / EG_R194) + vo * (1.f / EG_R11M), s->y39, i && !s->gate1);
+            s->y39 = y;
+            s->c39 += (y - s->c39) * (1.f / (EG_R194 * EG_C39 * MS_FS));
+            s->e1g = (uint8_t)((y * 10e6f + vo * 1e6f) * (1.f / EG_R11M) > EG_VTH);
+        }
+        /* EG2's input, HOLD and the edge pulse (see EG_C40). Q22's collector, n1, is high while triggered: C43 into R191
+         * and D28 + R192 (D28 as at the 7.5 uA where pin 13 turns), pin 13 over 7.5 V is the pulse */
+        {
+            float e, i43, pin3;
+            uint32_t pulse;
+            if (g2) {
+                e = (15.f - s->c43 + EG_R185 * EG_VD28 / EG_R192) / (1.f + EG_R185 / EG_R191 + EG_R185 / EG_R192);
+                if (e <= EG_VD28) e = (15.f - s->c43) / (1.f + EG_R185 / EG_R191);
+            } else
+                e = -s->c43;                        /* Q22 on: its collector at ground */
+            i43 = e * (1.f / EG_R191) + (e > EG_VD28 ? (e - EG_VD28) * (1.f / EG_R192) : 0.f);
+            s->c43 += i43 * (1.f / (EG_C43 * MS_FS));
+            pulse = g2 && e - EG_VD28 > EG_VTH;
+            /* C42: IC23 pin 2 (n1 inverted) high charges it through VR34; low, VR34 and D30 together empty it into the
+             * output's channel (eg_ron at 15 V); u42 the volts across them. R190 + R188 (11 M) to the Schmitt's output,
+             * its other load */
+            if (!g2)
+                s->c42 += ((15.f - s->c42) * e2_gc - (s->c42 - (s->e2nb ? 15.f : 0.f)) * (1.f / EG_R11M))
+                          * (1.f / (EG_C42 * MS_FS));
+            else {
+                float u = eg_diode(e2_gd, s->c42 * e2_go, s->u42, i && s->gate2);
+                s->u42 = u;
+                s->c42 -= ((s->c42 - u) * e2_go + (s->c42 - (s->e2nb ? 15.f : 0.f)) * (1.f / EG_R11M)) * (1.f / (EG_C42 * MS_FS));
+            }
+            pin3 = (s->c42 * 10e6f + (s->e2nb ? 15.f : 0.f) * 1e6f) * (1.f / EG_R11M);
+            s->e2nb = (uint8_t)(pulse || pin3 > EG_VTH);
+            /* the gate: its rising edge sets Q21's latch through C41; low, D26 clears it; Q21 ends the attack at 5.42 V */
+            if (s->e2nb) s->e2l = 0;
+            else if (!s->e2g) s->e2l = 1;
+            if (s->e2l && s->e2 >= EG_TH2) s->e2l = 0;
+            s->e2g = (uint8_t)!s->e2nb;
+        }
         s->gate1 = (uint8_t)g1;
-        /* HOLD keeps EG2's trigger on for a while after it has gone (a monostable after the input; EG1 does not see it) */
-        if (g2) s->e2_t = e2_hold;
-        else if (s->e2_t > 0.f) { s->e2_t -= 1.f; g2 = s->key2; }
-        s->key2 = (uint8_t)g2;
-        if (g2 && !s->gate2) s->e2_st = 1;
-        if (!g2 && s->gate2) s->e2_st = 3;
         s->gate2 = (uint8_t)g2;
 
-        /* EG1: C38 rests at +10 V; the trigger (after DELAY) lets it down to 0 V through ATTACK, its end lets it back
-         * up through RELEASE. Both are plain RCs: the top is approached, never reached. e1: 0 at rest, 1 at the top */
-        if (s->e1_st == 1) {
-            if (s->e1_t > 0.f) s->e1_t -= 1.f;
-            else s->e1 += (1.f - s->e1) * r_e1a;
-        } else if (s->e1_st == 3) {
-            s->e1 -= s->e1 * r_e1r;
-            if (s->e1 < 1e-6f) { s->e1 = 0.f; s->e1_st = 0; }
-        }
-        /* EG2: up toward 8.87 V until 5.07 V, then down to SUSTAIN; after the trigger, to 0 V */
-        if (s->e2_st == 1) {
-            s->e2 += (8.87f - s->e2) * r_e2a;
-            if (s->e2 >= 5.07f) { s->e2 = 5.07f; s->e2_st = 2; }
-        } else if (s->e2_st == 2) {
+        /* EG1: C38 at +10 V at rest; IC19's output high lets it down to 0 V through ATTACK, low back up through RELEASE.
+         * e1: 0 at rest, 1 at the top */
+        if (s->e1g) s->e1 += (1.f - s->e1) * r_e1a;
+        else s->e1 -= s->e1 * r_e1r;
+        /* EG2 (C40): the attack toward 8.87 V while the latch holds; then, the gate on, to SUSTAIN's wiper; the gate off,
+         * to ground. The wiper as IC20a sees it: sus, moved by the decay current across sus_r */
+        vw = sus;
+        if (s->e2l) { s->e2 += (EG_VA - s->e2) * r_e2a; s->e2_st = 1; }
+        else if (s->e2g) {
+            vw = sus + (s->e2 - sus) * (sus_r / (sus_r + e2_rd));
             s->e2 += (sus - s->e2) * r_e2d;
-        } else if (s->e2_st == 3) {
+            s->e2_st = 2;
+        } else {
             s->e2 -= s->e2 * r_e2r;
+            s->e2_st = 3;
             if (s->e2 < 1e-6f) { s->e2 = 0.f; s->e2_st = 0; }
         }
-        e1v = s->e1 * 5.f - 5.f;                    /* EG1 as the VCOs get it (R1 1 k / R2 2 k): -5 V at rest, 0 V at the top */
-        /* EG2 reaches the filters' EG2 / EXT knobs and REV OUT through a difference amplifier (IC20: R177, R173, R171,
-         * R172, 100 k each) whose other input is SUSTAIN's wiper: the filters get EG2 minus the sustain level. With
-         * SUSTAIN up, CUTOFF is where the filter sits while a key is held; before and after, it is below. */
-        e2f = s->e2 - sus;
+        e1v = s->e1 * 5.f - 5.f;                    /* EG1 as the VCOs get it (IC18b, R1 1 k / R2 2 k): -5 V at rest, 0 V at the top */
+        /* EG2 reaches the filters' EG2 / EXT knobs and REV OUT through IC20a: EG2 minus SUSTAIN's wiper. With SUSTAIN
+         * up, CUTOFF is where the filter sits while a key is held; before and after, it is below */
+        e2f = s->e2 - vw;
 
         /* The keyboard's voltage reaches C6 through PORTAMENTO and a FET (Q23) that conducts while Q13 is off, which is
          * while IC13's output is low (KT_Q13: a key is down): a glide stops where it is when the key is let go, and
@@ -913,9 +1083,9 @@ static void ms20_render(ms20_t *s, const ms20_patch_t *pt, const ms20_ctl_t *ctl
         s->sv[SRC_KBD_TRIG] = d11 ? (s->kt18 - KT_VD) * (KT_R81 / (KT_R82 + KT_R81)) : 0.f;   /* D11, R82, R81 */
         s->sv[SRC_MG_TRI] = s->mg;
         s->sv[SRC_MG_RECT] = mg_rect;
-        s->sv[SRC_EG1] = e1v + 5.f;                 /* EG1 OUT (R19 1 k, R18 2 k to +15 V) and the panel's legend: 0 V, up to +5 V */
-        s->sv[SRC_EG1_REV] = -e1v;                  /* +5 V at rest, down to 0 V */
-        s->sv[SRC_EG2_REV] = -e2f;                  /* SUSTAIN at 0: 0 V, down to -5 V */
+        s->sv[SRC_EG1] = e1v + 5.f;                 /* EG1 OUT (IC18b, R19 1 k, R18 2 k to +15 V) and the panel's legend: 0 V, up to +5 V */
+        s->sv[SRC_EG1_REV] = -e1v;                  /* IC18a, R164 / R165: C38's half, +5 V at rest, down to 0 V */
+        s->sv[SRC_EG2_REV] = -e2f;                  /* IC20a, R170: SUSTAIN at 0, 0 V down to -5.42 V */
         s->sv[SRC_WHITE] = white;
         s->sv[SRC_PINK] = pink;
         s->wheel += (wheel_v - s->wheel) * 0.00075f;   /* its steps (an encoder's detents, a MIDI CC) slewed: 15 ms */
@@ -967,15 +1137,16 @@ static void ms20_render(ms20_t *s, const ms20_patch_t *pt, const ms20_ctl_t *ctl
 
         /* The modulation VCA: -0.75, then a photocell as the next amplifier's input resistor, lit by an LED whose
          * current is 0.94 mA a volt of CONTROL from 0.18 V up (TR1, R26 1 k, R27 33 k): 4.52 mA at 5 V. CONTROL is wired
-         * to EG1 (0 V at rest, +5 V at the top). TR1 saturates where its collector (15 V less the LED's 1.97 V and R24
-         * 1 k's drop) comes down to its emitter: 6.7 mA, 1.49 of 5 V's, from 7.4 V of CONTROL (the KBD CV's top notes).
+         * to EG1 (0 V at rest, +5 V at the top, behind R20 / R21's 6.67 k: 4.71 V reach the input, k_mvca). TR1
+         * saturates where its collector (15 V less the LED's 1.97 V and R24 1 k's drop) comes down to its emitter:
+         * 6.7 mA, 1.49 of 5 V's, from 7.4 V of CONTROL (the KBD CV's top notes).
          * The photocoupler is Hamamatsu's P873-G35-201B (parts list); its data sheet's figure 5 (the cell's resistance
          * against the LED's current, 0.1 to 20 mA) is log10 R = 1.284 - 1.0252 L + 0.1473 L^2 (R in k, L = log10 mA).
          * The amplifier's gain is its feedback over R, trimmed (VR2) to pass a signal as it is at 5 V: at c of 5 V's
          * current, 2 ^ (l (0.8322 - 0.04434 l)), l = log2 c. Its slowness (3 ms on, 40 ms off) is a CdS cell's,
          * not from the data sheet (which times it only at 20 mA). */
         if (nets.plug[DST_MVCA_IN]) {
-            float c = MS_IN(DST_MVCA_CTL, s->e1 * 5.f), want = 0.f, d;
+            float c = MS_IN(DST_MVCA_CTL, s->e1 * 5.f * k_mvca), want = 0.f, d;
             c = ms_clamp(c * 0.2072f - 0.0363f, 0.f, 1.49f);      /* the LED's current, of what 5 V gives */
             if (c > 1e-6f) {
                 float l = ms_log2(c);
@@ -1039,7 +1210,7 @@ static void ms20_render(ms20_t *s, const ms20_patch_t *pt, const ms20_ctl_t *ctl
          * VCO 2 CV IN to VCO 1 + 2 CV IN: a plug there gives VCO 2 a voltage of its own. Below its offset (ms20_voff:
          * about 0 V) a VCO stops. */
         v_tb = MS_IN(DST_TOTAL, s->mg) * 0.909f;
-        v_freq = MS_IN(DST_FREQ, e1v);
+        v_freq = MS_IN(DST_FREQ, e1v * k_freq);
         cv = MS_IN(DST_VCO_CV, s->cv);
         cv2 = MS_IN(DST_VCO2_CV, cv);
         f = ms_clamp(v_tb * a_fm_mg + v_freq * a_fm_eg, -12.f, 6.f);
@@ -1091,12 +1262,12 @@ static void ms20_render(ms20_t *s, const ms20_patch_t *pt, const ms20_ctl_t *ctl
         /* (the cutoffs are worked out for every other sample, the high-pass's on one and the low-pass's on the next:
          * 44.1 kHz is fast enough for an oscillator patched into CUTOFF FREQ, and it is most of what a sample costs) */
         if (i & 1u) {
-            f = hp_base + v_tb * a_hp_mg + MS_IN(DST_HP_CUT, e2f) * a_hp_eg;
+            f = hp_base + v_tb * a_hp_mg + MS_IN(DST_HP_CUT, e2f * k_vcf) * a_hp_eg;
             g = 500.f * ms_exp2(ms_clamp(f, -8.f, 8.f));
             g = g / (1.f + g * (1.f / 75e3f));      /* (the chip runs out of current at the top: 15.3 kHz at 10) */
             s->hp_t = ms_tan(ms_clamp(g * (3.14159265f / MS_FS), 0.0002f, 1.2f)) * MS20_K35_P;
         } else {
-            f = lp_base + v_tb * a_lp_mg + MS_IN(DST_LP_CUT, e2f) * a_lp_eg;
+            f = lp_base + v_tb * a_lp_mg + MS_IN(DST_LP_CUT, e2f * k_vcf) * a_lp_eg;
             g = 500.f * ms_exp2(ms_clamp(f, -8.f, 8.f));
             g = g / (1.f + g * (1.f / 75e3f));
             s->lp_t = ms_tan(ms_clamp(g * (3.14159265f / MS_FS), 0.0002f, 1.2f)) * MS20_K35_P;
@@ -1126,9 +1297,9 @@ static void ms20_render(ms20_t *s, const ms20_patch_t *pt, const ms20_ctl_t *ctl
          * conducts) makes it a conductance. Ebers-Moll, Ie the emitter's current, w its Vce over the rest point
          * -VT ln(1 + 1/bF) (where Ie is 0 and the base current leaves by the collector):
          *   Ie = bR Ib (1 - exp(-w / VT)) / (exp(-w / VT) + bR / (bF + 1))
-         * w > 0, forward: exponential, up to (bF + 1) Ib; w < 0, reversed: no more than bR Ib (3.4 V out of IC11 at the top
-         * of EG2). The collector's current, Ie - Ib, drops across R123 || R121; Ie splits between R120 and C35. At rest
-         * (no signal) the emitter sits at (Rs Ib + VT ln(1 + 1/bF)) g R120 / (1 + g (Rs + R120)): 0.87 mV at the top of EG2;
+         * w > 0, forward: exponential, up to (bF + 1) Ib; w < 0, reversed: no more than bR Ib (3.6 V out of IC11 at the peak
+         * of EG2, 5.42 V). The collector's current, Ie - Ib, drops across R123 || R121; Ie splits between R120 and C35. At rest
+         * (no signal) the emitter sits at (Rs Ib + VT ln(1 + 1/bF)) g R120 / (1 + g (Rs + R120)): 0.85 mV at SUSTAIN 10's top;
          * a change of Ib moves the collector by Rs dIb, which reaches IC11 until C35 has followed (18 ms at the top, the
          * transistor's 1/g + Rs || R120); with the VCA shut, C35 lets go through R120 alone (1 s). A Newton step a sample,
          * from the last w. */

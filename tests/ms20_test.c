@@ -303,54 +303,175 @@ static void test_filters(void)
     }
 }
 
+/* The envelope generators (KLM-127), worked out here again from the parts. The CMOS switches (CD4007's channels, the
+ * CD4069's outputs): the data sheet's volts over milliamps at the row with that gate drive, 0.4 / 1 (5 V), 0.5 / 2.6 (10),
+ * 1.5 / 6.8 (15), linear in conductance between; a CMOS input turns at 7.5 V; R166 / R167 and R188 / R190 make Schmitt
+ * triggers of 8.25 V up, 6.75 V down; a 1S1555 is Is 3.11 nA, n 1.739 */
+static double ron(double vgs)
+{
+    return 1.0 / (vgs < 10 ? 1 / 400.0 + (vgs - 5) * (2.6e-3 / 0.5 - 1 / 400.0) / 5 : 2.6e-3 / 0.5 + (vgs - 10) * (6.8e-3 / 1.5 - 2.6e-3 / 0.5) / 5);
+}
+static double tap01(double k) { return ms_taper((float)(k / 127.0)); }
+/* the edge pulse (C43 .022 uF, R185 10 k, R191 / R192 1 M, D28): pin 13 = E - D28's drop, held off until it falls to
+ * 7.5 V; D28's drop as at the 7.5 uA it carries then. E = (15 - C43 + R185 Vd / R192) / (1 + R185 (2 / 1 M)) decays toward
+ * Vd R191 / (R191 + R192) with tau C43 (R185 + 500 k): EG2's gate opens this long after its input is triggered */
+static double t_pulse(void)
+{
+    const double vd = 1.739 * 0.02569 * log(1 + 7.5e-6 / 3.11e-9), e0 = (15 + 10e3 * vd / 1e6) / 1.02, ei = vd / 2;
+    return 0.022e-6 * (10e3 + 0.5e6) * log((e0 - ei) / (7.5 + vd - ei));
+}
 static void test_envelopes(void)
 {
     ms20_patch_t p = init_patch();
-    uint32_t i;
-    double t;
-    /* EG1's jacks: OUT 0 V at rest and +5 V at the top, REV OUT +5 V and 0 V; EG2's REV OUT 0 V and -5 V with SUSTAIN at 0 */
+    uint32_t i, j;
+    double t, t4, a, b;
+    /* EG1's jacks: OUT 0 V at rest and +5 V at the top, REV OUT +5 V and 0 V (IC18b x -0.75: R163 20 k, R162 15 k;
+     * KLM-128's R19 1 k / R18 2 k to +15 V; IC18a, R164 / R165) */
     p.p[P_E1_ATK] = K(3); p.p[P_E1_REL] = K(3);
     fresh(); tap_src = SRC_EG1;
     run(&p, 0.1); CHECK(fabs(tap[N(0.09)]) < 0.01, "EG1 OUT at rest: %.2f V", tap[N(0.09)]);
     ctl.gate = 1; run(&p, 3.0); CHECK(fabs(tap[N(2.9)] - 5.0) < 0.05, "EG1 OUT, key held: %.2f V", tap[N(2.9)]);
     for (i = 0; i < N(3.0) && tap[i] < 5.0 * (1 - exp(-1.0)); i++) ;
-    t = i / MS_OUT_FS - KT_DELAY;                    /* ATTACK at 3: 2 M x taper x 3.3 uF, from the trigger */
-    CHECK(fabs(t / (ms_taper(K(3) / 127.f) * 6.6 + 400 * 3.3e-6) - 1) < 0.05, "EG1 ATTACK at 3: %.3f s to 63 %%", t);
+    t = i / MS_OUT_FS - KT_DELAY;                    /* ATTACK at 3: 2 M x taper + the N-channel (gate at 15 V), 3.3 uF */
+    a = (tap01(K(3)) * 2e6 + ron(15)) * 3.3e-6;
+    CHECK(fabs(t / a - 1) < 0.02, "EG1 ATTACK at 3: %.3f s to 63 %% (%.3f)", t, a);
+    ctl.gate = 0; run(&p, 3.0);
+    for (i = 0; i < N(3.0) && tap[i] > 5.0 * exp(-1.0); i++) ;
+    t = i / MS_OUT_FS - KT_DELAY;                    /* RELEASE at 3: + R159 / R160 (667) + the P-channel (gate 10 V under its source) */
+    a = (tap01(K(3)) * 2e6 + 2e3 / 3 + ron(10)) * 3.3e-6;
+    CHECK(fabs(t / a - 1) < 0.02, "EG1 RELEASE at 3: %.3f s to 37 %% (%.3f)", t, a);
     fresh(); tap_src = SRC_EG1_REV;
     run(&p, 0.1); CHECK(fabs(tap[N(0.09)] - 5.0) < 0.01, "EG1 REV OUT at rest: %.2f V", tap[N(0.09)]);
-    /* DELAY: nothing for 0.69 x 2 M x taper x 6.8 uF, then the attack */
-    p.p[P_E1_DELAY] = K(4); p.p[P_E1_ATK] = 0; fresh(); tap_src = SRC_EG1; ctl.gate = 1; run(&p, 3.0);
-    for (i = 0; i < N(3.0) && tap[i] < 2.5; i++) ;
-    t = ms_taper(K(4) / 127.f) * 2e6 * 6.8e-6 * 0.6931 + KT_DELAY;
-    CHECK(fabs(i / MS_OUT_FS / t - 1) < 0.03, "EG1 DELAY at 4: %.3f s (%.3f)", i / MS_OUT_FS, t);
+    /* DELAY 0 is none: with Q20 off, Y = C39 + (15 - C39) R194 / (R155 + R194) = 9.0 V, over the Schmitt's 8.25 V */
+    p.p[P_E1_ATK] = 0; fresh(); blk = 1; ctl.gate = 1;
+    for (i = 0, j = 0; i < N(0.03); i++) { ms20_render(&syn, &p, &ctl, buf, 1); if (syn.gate1 && !syn.e1g) j++; }
+    CHECK(syn.gate1 && syn.e1g && j == 0, "EG1 DELAY at 0: the attack starts with the trigger (%u frames between)", j);
+    /* DELAY: C39 6.8 uF through R155 2.2 k + VR27 + R194 3.3 k from Q20's collector, the Schmitt reads Y (R194 over C39)
+     * loaded by 11 M: Y = 8.25 V at C39 = R194 (8.25 G - 15 / Ra), toward 15 x 11 M / (11 M + Ra), tau C39 (R194 + Ra || 11 M) */
+    p.p[P_E1_DELAY] = K(4); fresh(); tap_src = SRC_EG1; ctl.gate = 1; run(&p, 3.0);
+    for (i = 0; i < N(3.0) && tap[i] < 2.5; i++) {}
+    {
+        double ra = 2.2e3 + tap01(K(4)) * 2e6, g = 1 / ra + 1 / 3.3e3 + 1 / 11e6, vi = 15 * 11e6 / (11e6 + ra), vc = 3.3e3 * (8.25 * g - 15 / ra);
+        t = 6.8e-6 * (3.3e3 + ra * 11e6 / (ra + 11e6)) * log(vi / (vi - vc)) + KT_DELAY + ron(15) * 3.3e-6 * log(2.0);
+    }
+    CHECK(fabs(i / MS_OUT_FS / t - 1) < 0.01, "EG1 DELAY at 4: %.3f s (%.3f)", i / MS_OUT_FS, t);
+    t4 = t;
+    /* ... and DELAY at 10: 12.1 s (the old 0.69 RC gave 9.4) */
+    p.p[P_E1_DELAY] = 127; fresh(); ctl.gate = 1;
+    for (i = 0; i < N(13.0) && syn.sv[SRC_EG1] < 2.5f; i += 32) ms20_render(&syn, &p, &ctl, buf, 32);
+    {
+        double ra = 2.2e3 + 2e6, g = 1 / ra + 1 / 3.3e3 + 1 / 11e6, vi = 15 * 11e6 / (11e6 + ra), vc = 3.3e3 * (8.25 * g - 15 / ra);
+        t = 6.8e-6 * (3.3e3 + ra * 11e6 / (ra + 11e6)) * log(vi / (vi - vc)) + KT_DELAY;
+    }
+    CHECK(fabs(i / MS_OUT_FS / t - 1) < 0.01 && fabs(t - 12.1) < 0.05, "EG1 DELAY at 10: %.2f s (%.2f)", i / MS_OUT_FS, t);
+    /* a retrigger soon after: C39 is emptied through R194 and D25 (R194 C39 = 22 ms), so a key again soon after the
+     * trigger ends finds it part full (after 1.5 s held, 10 V; 2 ms later 9.3 V, and the new trigger is 8 ms after the
+     * key) and the delay is short; 5 s after, the full delay again */
+    {
+        double full;
+        p.p[P_E1_DELAY] = K(4); fresh(); tap_src = SRC_EG1; ctl.gate = 1; run(&p, 1.5); ctl.gate = 0; run(&p, 5.0);
+        ctl.gate = 1; run(&p, 1.5);
+        for (i = 0; i < N(1.5) && tap[i] < 2.5; i++) {}
+        full = i / MS_OUT_FS;
+        fresh(); tap_src = SRC_EG1; ctl.gate = 1; run(&p, 1.5); ctl.gate = 0; run(&p, KT_DELAY + 0.002);
+        b = syn.c39; ctl.gate = 1;
+        for (i = 0; i < N(0.5) && !syn.e1g; i++) ms20_render(&syn, &p, &ctl, buf, 1);
+        CHECK(fabs(full / t4 - 1) < 0.01 && b > 9 && i / MS_OUT_FS < 0.15,
+              "EG1 DELAY at 4 again: %.3f s after a 5 s gap; after 2 ms of release (C39 at %.1f V) the attack %.0f ms after the key", full, b, i * 1e3 / MS_OUT_FS);
+    }
 
+    /* EG2: the attack, from 8.87 V behind R180 || R179 (278) and the P-channel (gate 8.87 V under its source), ends where
+     * Q21 comes on: 43 k (0.65 (1 / 43 k + 1 / 150 k + 1 / 100 k) + 15 / 150 k) = 5.42 V. It starts t_pulse after the
+     * trigger */
+    a = 43e3 * (0.65 * (1 / 43e3 + 1 / 150e3 + 1 / 100e3) + 15 / 150e3);
+    CHECK(fabs(t_pulse() - 7.17e-3) < 0.01e-3 && fabs(a - 5.416) < 0.001, "EG2 opens %.2f ms after its trigger; its attack ends at %.3f V", t_pulse() * 1e3, a);
     p = init_patch(); p.p[P_E2_ATK] = K(4); p.p[P_E2_DEC] = K(4); p.p[P_E2_SUS] = 0; p.p[P_E2_REL] = K(3);
     fresh(); tap_src = SRC_EG2_REV; ctl.gate = 1; run(&p, 6.0);
     for (i = 1, t = 0; i < N(6.0); i++) if (tap[i] < t) t = tap[i];
-    CHECK(fabs(t + 5.07) < 0.03, "EG2 REV OUT goes down to %.2f V", t);
-    for (i = 0; i < N(6.0) && tap[i] > -5.0; i++) ;   /* the attack is an RC toward 8.87 V, cut off at 5.07: 0.83 RC to 5 V */
-    t = (ms_taper(K(4) / 127.f) * 2e6 + 678) * 6.8e-6 * log(8.87 / (8.87 - 5.0)) + KT_DELAY;
-    CHECK(fabs(i / MS_OUT_FS / t - 1) < 0.03, "EG2 ATTACK at 4: %.3f s (%.3f)", i / MS_OUT_FS, t);
-    /* SUSTAIN is what the filters' EG2 is measured from: REV OUT sits at +SUSTAIN at rest, at 0 V while a key is held */
-    p.p[P_E2_ATK] = 0; p.p[P_E2_DEC] = K(1); p.p[P_E2_SUS] = 127;
+    CHECK(fabs(t + a) < 0.02, "EG2 REV OUT goes down to %.3f V (%.3f)", t, -a);
+    for (i = 0; i < N(6.0) && tap[i] > -5.0; i++) ;   /* an RC toward 8.87 V, cut off at 5.42: 0.83 RC to 5 V */
+    t = (tap01(K(4)) * 2e6 + 470.0 * 680 / 1150 + ron(15.0 * 680 / 1150)) * 6.8e-6 * log(8.87 / (8.87 - 5.0)) + KT_DELAY + t_pulse();
+    CHECK(fabs(i / MS_OUT_FS / t - 1) < 0.01, "EG2 ATTACK at 4: %.3f s (%.3f)", i / MS_OUT_FS, t);
+    /* the gate, frame by frame: on t_pulse after the trigger (the attack with it), and on again after a new trigger while
+     * HOLD still holds it: the pulse makes a gap, the gap a new attack */
+    p = init_patch(); p.p[P_E2_HOLD] = K(6); p.p[P_E2_ATK] = K(2);
+    fresh(); blk = 1; ctl.gate = 1;
+    for (i = 0, a = -1, b = -1; i < N(0.05); i++) {
+        ms20_render(&syn, &p, &ctl, buf, 1);
+        if (syn.gate2 && a < 0) a = i;
+        if (syn.e2g && b < 0) b = i;
+    }
+    CHECK(a >= 0 && b >= 0 && fabs((b - a) / MS_OUT_FS - t_pulse()) < 0.05e-3 && syn.e2_st == 1,
+          "EG2's gate opens %.3f ms after its input is triggered (%.3f)", (b - a) * 1e3 / MS_OUT_FS, t_pulse() * 1e3);
+    run(&p, 0.5); ctl.gate = 0; run(&p, 0.3);
+    CHECK(syn.e2g && !syn.gate2 && syn.e2_st == 2, "HOLD at 6: the gate still on 0.3 s after the key");
+    ctl.gate = 1; blk = 1;
+    for (i = 0, j = 0, a = 0; i < N(0.05); i++) {
+        ms20_render(&syn, &p, &ctl, buf, 1);
+        if (!syn.e2g) j++;
+        if (syn.e2_st == 1) a = 1;
+    }
+    CHECK(j > 0 && fabs(j / MS_OUT_FS - t_pulse()) < 0.3e-3 && a && syn.e2g, "a new key during HOLD: the gate off %.2f ms, then a new attack", j * 1e3 / MS_OUT_FS);
+    /* SUSTAIN: VR31 10 k B, R168 2.7 k across it, R169 4.3 k over it (A: the scan's 43 k), its wiper loaded by R171 +
+     * R172 (200 k): REV OUT (IC20a: wiper - EG2) sits at the loaded wiper at rest, 0 V while a key is held */
+    {
+        const double r1 = 4.3e3 * 2.7e3 / 7e3, v1 = 15 * 2.7 / 7, vt = v1 * 10e3 / (r1 + 10e3), rt = r1 * 10e3 / (r1 + 10e3);
+        a = vt * 200e3 / (200e3 + rt);
+    }
+    p = init_patch(); p.p[P_E2_ATK] = 0; p.p[P_E2_DEC] = K(1); p.p[P_E2_SUS] = 127;
     fresh(); tap_src = SRC_EG2_REV;
-    run(&p, 0.1); CHECK(fabs(tap[N(0.09)] - 4.96) < 0.02, "EG2 REV OUT at rest, SUSTAIN 10: %+.2f V", tap[N(0.09)]);
-    ctl.gate = 1; run(&p, 2.0); CHECK(fabs(tap[N(1.9)]) < 0.03, "EG2 REV OUT, key held, SUSTAIN 10: %+.2f V", tap[N(1.9)]);
-    /* ... so with EG2 / EXT up and SUSTAIN up the low-pass is shut before the note and open during it */
+    run(&p, 0.1); CHECK(fabs(tap[N(0.09)] - a) < 0.002 && fabs(a - 4.928) < 0.001, "EG2 REV OUT at rest, SUSTAIN 10: %+.3f V (%.3f)", tap[N(0.09)], a);
+    ctl.gate = 1; run(&p, 2.0); CHECK(fabs(tap[N(1.9)]) < 0.003, "EG2 REV OUT, key held, SUSTAIN 10: %+.3f V", tap[N(1.9)]);
+    /* the decay current crosses the wiper's own resistance: during the decay IC20a sees the wiper moved toward EG2 by
+     * rw / (rw + R178 + VR32 + two N-channels) */
+    p.p[P_E2_DEC] = 0; p.p[P_E2_SUS] = 64;
+    fresh(); tap_src = SRC_EG2_REV; ctl.gate = 1; run(&p, 0.03);
+    {
+        const double r1 = 4.3e3 * 2.7e3 / 7e3, v1 = 15 * 2.7 / 7, lo = 64 / 127.0 * 10e3;
+        double vt = v1 * lo / (r1 + 10e3), rt = (r1 + 10e3 - lo) * lo / (r1 + 10e3), vw, rw, rd, e2 = syn.e2;
+        vw = vt * 200e3 / (200e3 + rt); rw = rt * 200e3 / (200e3 + rt);
+        rd = 1e3 + 2 * ron(15 - vw);
+        b = -(e2 - vw) * rd / (rw + rd);
+        CHECK(syn.e2_st == 2 && e2 - vw > 1.0 && fabs(syn.sv[SRC_EG2_REV] - b) < 0.002,
+              "DECAY at 0, SUSTAIN 5, EG2 at %.2f V: REV OUT %.3f V (%.3f; %.3f with the wiper stiff)", e2, syn.sv[SRC_EG2_REV], b, vw - e2);
+    }
+    /* ... so with EG2 / EXT up and SUSTAIN up the low-pass is shut before the note and open during it; TO VCF is R161 1 k
+     * into both EG2 / EXT pots (their jacks empty) */
     p = init_patch(); p.p[P_MIX1] = 0; p.p[P_LP_PEAK] = 127; p.p[P_LP_CUT] = K(6); p.p[P_LP_EG] = K(8); p.p[P_E2_REL] = K(5);
     fresh(); cable(&p, 0, SRC_WHEEL, DST_GAIN); ctl.wheel = 127;        /* (the VCA held open, to hear the filter sing) */
     run(&p, 2.0);
     {
-        double f0 = pitch(buf + N(1.0), N(1.0)), f1;
+        double f0 = pitch(buf + N(1.0), N(1.0)), f1, rp, k;
+        rp = 1 / (1 / ms20_rterm(DST_HP_CUT, &p) + 1 / ms20_rterm(DST_LP_CUT, &p));
+        k = rp / (rp + 1e3);
         ctl.gate = 1; run(&p, 2.0); f1 = pitch(buf + N(1.0), N(1.0));
-        CHECK(fabs(log2(f1 / f0) - 4.96 * MS20_CUT_OCTV * ms_amount(K(8) / 127.f, 1.081f)) < 0.15, "EG2 - SUSTAIN on the cutoff: %.0f Hz at rest, %.0f Hz held", f0, f1);
+        CHECK(fabs(log2(f1 / f0) - 4.928 * k * MS20_CUT_OCTV * ms_amount(K(8) / 127.f, 1.081f)) < 0.05, "EG2 - SUSTAIN on the cutoff: %.0f Hz at rest, %.0f Hz held (R161 into %.1f k: x %.4f)", f0, f1, rp / 1e3, k);
     }
-    /* HOLD keeps EG2 (not EG1) on after the key: 0.69 x 2 M x taper x 10 uF */
+    /* HOLD keeps EG2 (not EG1) on after the key: C42 10 uF from where D30 left it, through VR34 + IC23's output (the
+     * 15 V row) toward 15 V, loaded by R190 + R188 (11 M) to the Schmitt's low output, to 8.25 V */
     p = init_patch(); p.p[P_E2_HOLD] = K(3); p.p[P_E2_REL] = 0;
-    fresh(); tap_src = SRC_EG2_REV; ctl.gate = 1; run(&p, 0.2); ctl.gate = 0; run(&p, 3.0);
-    for (i = 0; i < N(3.0) && fabs(tap[i]) < 1.0; i++) ;               /* (REV OUT: 0 V while held, +4.96 V after) */
-    t = ms_taper(K(3) / 127.f) * 2e6 * 10e-6 * 0.6931 + KT_DELAY;   /* (HOLD starts when the trigger ends) */
-    CHECK(fabs(i / MS_OUT_FS / t - 1) < 0.03, "HOLD at 3: %.3f s (%.3f)", i / MS_OUT_FS, t);
+    fresh(); tap_src = SRC_EG2_REV; ctl.gate = 1; run(&p, 0.2); a = syn.c42; ctl.gate = 0; run(&p, 3.0);
+    for (i = 0; i < N(3.0) && fabs(tap[i]) < 1.0; i++) {}             /* (REV OUT: 0 V while held, +4.93 V after) */
+    {
+        double r = tap01(K(3)) * 2e6 + ron(15), vi = 15 * 11e6 / (11e6 + r), re = r * 11e6 / (r + 11e6);
+        t = re * 10e-6 * log((vi - a) / (vi - 8.25)) + KT_DELAY + ron(15) * 6.8e-6 * log(4.928 / 3.928);   /* (the release at 0, to 1 V) */
+    }
+    CHECK(fabs(i / MS_OUT_FS / t - 1) < 0.01 && a < 0.5, "HOLD at 3: %.3f s (%.3f, C42 from %.2f V)", i / MS_OUT_FS, t, a);
+    /* EG1's normals as their inputs load them: R1 / R2 (667) into FREQ's 100 k A (EG1 / EXT); R20 / R21 (6.67 k) into
+     * CONTROL INPUT (110 k) */
+    p = init_patch(); p.p[P_FM_EG] = K(7); join(&p, 0, MS_JACK_IN(DST_EG1_TRIG), 0);   /* (a dummy plug: EG1 stays at rest, -5 V) */
+    fresh(); ctl.note = 69 * 256; ctl.gate = 1; run(&p, 1.0);
+    {
+        double rt = ms20_rterm(DST_FREQ, &p), want = 1200 * 1.178 * ms_amount(K(7) / 127.f, 1.f) * -5.0 * rt / (rt + 2e3 / 3);
+        CHECK(fabs(cents(pitch(buf + N(0.5), N(0.5)), 440.0) - want) < 3, "EG1 at rest on FREQ, EG1 / EXT at 7: %+.0f cents (%+.0f; %+.0f unloaded)",
+              cents(pitch(buf + N(0.5), N(0.5)), 440.0), want, want * (rt + 2e3 / 3) / rt);
+    }
+    p = init_patch(); p.p[P_MG_RATE] = 127; p.p[P_E1_ATK] = 0; cable(&p, 0, SRC_MG_TRI, DST_MVCA_IN);
+    fresh(); ctl.gate = 1; run(&p, 1.0);
+    {
+        double c = 5.0 * 110e3 / (110e3 + 20e3 / 3) * 0.2072 - 0.0363, l = log2(c), want = pow(2, l * (0.8322 - 0.04434 * l));
+        CHECK(fabs(syn.mvca - want) < 1e-3, "EG1 at the top into the modulation VCA: %.4f (%.4f: %.2f V reach CONTROL)", syn.mvca, want, 5.0 * 110e3 / (110e3 + 20e3 / 3));
+    }
 }
 
 /* The VCA's base (KLM-127), worked out here again from the parts: EG2 at e2 through R125 100 k, R122 1 M to ground,
@@ -617,7 +738,7 @@ static void test_kbd_trigger(void)
     frames(&p, (uint32_t)(0.001 * MS_OUT_FS));
     CHECK(!a && !b && (syn.lamp & 2), "TRIG lamp: dark at rest, dark 8 ms after the key, lit at 9 ms");
     ctl.gate = 0; frames(&p, n);
-    CHECK(!(syn.lamp & 2) && syn.gate2, "TRIG lamp dark 30 ms after the key, while HOLD keeps EG2 on");
+    CHECK(!(syn.lamp & 2) && syn.e2g, "TRIG lamp dark 30 ms after the key, while HOLD keeps EG2's gate on");
 }
 
 /* TRIG IN and EG1 TRIG IN (KLM-127): each EG's input is R193 / R158 220 k from +15 V, D31 / D24 to the jack, D27 / D23,
