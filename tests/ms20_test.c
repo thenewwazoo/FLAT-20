@@ -353,6 +353,33 @@ static void test_envelopes(void)
     CHECK(fabs(i / MS_OUT_FS / t - 1) < 0.03, "HOLD at 3: %.3f s (%.3f)", i / MS_OUT_FS, t);
 }
 
+/* The VCA's base (KLM-127), worked out here again from the parts: EG2 at e2 through R125 100 k, R122 1 M to ground,
+ * R124 1 M to Q19's base (2SC945, Green: hFE 283, bR 5, Is 2e-14 A; the base-emitter junction carries m Ib); a source
+ * vs behind rs into INITIAL GAIN, through D22 (1S1555: Is 3.11 nA, n 1.739 at 25 C, Toshiba's IF-VF curve) into node B.
+ * Returns Ib; *id D22's current */
+static double vca_base(double e2, double vs, double rs, double *id)
+{
+    const double bf = 283, br = 5, is = 2e-14, vt = 0.02585, m = bf * br / (bf + br + 1);
+    const double r125 = 100e3, r122 = 1e6, rb = 1e6, rth = r125 * r122 / (r125 + r122), rnb = 1 / (1 / r125 + 1 / r122 + 1 / rb);
+    const double isd = 3.11e-9, nvt = 1.739 * 0.02569;
+    double ib = 0, i = 0;
+    int k, n;
+    for (k = 0; k < 60; k++) {
+        double vbe = vt * log(1 + m * ib / is), a = vs - rnb * (e2 / r125 + vbe / rb), lo, hi, vth;
+        i = 0;
+        if (rs > 0 && a > 0) {                     /* D22: a - x = (rs + node B's 83.3 k) isd (exp(x / nVT) - 1) */
+            lo = 0; hi = a;
+            for (n = 0; n < 200; n++) { double x = (lo + hi) / 2; if (a - x - (rs + rnb) * isd * (exp(x / nvt) - 1) < 0) hi = x; else lo = x; }
+            i = (a - lo) / (rs + rnb);
+        }
+        vth = e2 * r122 / (r125 + r122) + i * rth;
+        lo = 0; hi = 1e-4;
+        for (n = 0; n < 200; n++) { ib = (lo + hi) / 2; if (ib * (rb + rth) + vt * log(1 + m * ib / is) > vth) hi = ib; else lo = ib; }
+    }
+    if (id) *id = i;
+    return ib;
+}
+
 static void test_vca(void)
 {
     /* nothing passes until EG2 is over the transistor's base voltage; INITIAL GAIN opens it without EG2 (diode-OR) */
@@ -369,6 +396,94 @@ static void test_vca(void)
     CHECK(fabs(dB(rms(buf + N(0.2), N(0.3)) / b)) < 1.5, "INITIAL GAIN and EG2 together are no louder than the larger: %+.1f dB", dB(rms(buf + N(0.2), N(0.3)) / b));
     ctl.gate = 0; ctl.wheel = 10; run(&p, 0.5);       /* 0.39 V: under the base voltage (and D22's) */
     CHECK(rms(buf + N(0.2), N(0.3)) < 1e-3, "INITIAL GAIN at 0.4 V: still shut (%.5f V)", rms(buf + N(0.2), N(0.3)));
+    /* Q19's base current, from the circuit: EG2 (IC21, a follower) through R125 100 k, R122 1 M to ground, R124 1 M (the
+     * resistor for a Green Q19, the rank modelled: hFE 283) to a junction carrying m Ib, m = bF bR / (bF + bR + 1); and
+     * INITIAL GAIN through D22 into R124's far end (vca_base) */
+    {
+        static const int sus[] = {127, 40, 14};
+        const double bf = 283, br = 5, is = 2e-14, vt = 0.02585, rth = 100e3 * 1e6 / 1.1e6, m = bf * br / (bf + br + 1);
+        int k;
+        for (k = 0; k < 3; k++) {
+            double vth, lo = 0, hi = 1e-4, ib;
+            int n;
+            p = init_patch(); p.p[P_E2_SUS] = (uint8_t)sus[k];
+            fresh(); ctl.gate = 1; run(&p, 1.5);
+            vth = syn.e2 / 1.1;
+            for (n = 0; n < 200; n++) { ib = (lo + hi) / 2; if (ib * (1e6 + rth) + vt * log(1 + m * ib / is) > vth) hi = ib; else lo = ib; }
+            CHECK(fabs(syn.vca_ib / ib - 1) < 0.01, "Q19's base current at EG2 %.2f V: %.4f uA (R124 1 M, hFE 283: %.4f)", syn.e2, syn.vca_ib * 1e6, ib * 1e6);
+        }
+        {
+            double ib, id;
+            p = init_patch(); cable(&p, 0, SRC_WHEEL, DST_GAIN);
+            fresh(); ctl.wheel = 127; run(&p, 0.5);
+            ib = vca_base(0, 5.0, wheel_r(5.0), &id);
+            CHECK(fabs(syn.vca_ib / ib - 1) < 0.01 && fabs(syn.d22_i / id - 1) < 0.01, "... from INITIAL GAIN (5 V, D22 %.2f uA): %.4f uA (%.4f, D22 %.2f uA)", syn.d22_i * 1e6, syn.vca_ib * 1e6, ib * 1e6, id * 1e6);
+        }
+        /* INITIAL GAIN is a diode into node B, not a resistor: joined to S&H CLOCK (R38 220 k up, R13 100 k down: 4.69 V
+         * behind 68.75 k), D22's current pulls the set down; the jack carries what D22 does and nothing else */
+        {
+            double ib, id, v;
+            p = init_patch(); join(&p, 0, MS_JACK_IN(DST_SH_CLOCK), MS_JACK_IN(DST_GAIN));
+            fresh(); run(&p, 0.5);
+            ib = vca_base(0, 4.69, 68.75e3, &id);
+            v = 4.69 - id * 68.75e3;
+            CHECK(fabs(syn.jv[DST_SH_CLOCK] - v) < 0.01 && fabs(syn.vca_ib / ib - 1) < 0.01,
+                  "S&H CLOCK joined to INITIAL GAIN: the set at %.3f V (D22 %.2f uA: %.3f V; a 1 M termination would give 4.39), Ib %.3f uA (%.3f)",
+                  syn.jv[DST_SH_CLOCK], id * 1e6, v, syn.vca_ib * 1e6, ib * 1e6);
+            /* ... and with EG2 at the top, node B comes up to within a diode's drop of the set: D22 carries 1.5 uA */
+            ctl.gate = 1; run(&p, 1.0);
+            ib = vca_base(syn.e2, 4.69, 68.75e3, &id);
+            CHECK(fabs(syn.jv[DST_SH_CLOCK] - (4.69 - id * 68.75e3)) < 0.01 && fabs(syn.vca_ib / ib - 1) < 0.01,
+                  "... a key held (EG2 %.2f V): the set at %.3f V (D22 %.2f uA), Ib %.3f uA (%.3f)", syn.e2, syn.jv[DST_SH_CLOCK], id * 1e6, syn.vca_ib * 1e6, ib * 1e6);
+        }
+        /* its small-signal conductance, emitter current over the collector's source: g / (1 + Rs g), g = bR Ib / VT /
+         * (1 + bR / (bF + 1)), Rs = R123 || R121; and the collector the forward side: the emitter current swings further
+         * with the collector up than down (the reversed direction stops at bR Ib) */
+        {
+            double si = 0, sv = 0, svv = 0, siv = 0, imax = 0, imin = 0, g, want, ib;
+            uint32_t n, cnt = N(0.5);
+            p = init_patch();
+            fresh(); ctl.gate = 1; run(&p, 1.5);
+            blk = 1;
+            for (n = 0; n < cnt; n++) {
+                double v, i;
+                ms20_render(&syn, &p, &ctl, buf, 1);
+                v = (syn.lp.vb + K35_NVT * syn.lp.x - syn.lp_dc) * (220.0 / 6420.0) - syn.vca_c;
+                i = syn.vca_i;
+                si += i; sv += v; svv += v * v; siv += i * v;
+                if (i > imax) imax = i;
+                if (i < imin) imin = i;
+            }
+            ib = syn.vca_ib;
+            g = br * ib / vt / (1 + br / (bf + 1));
+            want = g / (1 + 6200.0 * 220 / 6420 * g);
+            si /= cnt; sv /= cnt;
+            g = (siv / cnt - si * sv) / (svv / cnt - sv * sv);      /* the slope of Ie on the source */
+            CHECK(fabs(g / want - 1) < 0.04, "Q19 at the top of EG2: %.3f mS from the source (the circuit's %.3f)", g * 1e3, want * 1e3);
+            CHECK(imax > -imin * 1.05 && -imin < br * ib, "... forward %.2f uA, reversed %.2f uA (the reverse limit %.2f)", imax * 1e6, -imin * 1e6, br * ib * 1e6);
+        }
+    }
+    /* R120 100 k, Q19's emitter to ground: with no signal, the emitter rests where R120 takes all of Ie:
+     * Ie = f(w), w = Rs (Ib - Ie) - Ve + VT ln(1 + 1/bF), Ve = R120 Ie (0.9 mV at the top of EG2); with the VCA shut,
+     * C35 lets go of it through R120 alone: 1 s */
+    {
+        const double br = 5, bf = 283, vt = 0.02585, rs = 6200.0 * 220 / 6420, r120 = 100e3;
+        double ib, lo = -1e-6, hi = 1e-6, ie = 0, a, b;
+        int n;
+        p = init_patch(); p.p[P_MIX1] = 0; p.p[P_E2_REL] = 0;
+        fresh(); ctl.gate = 1; run(&p, 1.5);
+        ib = syn.vca_ib;
+        for (n = 0; n < 200; n++) {
+            double w, e;
+            ie = (lo + hi) / 2;
+            w = rs * (ib - ie) - r120 * ie + vt * log(1 + 1 / bf);
+            e = exp(-w / vt);
+            if (br * ib * (1 - e) / (e + br / (bf + 1)) > ie) lo = ie; else hi = ie;
+        }
+        CHECK(fabs(syn.vca_c / (r120 * ie) - 1) < 0.01, "Q19's emitter at rest, EG2 at the top: %.4f mV (R120: %.4f)", syn.vca_c * 1e3, r120 * ie * 1e3);
+        ctl.gate = 0; run(&p, 0.2); a = syn.vca_c; run(&p, 1.0); b = syn.vca_c;
+        CHECK(fabs(log(a / b) - 1) < 0.02, "... the VCA shut: C35 lets go through R120, %.3f s (R120 C35: 1 s)", 1.0 / log(a / b));
+    }
     /* the amplifier after it rolls off at 8.8 kHz (C34 100 p across R118 180 k) */
     p = init_patch(); p.p[P_V1WAVE] = W(3);
     fresh(); ctl.gate = 1; run(&p, 6.0);

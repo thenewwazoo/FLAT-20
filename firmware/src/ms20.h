@@ -10,8 +10,8 @@
  *     with antiparallel feedback diodes. Diodes sit in the forward signal path, clipping both signal and
  *     resonance. High-pass injects at the 1000 pF ground end (6 dB/oct). Input signal voltage modulates
  *     transistor conductance, producing asymmetric resonance.
- *   - VCA is a single series transistor into an I-to-V amp with an 8.8 kHz roll-off. Closed below ~0.4 V EG2;
- *     INITIAL GAIN is diode-ORed with EG2 (max, not sum).
+ *   - VCA is a single series transistor into an I-to-V amp with an 8.8 kHz roll-off. Closed below ~0.5 V EG2;
+ *     INITIAL GAIN is diode-ORed with EG2 (D22 into the node EG2 feeds: the larger wins, not the sum).
  *   - EG1 normalled to VCOs is -5..0 V (OUT jack is 0..+5 V) and opens the optocoupler modulation VCA.
  *     "Sample & Hold" is a track-and-hold (tracks while clock is high, holds while low).
  *
@@ -104,7 +104,7 @@ typedef struct {
     float kt13, kt17, kt18;                         /* the keyboard's trigger (KLM-127): IC13's output, C17, IC18's output (volts) */
     float nz_g, nz_gp, nz_g8, nz_g6, nz_gk, nz_z[3]; /* the noise generator (ms20_noise_init): its level, its three poles' k / (1 + k), their states; the pink filter's */
     ms20_k35_t hp, lp;
-    float hp_dc, lp_dc, vca_i, vca_c, vca_u, out_lp, out_dc, line_dc;   /* out_dc: C33's charge; line_dc: LINE OUT's coupling capacitor */
+    float hp_dc, lp_dc, vca_i, vca_c, vca_ib, vca_vbe, vca_w, d22_i, out_lp, out_dc, line_dc;   /* vca_i: the current into IC11 (C35's); vca_c: Q19's emitter (C35's charge); vca_ib, vca_vbe: its base's current and Vbe; vca_w: its Vce over the rest point; d22_i: D22's current (INITIAL GAIN); out_dc: C33's charge; line_dc: LINE OUT's coupling capacitor */
     float fm_x, fm_y, hp_t, lp_t;                   /* kept between samples: the FM's exponential, the filters' tan(pi f / fs) */
     float sm[MS_NPARAM];                            /* the knobs, smoothed (0..1) */
     float esp_v1, esp_c, esp_h1, esp_h2, esp_l[4], esp_env, esp_f1, esp_f2, esp_t, esp_b;  /* esp_v1: the first amplifier's output; esp_t: the F-V pulse (samples left); esp_b: last sample's band-passed signal */
@@ -296,19 +296,51 @@ static const float MS20_TRI[66] = {
     1.9348f, 1.9935f, 2.0522f, 2.1109f, 2.1696f, 2.2284f, 2.2873f, 2.3461f, 2.4050f, 2.4639f, 2.5228f, 2.5818f, 2.6407f,
     2.6997f, 2.7588f, 2.8178f, 2.8769f, 2.9359f, 2.9950f, 3.0542f, 3.1133f, 3.1724f, 3.2316f, 3.2908f, 3.3500f, 3.4092f,
     3.4092f};
-/* The VCA's transistor (Q19, 2SC945): log2 of the volts across its base resistor (R124, 1 M) against the volts on that
- * resistor's far end, 0 .. 5.12 V in steps of 0.04: u + VT ln(1 + u / (Is R)) = V. The knee is the base's 0.4 .. 0.5 V. */
-static const float MS20_VCA[130] = {
-    -40.000f, -23.688f, -21.177f, -18.892f, -16.649f, -14.417f, -12.193f, -10.003f, -7.943f, -6.228f, -4.998f, -4.154f,
-    -3.550f, -3.093f, -2.731f, -2.432f, -2.179f, -1.961f, -1.769f, -1.598f, -1.444f, -1.304f, -1.175f, -1.057f, -0.947f,
-    -0.845f, -0.749f, -0.658f, -0.573f, -0.493f, -0.417f, -0.344f, -0.275f, -0.208f, -0.145f, -0.084f, -0.026f, 0.030f,
-    0.084f, 0.137f, 0.187f, 0.236f, 0.283f, 0.329f, 0.373f, 0.416f, 0.458f, 0.499f, 0.538f, 0.577f, 0.614f, 0.651f,
-    0.687f, 0.721f, 0.755f, 0.789f, 0.821f, 0.853f, 0.884f, 0.915f, 0.945f, 0.974f, 1.003f, 1.031f, 1.059f, 1.086f,
-    1.112f, 1.138f, 1.164f, 1.189f, 1.214f, 1.239f, 1.263f, 1.286f, 1.309f, 1.332f, 1.355f, 1.377f, 1.399f, 1.420f,
-    1.441f, 1.462f, 1.483f, 1.503f, 1.523f, 1.543f, 1.563f, 1.582f, 1.601f, 1.620f, 1.638f, 1.656f, 1.674f, 1.692f,
-    1.710f, 1.727f, 1.744f, 1.761f, 1.778f, 1.795f, 1.811f, 1.827f, 1.843f, 1.859f, 1.875f, 1.891f, 1.906f, 1.921f,
-    1.936f, 1.951f, 1.966f, 1.980f, 1.995f, 2.009f, 2.023f, 2.037f, 2.051f, 2.065f, 2.079f, 2.092f, 2.106f, 2.119f,
-    2.132f, 2.145f, 2.158f, 2.171f, 2.184f, 2.196f, 2.209f, 2.209f};
+/* The VCA's transistor (Q19, 2SC945, "C945 SELECTED", KLM-127). Its base resistor goes with its hFE rank: the table on
+ * the schematic's page puts R124 1 M in for a Green or Blue Q19, R126 680 k for an Orange or Yellow one (the other is
+ * not fitted). The colours read as the 2SC945's O / Y / GR / BL hFE classes, 70-140, 120-240, 200-400, 350-700 at 6 V,
+ * 1 mA (A: no source ties Korg's colours to them; the names and their order are the same). Modelled: a Green part,
+ * hFE (bF) 283, the middle of its class (200-400 is also NEC's own P class), so R124 1 M. Its reverse beta (bR) 5 and
+ * Is 2e-14 A are A: no data sheet gives them.
+ * EG2 (IC21's output, a TL081 follower) comes through R125 100 k to R122 1 M to ground: 0.909 of it behind 90.9 k,
+ * then R124 to the base. The base current Ib: Vth = Ib (R124 + 90.9 k) + VT ln(1 + m Ib / Is), m = bF bR / (bF + bR + 1)
+ * (Ebers-Moll: the base-emitter junction's current is m Ib while the emitter carries nothing). The table: log2 of Ib
+ * in microamps, Vth 0 .. 10.24 V in steps of 0.04 (the VCA refines it with a Newton step). The knee: Vbe 0.45 .. 0.55 V.
+ * With R126 (Orange, Yellow) and the same bR, Ib is 1.41 times as much (5.28 against 3.74 uA at EG2's peak): 2.5 dB
+ * louder, a reverse limit 4.75 V out of IC11 against 3.36 V; Korg's table says those parts need it, which reads as bR
+ * going down with the rank about as much (A). */
+#define VCA_BF 283.f                                /* Q19's hFE: GR, 200-400 (the geometric middle) */
+#define VCA_BR 5.f                                  /* (A) */
+#define VCA_RB 1e6f                                 /* R124 (Green / Blue); R126 680 k for Orange / Yellow, not fitted */
+#define VCA_RTH (100e3f * 1e6f / 1.1e6f)            /* R125 || R122 */
+#define VCA_RS (6200.f * 220.f / 6420.f)            /* R123 || R121, the collector's source */
+#define VCA_R120 100e3f                             /* R120, Q19's emitter to ground */
+#define VCA_LN1BF 0.0035273f                          /* ln(1 + 1 / bF): the rest point, -VT of it */
+/* D22 (1S1555: the parts list's diodes): Toshiba's 1S1553-1S1555 data sheet, IF-VF at 25 C, read at 0.12 .. 3 mA:
+ * Is 3.1 nA, n 1.74 (within 2 mV of the curve there; D22 carries a few uA to 160 uA, mostly under the curve's 0.1 mA:
+ * the same law) */
+#define D22_IS 3.11e-9f
+#define D22_NVT (1.739f * 0.02569f)
+static const float MS20_VCA[258] = {
+    -40.000f, -25.980f, -23.469f, -21.184f, -18.941f, -16.706f, -14.475f, -12.253f, -10.065f, -8.011f, -6.310f,
+    -5.094f, -4.259f, -3.661f, -3.207f, -2.846f, -2.549f, -2.298f, -2.080f, -1.889f, -1.719f, -1.565f, -1.425f,
+    -1.297f, -1.179f, -1.069f, -0.967f, -0.871f, -0.781f, -0.697f, -0.616f, -0.540f, -0.467f, -0.398f, -0.332f,
+    -0.269f, -0.208f, -0.150f, -0.094f, -0.040f, 0.013f, 0.063f, 0.112f, 0.159f, 0.204f, 0.249f, 0.292f, 0.334f,
+    0.374f, 0.414f, 0.452f, 0.490f, 0.526f, 0.562f, 0.597f, 0.631f, 0.664f, 0.697f, 0.729f, 0.760f, 0.790f, 0.820f,
+    0.849f, 0.878f, 0.906f, 0.934f, 0.961f, 0.987f, 1.014f, 1.039f, 1.065f, 1.089f, 1.114f, 1.138f, 1.161f, 1.184f,
+    1.207f, 1.230f, 1.252f, 1.274f, 1.295f, 1.317f, 1.337f, 1.358f, 1.378f, 1.398f, 1.418f, 1.438f, 1.457f, 1.476f,
+    1.495f, 1.513f, 1.531f, 1.549f, 1.567f, 1.585f, 1.602f, 1.619f, 1.636f, 1.653f, 1.670f, 1.686f, 1.702f, 1.718f,
+    1.734f, 1.750f, 1.766f, 1.781f, 1.796f, 1.811f, 1.826f, 1.841f, 1.855f, 1.870f, 1.884f, 1.898f, 1.912f, 1.926f,
+    1.940f, 1.954f, 1.967f, 1.981f, 1.994f, 2.007f, 2.020f, 2.033f, 2.046f, 2.058f, 2.071f, 2.083f, 2.096f, 2.108f,
+    2.120f, 2.132f, 2.144f, 2.156f, 2.168f, 2.179f, 2.191f, 2.203f, 2.214f, 2.225f, 2.236f, 2.248f, 2.259f, 2.270f,
+    2.280f, 2.291f, 2.302f, 2.313f, 2.323f, 2.334f, 2.344f, 2.354f, 2.365f, 2.375f, 2.385f, 2.395f, 2.405f, 2.415f,
+    2.425f, 2.434f, 2.444f, 2.454f, 2.463f, 2.473f, 2.482f, 2.492f, 2.501f, 2.510f, 2.520f, 2.529f, 2.538f, 2.547f,
+    2.556f, 2.565f, 2.574f, 2.583f, 2.591f, 2.600f, 2.609f, 2.617f, 2.626f, 2.634f, 2.643f, 2.651f, 2.660f, 2.668f,
+    2.676f, 2.684f, 2.693f, 2.701f, 2.709f, 2.717f, 2.725f, 2.733f, 2.741f, 2.749f, 2.756f, 2.764f, 2.772f, 2.780f,
+    2.787f, 2.795f, 2.802f, 2.810f, 2.817f, 2.825f, 2.832f, 2.840f, 2.847f, 2.854f, 2.862f, 2.869f, 2.876f, 2.883f,
+    2.890f, 2.898f, 2.905f, 2.912f, 2.919f, 2.926f, 2.932f, 2.939f, 2.946f, 2.953f, 2.960f, 2.967f, 2.973f, 2.980f,
+    2.987f, 2.993f, 3.000f, 3.007f, 3.013f, 3.020f, 3.026f, 3.033f, 3.039f, 3.045f, 3.052f, 3.058f, 3.064f, 3.071f,
+    3.077f, 3.083f, 3.089f, 3.096f, 3.102f, 3.108f, 3.114f, 3.120f, 3.126f, 3.132f, 3.138f, 3.144f, 3.150f, 3.150f};
 
 /* ---- the noise generator (KLM-128, NOISE GENERATOR, top left of the diagram)
  * +15 V -> R31 100 k -> C5 10 uF / 16 V to ground -> R32 1 M -> TR3 (2SC644R): its emitter-base junction held in reverse
@@ -514,7 +546,7 @@ static const float MS_TERM[MS_NDST][2] = {          /* volts, ohms */
     [DST_VCO2_CV] = {0.27f, 393e3f},                /* (VCO 2's ladder, the same; R205 / R206) */
     [DST_EXT_IN] = {0.f, 50e3f},                    /* R90 100 k, R75 100 k to IC8's virtual ground */
     [DST_HP_CUT] = {0.f, 100e3f}, [DST_LP_CUT] = {0.f, 100e3f},   /* EG2 / EXT, 100 k A (ms20_rterm: with its knob) */
-    [DST_GAIN] = {0.f, 1e6f},                       /* R122 */
+    [DST_GAIN] = {0.f, 0.f},                        /* none: J22's tip goes only to D22's anode (R122 is behind it, on node B); D22 is solved in ms20_render */
     [DST_TRIG] = {15.f, 220e3f},                    /* R193, up (ms20_rterm: with R158 too, EG1 TRIG IN empty) */
     [DST_EG1_TRIG] = {15.f, 220e3f},                /* R158, up */
     [DST_SH_IN] = {0.f, 100e3f},                    /* R10 */
@@ -634,7 +666,8 @@ static void ms20_nets(ms20_nets_t *nt, const ms20_patch_t *pt, uint32_t btn, flo
             }
         } else {                                    /* an input: its pull-up or pull-down */
             uint32_t d = i - (MS_NSRC - 1u);
-            g = 1.f / ms20_rterm(d, pt);
+            g = ms20_rterm(d, pt);
+            g = g > 0.f ? 1.f / g : 0.f;            /* (0 ohms in MS_TERM: no termination) */
             nt->c[k] += MS_TERM[d][0] * g;
             nt->w[k][0] += g;
             nt->plug[d] = 1;
@@ -898,6 +931,30 @@ static void ms20_render(ms20_t *s, const ms20_patch_t *pt, const ms20_ctl_t *ctl
                 for (q = 1; q <= nets.nout[k]; q++) v2 += nets.w[k][q] * s->sv[nets.out[k][q]];
                 nv[k] = v2;
             }
+            /* INITIAL GAIN (J22): D22 into node B, solved here as the set it is in sees it: the set's own voltage vn
+             * behind its resistance rn, then the diode, then node B: R125 to EG2, R122 to ground and R124 to the base
+             * (at Vbe), 83.3 k to vb0. A - x = (rn + 83.3 k) Is (exp(x / nVT) - 1), A = vn - vb0, x D22's volts:
+             * Newton from x's upper bound nVT ln(1 + A / (R Is)), which it comes down from monotonically. Every input
+             * in the set sees the diode's current through rn. */
+            s->d22_i = 0.f;
+            if (nets.plug[DST_GAIN]) {
+                uint32_t m = nets.net[DST_GAIN];
+                float gs = nets.w[m][0];
+                if (gs > 0.f) {
+                    const float rb = 1.f / (1.f / 100e3f + 1.f / 1e6f + 1.f / VCA_RB);   /* R125, R122, R124 */
+                    float r = 1.f / gs + rb, a = nv[m] - rb * (s->e2 * (1.f / 100e3f) + s->vca_vbe * (1.f / VCA_RB)), x, e;
+                    if (a > 0.f) {
+                        uint32_t it;
+                        x = D22_NVT * 0.6931472f * ms_log2(1.f + a / (r * D22_IS));
+                        for (it = 0; it < 3u; it++) {
+                            e = D22_IS * ms_exp2(x * (1.442695f / D22_NVT));
+                            x -= (a - x - r * (e - D22_IS)) / (-1.f - r * e * (1.f / D22_NVT));
+                        }
+                        s->d22_i = (a - x) / r;
+                        nv[m] -= s->d22_i / gs;
+                    }
+                }
+            }
             for (k = 0; k < MS_NDST; k++) if (nets.plug[k]) s->jv[k] = nv[nets.net[k]];
         }
 
@@ -1062,22 +1119,48 @@ static void ms20_render(ms20_t *s, const ms20_patch_t *pt, const ms20_ctl_t *ctl
             s->scope_n = 0;
         }
 
-        /* The VCA: R123 6.2 k / R121 220 put 3.4 % of the low-pass's output on Q19, a transistor with no collector
-         * supply: its base current (EG2 through R125 100 k and R124 1 M, or INITIAL GAIN through D22 if that is more)
-         * makes it a conductance, I = bR Ib (1 - exp(-v / VT)): a straight line only for the smallest signals. Then a
-         * current-to-voltage amplifier, R118 180 k with C34 100 p across it (8.8 kHz), C33 1 uF into R119 1 k and VOLUME. */
-        vx = s->e2 * 0.8333f + 0.04f;
-        if (nets.plug[DST_GAIN]) { v = s->jv[DST_GAIN] - 0.5f; if (v > vx) vx = v; }
+        /* The VCA (KLM-127): R123 6.2 k / R121 220 put 3.4 % of the low-pass's output, behind 212 ohms, on Q19's collector
+         * (the emitter's arrow is on the lead to C35). Its emitter has R120 100 k to ground and C35 10 uF to IC11's virtual
+         * ground (pin 6): R118 180 k with C34 100 p across it (8.8 kHz), then C33 1 uF into R119 1 k and VOLUME. Neither
+         * end has a supply: the base current alone (EG2 through R125 and R124, and INITIAL GAIN's through D22 when it
+         * conducts) makes it a conductance. Ebers-Moll, Ie the emitter's current, w its Vce over the rest point
+         * -VT ln(1 + 1/bF) (where Ie is 0 and the base current leaves by the collector):
+         *   Ie = bR Ib (1 - exp(-w / VT)) / (exp(-w / VT) + bR / (bF + 1))
+         * w > 0, forward: exponential, up to (bF + 1) Ib; w < 0, reversed: no more than bR Ib (3.4 V out of IC11 at the top
+         * of EG2). The collector's current, Ie - Ib, drops across R123 || R121; Ie splits between R120 and C35. At rest
+         * (no signal) the emitter sits at (Rs Ib + VT ln(1 + 1/bF)) g R120 / (1 + g (Rs + R120)): 0.87 mV at the top of EG2;
+         * a change of Ib moves the collector by Rs dIb, which reaches IC11 until C35 has followed (18 ms at the top, the
+         * transistor's 1/g + Rs || R120); with the VCA shut, C35 lets go through R120 alone (1 s). A Newton step a sample,
+         * from the last w. */
+        vx = s->e2 * (1e6f / 1.1e6f) + s->d22_i * VCA_RTH;   /* R125, R122: EG2's Thevenin volts at R124's far end, 90.9 k
+                                                                 behind; D22's current (INITIAL GAIN) into it */
         if (i & 1u) {
             uint32_t k;
-            vx = ms_clamp(vx * 25.f, 0.f, 127.99f);
+            vx = ms_clamp(vx * 25.f, 0.f, 256.99f);
             k = (uint32_t)vx;
-            s->vca_u = ms_exp2(MS20_VCA[k] + (MS20_VCA[k + 1u] - MS20_VCA[k]) * (vx - (float)k));
+            u = 1e-6f * ms_exp2(MS20_VCA[k] + (MS20_VCA[k + 1u] - MS20_VCA[k]) * (vx - (float)k));
+            /* (the table, then a Newton step on the base's equation: within 4 % of Ib becomes within 0.1 %) */
+            v = u * (VCA_BF * VCA_BR / (VCA_BF + VCA_BR + 1.f) / 2e-14f);
+            u -= (u * (VCA_RB + VCA_RTH) + 0.017918f * ms_log2(1.f + v) - vx * 0.04f)
+                 / (VCA_RB + VCA_RTH + 0.02585f * v / (u * (1.f + v) + 1e-30f));
+            s->vca_ib = u > 0.f ? u : 0.f;
+            s->vca_vbe = 0.017918f * ms_log2(1.f + s->vca_ib * (VCA_BF * VCA_BR / (VCA_BF + VCA_BR + 1.f) / 2e-14f));
         }
-        u = s->vca_u;
-        v = ms_clamp(y * (220.f / 6420.f) - 212.7f * s->vca_i - s->vca_c, -0.06f, 0.2f);
-        s->vca_i = u * 5e-6f * (1.f - ms_exp2(v * (-1.442695f / 0.02585f)));     /* bR = 5 */
-        s->vca_c += s->vca_i * 1.134f;              /* C35 10 uF between the transistor and the amplifier, charged by that current */
+        {
+            const float kf = VCA_BR / (VCA_BF + 1.f);
+            float ib = s->vca_ib, w = s->vca_w, e, r, ie, df, dw;
+            e = ms_exp2(w * (-1.442695f / 0.02585f));
+            r = 1.f / (e + kf);
+            ie = VCA_BR * ib * (1.f - e) * r;
+            df = VCA_BR * ib * (1.f + kf) * e * r * r * (1.f / 0.02585f);
+            /* w = the collector (the source less R123 || R121 times Ie - Ib) less the emitter (C35's charge) less the
+             * rest point (-VT ln(1 + 1/bF)) */
+            dw = (y * (220.f / 6420.f) - s->vca_c + VCA_RS * (ib - ie) + 0.02585f * VCA_LN1BF - w) / (1.f + VCA_RS * df);
+            s->vca_w = w + dw;
+            /* R120 takes Ve / 100 k of Ie to ground; the rest goes through C35 into IC11 */
+            s->vca_i = ie + df * dw - s->vca_c * (1.f / VCA_R120);
+        }
+        s->vca_c += s->vca_i * 1.134f;              /* C35 10 uF between the emitter and IC11's virtual ground */
         y = -180e3f * s->vca_i;
         s->out_lp += (y - s->out_lp) * 0.4674f;
         y = ms_clamp(s->out_lp, -13.5f, 13.5f) - s->out_dc;   /* IC11's output (at its rails), less C33's charge */
@@ -1123,7 +1206,7 @@ static void ms20_render(ms20_t *s, const ms20_patch_t *pt, const ms20_ctl_t *ctl
     if (!(s->out_lp - s->out_lp == 0.f)) {         /* not a number, whatever made it: the signal path starts again */
         ms20_k35_t z = {0.f, 0.f, 0.f, 0.f, 0.f};
         s->hp = s->lp = z;
-        s->hp_dc = s->lp_dc = s->vca_i = s->vca_c = s->out_lp = s->out_dc = s->line_dc = s->pk = s->sh = s->mvca = 0.f;
+        s->hp_dc = s->lp_dc = s->vca_i = s->vca_c = s->vca_ib = s->vca_vbe = s->vca_w = s->d22_i = s->out_lp = s->out_dc = s->line_dc = s->pk = s->sh = s->mvca = 0.f;
         s->esp_v1 = s->esp_c = s->esp_h1 = s->esp_h2 = s->esp_env = s->esp_f1 = s->esp_f2 = s->esp_t = s->esp_b = 0.f;
         for (i = 0; i < 4u; i++) s->esp_l[i] = 0.f;
         for (i = 0; i < MS_NSRC; i++) s->sv[i] = 0.f;
