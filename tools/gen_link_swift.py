@@ -32,6 +32,8 @@ def main():
          "    public static let id: UInt8 = 0x%s" % define(l, "LINK_ID")[2:],
          "    public static let state: UInt8 = %s" % define(l, "LINK_STATE"),
          "    public static let live: UInt8 = %s" % define(l, "LINK_LIVE"),
+         "    /// what the screen shows: the page, the chosen cable, SEL",
+         "    public static let view: UInt8 = %s" % define(l, "LINK_VIEW"),
          "    /// computer -> FM-1: the whole patch panel",
          "    public static let cableSet: UInt8 = %s" % define(l, "LINK_CABLES"),
          "    /// STATE's flag: this firmware takes CABLES",

@@ -15,10 +15,11 @@ the FM-1 restarts and the installed identity is checked.
 If the FM-1 is still in update mode (an earlier install was cut off), the
 install finishes the write. Needs mido with python-rtmidi.
 
-FLAT-20 on the FM-1: the sound it is playing (every knob, the cables, the
-preset) is kept before the install and put back after it, then checked; also
-in a file, in case it cannot be (fm1_patch.py write FILE puts it back).
---fresh leaves the FM-1 as the new firmware starts.
+FLAT-20 on the FM-1: an install starts clean, as the new firmware starts (a
+new build also wipes the saved presets, until 1.0). --keep-sound keeps the
+sound it is playing (every knob, the cables, the preset) before the install
+and puts it back after it, then checks it; also in a file, in case it cannot
+be (fm1_patch.py write FILE puts it back).
 
 Exit codes: 0 done, 1 cancelled or other error, 2 bad arguments or package,
 3 FM-1 not found, 4 connection lost or the device stopped, 5 timeout (no
@@ -618,7 +619,7 @@ def run(a, backend, out, ask):
         dev.link.close()
         print("cancelled", file=out)
         return 1
-    kept = None if dev.id.loader or a.fresh else keep_sound(dev.link, out)
+    kept = keep_sound(dev.link, out) if a.keep_sound and not dev.id.loader else None
     prog = Progress(out)
     try:
         up.install(dev, image, product, prog)
@@ -643,7 +644,7 @@ def main(argv=None, backend=None, out=sys.stdout, ask=ask_tty):
     ap.add_argument("--port", metavar="NAME", help="MIDI port to use (part of its name)")
     ap.add_argument("--yes", action="store_true", help="do not ask for confirmation")
     ap.add_argument("--force", action="store_true", help="install a package without the Felucca loader marker")
-    ap.add_argument("--fresh", action="store_true", help="FLAT-20: do not put the sound it was playing back after the install")
+    ap.add_argument("--keep-sound", action="store_true", help="FLAT-20: put the sound it was playing back after the install")
     a = ap.parse_args(argv)
     if bool(a.info) == bool(a.package):
         ap.error("give a PACKAGE.fwsc or --info")

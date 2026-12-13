@@ -30,7 +30,12 @@ static ms20_patch_t init_patch(void)             /* one sawtooth at 8', everythi
 static void cable(ms20_patch_t *p, int i, int src, int dst) { p->cable[i][0] = MS_JACK_OUT(src); p->cable[i][1] = MS_JACK_IN(dst); }
 static void join(ms20_patch_t *p, int i, int a, int b) { p->cable[i][0] = (uint8_t)a; p->cable[i][1] = (uint8_t)b; }   /* any two jacks; 0: a loose end */
 /* what a jack joined to a source settles at: the source behind rs, the input's own termination (ms20.h's MS_TERM) */
-static double loaded(double v, double rs, int dst) { double g = 1 / rs, gt = 1 / MS_TERM[dst][1]; return (v * g + MS_TERM[dst][0] * gt) / (g + gt); }
+static double loaded_to(double v, double rs, double vt, double rt) { double g = 1 / rs, gt = 1 / rt; return (v * g + vt * gt) / (g + gt); }
+static double loaded(double v, double rs, int dst) { return loaded_to(v, rs, MS_TERM[dst][0], MS_TERM[dst][1]); }
+/* the wheel's resistance at v volts: a 10 k pot across +-15 V, its middle tap on ground (the KLM-128's CONTROL WHEEL) */
+static double wheel_r(double v) { double u = fabs(v) / 15; return 5000 * u * (1 - u); }
+/* the photocoupler's cell (Hamamatsu P873-G35-201B, data sheet figure 5): log10 of its resistance in k at i mA */
+static double p873_log10r(double i) { double l = log10(i); return 1.284 - 1.0252 * l + 0.1473 * l * l; }
 static void fresh(void) { ms20_init(&syn); memset(&ctl, 0, sizeof ctl); ctl.note = 60 * 256; tap_src = 0; blk = 32; }
 static void render(const ms20_patch_t *p, uint32_t n)   /* into buf (SIGNAL OUT, volts) and tap (a jack's volts) */
 {
@@ -148,11 +153,11 @@ static void test_hz_per_volt(void)
     cable(&p, 0, SRC_WHEEL, DST_VCO_CV);
     fresh(); ctl.gate = 1; ctl.wheel = 51;           /* 2.008 V */
     run(&p, 1.0);
-    /* (the wheel's 2.5 k into the VCO's ~400 k input: 0.6 % lower than the wheel's own voltage, as on the instrument) */
-    CHECK(fabs(cents(pitch(buf + N(0.5), N(0.5)), 130.8128 * loaded(51 * 5.0 / 127, 2500, DST_VCO_CV))) < 3, "wheel at 2 V into VCO CV: %.2f Hz", pitch(buf + N(0.5), N(0.5)));
+    /* (the wheel, 0.89 k at 2 V, into the VCO's ~400 k input: 0.2 % lower than its own voltage, as on the instrument) */
+    CHECK(fabs(cents(pitch(buf + N(0.5), N(0.5)), 130.8128 * loaded(51 * 5.0 / 127, wheel_r(51 * 5.0 / 127), DST_VCO_CV))) < 3, "wheel at 2 V into VCO CV: %.2f Hz", pitch(buf + N(0.5), N(0.5)));
     ctl.wheel = 102;
     run(&p, 1.0);
-    CHECK(fabs(cents(pitch(buf + N(0.5), N(0.5)), 130.8128 * loaded(102 * 5.0 / 127, 2500, DST_VCO_CV))) < 3, "wheel at 4 V: %.2f Hz (twice the volts, twice the hertz)", pitch(buf + N(0.5), N(0.5)));
+    CHECK(fabs(cents(pitch(buf + N(0.5), N(0.5)), 130.8128 * loaded(102 * 5.0 / 127, wheel_r(102 * 5.0 / 127), DST_VCO_CV))) < 3, "wheel at 4 V: %.2f Hz (twice the volts, twice the hertz)", pitch(buf + N(0.5), N(0.5)));
     ctl.wheel = -60;
     run(&p, 1.0);
     CHECK(rms(buf + N(0.5), N(0.5)) < 0.005, "a negative CV stops the VCO: rms %.4f V", rms(buf + N(0.5), N(0.5)));
@@ -167,7 +172,8 @@ static void test_hz_per_volt(void)
     cable(&p, 0, SRC_WHEEL, DST_FREQ);
     fresh(); ctl.note = 69 * 256; ctl.gate = 1; ctl.wheel = -25;       /* -0.984 V */
     run(&p, 1.0);
-    CHECK(fabs(cents(pitch(buf + N(0.5), N(0.5)), 440.0) - 1200 * 1.178 * loaded(-25 * 5.0 / 127, 2500, DST_FREQ)) < 6, "FREQ at -0.98 V, knob 10: %+.0f cents", cents(pitch(buf + N(0.5), N(0.5)), 440.0));
+    /* (FREQ at 10: the top of EG1 / EXT, 100 k A, its wiper on 100 k: 50 k) */
+    CHECK(fabs(cents(pitch(buf + N(0.5), N(0.5)), 440.0) - 1200 * 1.178 * loaded_to(-25 * 5.0 / 127, wheel_r(-25 * 5.0 / 127), 0, 50e3)) < 6, "FREQ at -0.98 V, knob 10: %+.0f cents", cents(pitch(buf + N(0.5), N(0.5)), 440.0));
 }
 
 static void test_levels(void)
@@ -418,20 +424,35 @@ static void test_panel(void)
     /* a plug in VCO 2 CV IN takes VCO 2 off the keyboard */
     p = init_patch(); p.p[P_MIX1] = 0; p.p[P_MIX2] = 127; cable(&p, 0, SRC_WHEEL, DST_VCO2_CV);
     fresh(); ctl.gate = 1; ctl.note = 72 * 256; ctl.wheel = 51; run(&p, 1.0);
-    CHECK(fabs(cents(pitch(buf + N(0.5), N(0.5)), 130.8128 * loaded(51 * 5.0 / 127, 2500, DST_VCO2_CV))) < 3, "VCO 2 from the wheel: %.2f Hz whatever the key", pitch(buf + N(0.5), N(0.5)));
+    CHECK(fabs(cents(pitch(buf + N(0.5), N(0.5)), 130.8128 * loaded(51 * 5.0 / 127, wheel_r(51 * 5.0 / 127), DST_VCO2_CV))) < 3, "VCO 2 from the wheel: %.2f Hz whatever the key", pitch(buf + N(0.5), N(0.5)));
     /* PORTAMENTO glides only while a key is down: let go half way and the pitch stays there */
     p = init_patch(); p.p[P_PORTA] = 127; p.p[P_E2_REL] = 127;
     fresh(); ctl.note = 48 * 256; ctl.gate = 1; run(&p, 3.0);
     ctl.note = 72 * 256; run(&p, 0.3); ctl.gate = 0; tap_src = SRC_KBD_CV; run(&p, 1.0);
     CHECK(tap[N(0.99)] > 1.5 && tap[N(0.99)] < 3.5 && fabs(tap[N(0.99)] - tap[N(0.1)]) < 1e-4, "a glide from 1 V to 4 V, let go after 0.3 s: stays at %.2f V", tap[N(0.99)]);
     /* the external signal processor's F-V converter tracks in Hz / V: twice the frequency, twice the volts */
-    p = init_patch(); p.p[P_V1WAVE] = W(0); p.p[P_ESP_LEVEL] = K(0.2); p.p[P_ESP_LOW] = K(2); p.p[P_ESP_HIGH] = K(4); p.p[P_ESP_CV] = 127;
+    p = init_patch(); p.p[P_V1WAVE] = W(0); p.p[P_ESP_LEVEL] = K(7); p.p[P_ESP_LOW] = K(2); p.p[P_ESP_HIGH] = K(4); p.p[P_ESP_CV] = 127;
     cable(&p, 0, SRC_VCO1, DST_ESP_IN);
     fresh(); tap_src = SRC_ESP_FV; blk = 1; ctl.gate = 1; ctl.note = 48 * 256; run(&p, 2.0);
     for (i = N(1.0), a = 0; i < N(2.0); i++) a += tap[i] / N(1.0);
     ctl.note = 60 * 256; run(&p, 2.0);
     for (i = N(1.0), b = 0; i < N(2.0); i++) b += tap[i] / N(1.0);
-    CHECK(fabs(b / a - 2) < 0.03 && fabs(a - 2.94) < 0.1, "F-V: %.2f V at 131 Hz, %.2f V at 262 Hz", a, b);
+    CHECK(fabs(b / a - 2) < 0.03 && fabs(a - 1.0) < 0.02, "F-V at CV ADJUST 10: %.3f V at 131 Hz, %.3f V at 262 Hz (the keyboard's 1 V, 2 V)", a, b);
+    /* two pulses a cycle, each started over by a trigger inside it: the volts rise until the pulses join (1.9 kHz) and
+     * then stay at IC3's rail. B5 (988 Hz) gives its own volts, not half */
+    ctl.note = 83 * 256; run(&p, 1.0);
+    for (i = N(0.5), a = 0; i < N(1.0); i++) a += tap[i] / N(0.5);
+    p.p[P_V1SCALE] = W(3); p.p[P_ESP_HIGH] = K(10); ctl.note = 84 * 256; run(&p, 1.0);
+    for (i = N(0.5), b = 0; i < N(1.0); i++) b += tap[i] / N(0.5);
+    CHECK(fabs(a - 7.551) < 0.03 && fabs(b - 13.5 * 11 / 11.47) < 0.05, "F-V: %.3f V at B5 (988 Hz), %.2f V at 2093 Hz (the pulses joined)", a, b);
+    /* F-V CV OUT into VCO 2 CV IN at CV ADJUST 10: behind R36 470 || 11 k (451 ohms), the VCO's 393 k input takes 0.11 %:
+     * VCO 2 two cents under VCO 1 */
+    p = init_patch(); p.p[P_V1WAVE] = W(0); p.p[P_MIX1] = 0; p.p[P_MIX2] = 127; p.p[P_ESP_LEVEL] = K(7); p.p[P_ESP_LOW] = K(2); p.p[P_ESP_HIGH] = K(4);
+    p.p[P_ESP_CV] = 127;
+    cable(&p, 0, SRC_VCO1, DST_ESP_IN); cable(&p, 1, SRC_ESP_FV, DST_VCO2_CV);
+    fresh(); ctl.gate = 1; ctl.note = 72 * 256; run(&p, 1.5);
+    a = pitch(buf + N(1.0), N(0.5)); b = 130.8128 * loaded(4.0, 470.0 * 11e3 / 11470, DST_VCO2_CV);
+    CHECK(fabs(cents(a, b)) < 1, "F-V into VCO 2 CV IN at C5: VCO 2 at %.2f Hz (%.2f Hz: %+.1f cents from VCO 1)", a, b, cents(a, 523.2511));
 }
 
 /* A knob's sixteenths (ms20_patch_t.f; SEL held on the FM-1): with none, the engine gets exactly p / 127, as before
@@ -479,8 +500,8 @@ static void test_fine(void)
 static void test_fuzz(void)                         /* any knobs, any cables, keys and wheel: finite, bounded, and it recovers */
 {
     ms20_patch_t p;
-    uint32_t seed = 12345, r, i, k, bad = 0;
-    double worst = 0, worst_vca = 0;
+    uint32_t seed = 12345, r, i, k, bad = 0, line;
+    double worst = 0, worst_line = 0, worst_vca = 0;
     fresh();
     for (r = 0; r < 400; r++) {
         for (i = 0; i < MS_NPARAM; i++) { seed = seed * 1664525u + 1013904223u; p.p[i] = (uint8_t)(seed >> 25); p.f[i] = (uint8_t)(seed >> 3 & 15u); }
@@ -496,13 +517,20 @@ static void test_fuzz(void)                         /* any knobs, any cables, ke
             vin = fabs((syn.lp.vb + K35_NVT * syn.lp.x - syn.lp_dc) * (220.0 / 6420.0));
             if (vin > worst_vca) worst_vca = vin;
         }
+        for (i = 0, line = 0; i < MS_NCABLE; i++) line |= p.cable[i][0] == MS_JACK_IN(DST_LINE_OUT) || p.cable[i][1] == MS_JACK_IN(DST_LINE_OUT);
         for (k = 0; k < 4096; k++) {
             buf[k] *= MS_VFS;
             if (!(buf[k] - buf[k] == 0)) bad++;
-            if (fabs(buf[k]) > worst) worst = fabs(buf[k]);
+            if (line) { if (fabs(buf[k]) > worst_line) worst_line = fabs(buf[k]); }
+            else if (fabs(buf[k]) > worst) worst = fabs(buf[k]);
         }
     }
-    CHECK(!bad && worst <= 13.6, "400 random patches: %u samples not finite, the largest %.1f V", bad, worst);
+    /* (nothing in LINE OUT: the mixer's lead is in SIGNAL OUT, and whatever else is patched there shares its node: the
+     * same bound as with a plug in LINE OUT) */
+    CHECK(!bad && worst > 0 && worst <= 13.5 * 1.375, "400 random patches: %u samples not finite, the largest %.1f V", bad, worst);
+    /* with a plug in LINE OUT: clipped at 13.5 V, but what is in it may be a raw square (the MG's, a trigger), which the
+     * half-band decimator rings on: at most 13.5 V times the sum of its taps' sizes (1.375) */
+    CHECK(worst_line > 0 && worst_line <= 13.5 * 1.375, "... those with a plug in LINE OUT: the largest %.1f V", worst_line);
     CHECK(worst_vca < 0.04, "400 random patches: VCA transistor input stays within +-0.04 V (peak %.4f V)", worst_vca);
     p = init_patch(); ctl.note = 69 * 256; ctl.gate = 1; ctl.wheel = 0; ctl.button = 0;
     run(&p, 1.5);
@@ -541,9 +569,19 @@ static void test_wiring(void)
     a = peak(tap + N(0.4), N(0.2));
     {
         double c = loaded(4.69, 68.75e3, DST_MVCA_CTL) * 0.2072 - 0.0363;
-        b = 2.7 * 0.909 * 0 + 2.7 * pow(c, 0.75);
+        b = 2.7 * pow(10.0, p873_log10r(4.519) - p873_log10r(c * 4.519));
     }
     CHECK(fabs(a - b) < 0.15, "S&H CLOCK joined to CONTROL INPUT: the VCA passes %.2f V of the MG's 2.7 (%.2f by the circuit)", a, b);
+    /* KBD CV OUT into CONTROL INPUT: the lowest C (1 V) against the top one (8 V, TR1 saturated at 6.7 mA): the P873's
+     * resistance at the two currents, 0.77 and 6.7 mA, about 17 dB apart */
+    p = init_patch(); p.p[P_MG_RATE] = 127; cable(&p, 0, SRC_MG_TRI, DST_MVCA_IN); cable(&p, 1, SRC_KBD_CV, DST_MVCA_CTL);
+    fresh(); tap_src = SRC_MVCA; ctl.gate = 1; ctl.note = 48 * 256; run(&p, 0.6); a = peak(tap + N(0.4), N(0.2));
+    fresh(); tap_src = SRC_MVCA; ctl.gate = 1; ctl.note = 84 * 256; run(&p, 0.6); b = peak(tap + N(0.4), N(0.2));
+    {
+        double want = 20.0 * (p873_log10r((loaded(1.0, 100.0, DST_MVCA_CTL) * 0.2072 - 0.0363) * 4.519) - p873_log10r(1.49 * 4.519));
+        CHECK(fabs(20.0 * log10(b / a) - want) < 0.5, "KBD CV into CONTROL INPUT: the top C %.1f dB over the lowest (%.1f by the P873's curve)",
+              20.0 * log10(b / a), want);
+    }
     /* two outputs joined: nothing takes the result; the sound is as with no cable */
     p = init_patch(); fresh(); ctl.gate = 1; run(&p, 0.5); a = rms(buf + N(0.2), N(0.3));
     join(&p, 0, MS_JACK_OUT(SRC_MG_TRI), MS_JACK_OUT(SRC_EG1)); fresh(); ctl.gate = 1; run(&p, 0.5); b = rms(buf + N(0.2), N(0.3));
@@ -551,6 +589,101 @@ static void test_wiring(void)
     /* a dummy plug in an output: nothing at all */
     join(&p, 0, MS_JACK_OUT(SRC_MG_TRI), 0); fresh(); ctl.gate = 1; run(&p, 0.5);
     CHECK(fabs(rms(buf + N(0.2), N(0.3)) - a) < 1e-6, "a dummy plug in an output: nothing changes");
+}
+
+/* LINE OUT * (the FM-1's): the lead to the mixer, normalled to SIGNAL OUT */
+static void test_line_out(void)
+{
+    ms20_patch_t p = init_patch(), q;
+    double a, b, lo, hi;
+    uint32_t i;
+    fresh(); ctl.gate = 1; run(&p, 1.0); a = rms(buf + N(0.5), N(0.5));
+    cable(&p, 0, SRC_SIGNAL, DST_LINE_OUT); fresh(); ctl.gate = 1; run(&p, 1.0); b = rms(buf + N(0.5), N(0.5));
+    CHECK(a > 0.1 && fabs(dB(b / a)) < 0.05, "SIGNAL OUT into LINE OUT sounds as the normal does: %+.3f dB", dB(b / a));
+    CHECK(fabs(pitch(buf + N(0.5), N(0.5)) / 261.6256 - 1) < 0.002, "... at the same pitch: %.2f Hz", pitch(buf + N(0.5), N(0.5)));
+    join(&p, 0, MS_JACK_IN(DST_LINE_OUT), 0); fresh(); ctl.gate = 1; run(&p, 0.5);
+    CHECK(peak(buf + N(0.1), N(0.4)) < 1e-6, "a dummy plug in LINE OUT: silence (%.6f V)", peak(buf + N(0.1), N(0.4)));
+    cable(&p, 0, SRC_KBD_CV, DST_LINE_OUT); fresh(); ctl.gate = 1; ctl.note = 84 * 256; run(&p, 1.5);
+    for (i = N(1.0), a = 0; i < N(1.5); i++) a += buf[i];
+    a /= N(0.5);
+    CHECK(fabs(a) < 0.02, "KBD CV OUT (8 V) into LINE OUT: the mixer's capacitor leaves no DC (%.4f V)", a);
+    /* VOLUME (10 k B) with R119 1 k above it; below its wiper the headphone amplifier (R42 || R47: 2.35 k) and, nothing
+     * in LINE OUT, the mixer's 10 k lead. At v of the track the wiper gets RL / (1 k + (1 - v) 10 k + RL), RL = v 10 k
+     * || 2.35 k || 10 k, and C33 (1 uF) works into all of it: 5 is 10.3 dB under 10; the low cut 61 Hz at 10, 22 Hz at 5.
+     * The headphones hear the wiper: -5.74 times what the lead takes, the lead's own channel 1 / MS_LINE_GAIN of it */
+    {
+        static const double vv[2] = {1.0, 64.0 / 127.0};
+        double g[2], fc[2], hi[2], lo[2], ph = 0;
+        uint32_t k;
+        for (k = 0; k < 2u; k++) {
+            double rl = 1 / (1 / (vv[k] * 10e3) + 1 / 2350.0 + 1 / 10e3), rt = 1e3 + (1 - vv[k]) * 10e3 + rl;
+            g[k] = rl / rt; fc[k] = 1 / (2 * M_PI * 1e-6 * rt);
+            p = init_patch(); p.p[P_VOLUME] = k ? 64 : 127;
+            fresh(); tap_src = SRC_PHONES; blk = 1; ctl.gate = 1; ctl.note = 72 * 256; run(&p, 1.0);
+            hi[k] = level_at(buf + N(0.5), N(0.5), 523.2511);
+            if (!k) ph = level_at(tap + N(0.5), N(0.5), 523.2511) / hi[k];
+            p.p[P_V1WAVE] = W(0); p.p[P_V1SCALE] = W(0);              /* a triangle at 32': C1, 32.7 Hz */
+            fresh(); ctl.gate = 1; ctl.note = 48 * 256; run(&p, 2.0);
+            lo[k] = level_at(buf + N(1.0), N(1.0), 32.7032);
+        }
+        a = dB(hi[1] / hi[0]) - dB(g[1] / g[0] * (523.2511 / hypot(523.2511, fc[1])) / (523.2511 / hypot(523.2511, fc[0])));
+        b = dB(lo[1] / lo[0]) - dB(g[1] / g[0] * (32.7032 / hypot(32.7032, fc[1])) / (32.7032 / hypot(32.7032, fc[0])));
+        CHECK(fabs(a) < 0.15 && fabs(b) < 0.3, "VOLUME 5 against 10: %+.2f dB at 523 Hz, %+.2f dB at 32.7 Hz (C33's low cut) from the circuit's",
+              dB(hi[1] / hi[0]), dB(lo[1] / lo[0]));
+        CHECK(fabs(ph / (5.74 / MS_LINE_GAIN) - 1) < 0.01, "PHONES: %.3f times the FM-1's output (%.3f: the loaded wiper, -5.74)", ph, 5.74 / MS_LINE_GAIN);
+    }
+    /* SIGNAL LEVEL with SIGNAL OUT in it (a sawtooth, VOLUME 10, the wiper loaded by the headphone amplifier): nothing
+     * at 0, then up with the knob (VR7 moving resistance from the first amplifier's input to its feedback), not all at
+     * once. PEAK is TR5, on from 11 V out of the envelope follower: a sawtooth's envelope sits well under its peak, so
+     * not until 8 (7.8) */
+    {
+        static const float at[] = {0.f, 1.f, 3.f, 5.f, 6.f, 7.f, 8.f};
+        double lv[7];
+        int lit[7];
+        uint32_t k;
+        for (k = 0; k < 7u; k++) {
+            p = init_patch(); p.p[P_ESP_LEVEL] = K(at[k]);
+            cable(&p, 0, SRC_SIGNAL, DST_ESP_IN); cable(&p, 1, SRC_ESP_AMP, DST_LINE_OUT);
+            fresh(); ctl.gate = 1; ctl.note = 36 * 256; run(&p, 0.3);
+            for (i = 0, lit[k] = 0; i < 10u; i++) { run(&p, 0.05); lit[k] |= (syn.lamp & 8u) != 0; }
+            lv[k] = rms(buf + N(0.0), N(0.05));
+        }
+        CHECK(lv[0] < 1e-6 && lv[1] > 1e-3 && lv[1] < lv[2] && lv[2] < lv[3] && lv[3] < lv[4],
+              "SIGNAL LEVEL 0, 1, 3, 5, 6: %.4f, %.3f, %.3f, %.3f, %.3f V: up with the knob", lv[0], lv[1], lv[2], lv[3], lv[4]);
+        CHECK(dB(lv[3] / lv[2]) > 6, "... 3 to 5: %+.1f dB (not all there at once)", dB(lv[3] / lv[2]));
+        CHECK(!lit[3] && !lit[4] && !lit[5] && lit[6], "PEAK: dark at 5, 6 and 7, lit at 8 (%d %d %d %d)", lit[3], lit[4], lit[5], lit[6]);
+    }
+    /* ... the amplifiers as the schematic has them, below clipping: x22 (R49 / R50) after (k 1 M || R53 1 M) over
+     * (R51 2.2 k + (1 - k) 1 M): VCO 1's triangle at 262 Hz, peak to peak at the jack and at AMP OUT (C17's roll-off
+     * and C15 / C16's well away from it) */
+    {
+        static const float at[] = {1.f, 2.f, 3.f};
+        uint32_t k;
+        for (k = 0; k < 3u; k++) {
+            double kk = K(at[k]) / 127.0, want = 22 * (kk * 1e6 / (kk + 1)) / (2200 + (1 - kk) * 1e6), vin, got;
+            float lo, hi;
+            p = init_patch(); p.p[P_V1WAVE] = W(0); p.p[P_ESP_LEVEL] = K(at[k]);
+            cable(&p, 0, SRC_VCO1, DST_ESP_IN);
+            fresh(); ctl.gate = 1; blk = 1; tap_src = SRC_VCO1; run(&p, 0.3);
+            for (i = N(0.1), lo = hi = tap[N(0.1)]; i < N(0.3); i++) { if (tap[i] < lo) lo = tap[i]; if (tap[i] > hi) hi = tap[i]; }
+            vin = (hi - lo) * (2200 + (1 - kk) * 1e6) / (1000 + 2200 + (1 - kk) * 1e6);    /* (VCO 1's 1 k against the input) */
+            tap_src = SRC_ESP_AMP; run(&p, 0.3);
+            for (i = N(0.1), lo = hi = tap[N(0.1)]; i < N(0.3); i++) { if (tap[i] < lo) lo = tap[i]; if (tap[i] > hi) hi = tap[i]; }
+            got = (hi - lo) / 0.1093 / vin;
+            CHECK(fabs(got / want - 1) < 0.05, "SIGNAL LEVEL %.0f: the amplifiers' gain %.2f (the schematic's %.2f)", at[k], got, want);
+        }
+    }
+    /* the patch from the videos: SIGNAL OUT into the ESP, its BAND PASS OUT to the mixer. The microphone preamp clips
+     * (PEAK lit), HIGH CUT shapes what is heard, the dry sound is not */
+    p = init_patch(); p.p[P_ESP_LEVEL] = K(8); p.p[P_ESP_LOW] = 0; p.p[P_ESP_HIGH] = K(2);
+    cable(&p, 0, SRC_SIGNAL, DST_ESP_IN); cable(&p, 1, SRC_ESP_BPF, DST_LINE_OUT);
+    fresh(); ctl.gate = 1; run(&p, 1.0);
+    CHECK(rms(buf + N(0.5), N(0.5)) > 0.1 && (syn.lamp & 8u), "SIGNAL OUT -> ESP -> BAND PASS OUT -> LINE OUT: %.2f V, PEAK %s",
+          rms(buf + N(0.5), N(0.5)), syn.lamp & 8u ? "lit" : "dark");
+    lo = level_at(buf + N(0.5), N(0.5), 261.6256 * 12) / level_at(buf + N(0.5), N(0.5), 261.6256);
+    q = p; q.p[P_ESP_HIGH] = K(10); fresh(); ctl.gate = 1; run(&q, 1.0);
+    hi = level_at(buf + N(0.5), N(0.5), 261.6256 * 12) / level_at(buf + N(0.5), N(0.5), 261.6256);
+    CHECK(dB(hi / lo) > 10, "HIGH CUT from 2 to 10 brings the 12th harmonic up %.1f dB", dB(hi / lo));
 }
 
 int main(void)
@@ -565,6 +698,7 @@ int main(void)
     test_triggers();
     test_panel();
     test_wiring();
+    test_line_out();
     test_fine();
     test_fuzz();
     printf("%d checks, %d failed\n", checks, fails);

@@ -9,7 +9,7 @@
                                             some knobs: a section and a knob as the panel names them (below)
   fm1_patch.py cables "s&h out > total" "mg out square > s&h clock"
                                             the whole patch panel, one cable each (none: every cable out)
-  fm1_patch.py preset 7                     load a preset (1..26, as on the screen)
+  fm1_patch.py preset 7                     load a preset (1..27, as on the screen)
   fm1_patch.py names                        every knob and jack, by name
   --port NAME (default: the first port with FM-1 in its name), --ports to list them
 
@@ -153,7 +153,9 @@ def parse_state(data):
     """a STATE SysEx (data: without F0 / F7) -> dict, or None"""
     d = list(data)
     if d[:5] != HEAD or len(d) < 6 or d[5] != STATE: return None
-    if d[6:9] != [NPARAM, NSRC, NDST]:
+    # (an older firmware with fewer inputs is read as it is: inputs are added at the end, so every jack keeps its number;
+    # LINE OUT * came so in 0.5.2)
+    if d[6:8] != [NPARAM, NSRC] or not 1 <= d[8] <= NDST:
         raise SystemExit("the FM-1's firmware has %d knobs, %d outputs, %d inputs; this tree %d, %d, %d: update one"
                          % tuple(d[6:9] + [NPARAM, NSRC, NDST]))
     o = 9
@@ -163,7 +165,7 @@ def parse_state(data):
     o += 2 * NCABLE
     preset, flags, octave = d[o], d[o + 1], d[o + 2] - 3
     name = bytes(x for x in d[o + 3:o + 15] if x).decode("ascii", "replace")
-    return {"n": [min(KMAX, p[i] * FINE + f[i]) for i in range(NPARAM)], "cab": cab, "preset": preset,
+    return {"n": [min(KMAX, p[i] * FINE + f[i]) for i in range(NPARAM)], "cab": cab, "preset": preset, "ndst": d[8],
             "edited": bool(flags & 2), "takes_cables": bool(flags & 4), "octave": octave, "name": name}
 
 def to_json(st):
@@ -206,8 +208,11 @@ def messages(cur, knobs=None, cab=None, preset=None):
         out += [("cc", 99, 127), ("cc", 98, 127)]      # (the NRPN let go: CC 6 from elsewhere is not a knob's)
     if cab is not None:
         full = list(cab) + [(0, 0)] * (NCABLE - len(cab))
+        ndst = cur.get("ndst", NDST) if cur else NDST       # (the inputs the FM-1's firmware has: it takes no other count)
+        late = sorted({jack_name(j) for c in full for j in c if j >= NSRC + ndst - 1})
+        if late: raise ValueError("the FM-1's firmware has no %s: update it" % ", ".join(late))
         if cur is None or preset is not None or full != cur["cab"]:
-            out.append(("sysex", HEAD + [CABLES, NSRC, NDST] + [j for c in full for j in c]))
+            out.append(("sysex", HEAD + [CABLES, NSRC, ndst] + [j for c in full for j in c]))
     return out
 
 # ---- the FM-1

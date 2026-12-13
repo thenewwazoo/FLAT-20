@@ -86,6 +86,18 @@ public struct LiveState: Equatable, Sendable {
     public var wheelVolts: Double { Double(wheel) * 5.0 / 127.0 }
 }
 
+/// what the FM-1's screen shows (a VIEW message)
+public struct ViewState: Equatable, Sendable {
+    /// the page (the firmware's order: VCO 1 ... ESP, the patch panel last)
+    public var page: Int
+    /// the patch page's chosen cable
+    public var cable: Int
+    /// SEL held on a knob page: the knobs turn, and read, to the sixteenth
+    public var fine: Bool
+
+    public init(page: Int = 4, cable: Int = 0, fine: Bool = false) { self.page = page; self.cable = cable; self.fine = fine }
+}
+
 public struct Lamps: OptionSet, Equatable, Sendable {
     public let rawValue: UInt8
     public init(rawValue: UInt8) { self.rawValue = rawValue }
@@ -98,6 +110,7 @@ public struct Lamps: OptionSet, Equatable, Sendable {
 public enum LinkMessage: Equatable, Sendable {
     case state(PatchState)
     case live(LiveState)
+    case view(ViewState)
 }
 
 public enum LinkError: Error, Equatable, Sendable {
@@ -123,6 +136,7 @@ public enum LinkDecoder {
         switch m[6] {
         case LinkFormat.state: return .state(try state(b))
         case LinkFormat.live: return .live(try live(b))
+        case LinkFormat.view: return .view(try view(b))
         default: throw .malformed("unknown message type \(m[6])")
         }
     }
@@ -154,6 +168,13 @@ public enum LinkDecoder {
         let wheel = (Int(b[2]) << 7 | Int(b[3])) - 127
         return LiveState(gate: gate, note: (note == 127 && !gate) ? nil : note, wheel: max(-127, min(127, wheel)),
                          button: b[4] != 0, lamps: Lamps(rawValue: b[5] & 0x0F))
+    }
+}
+
+extension LinkDecoder {
+    static func view(_ b: [UInt8]) throws(LinkError) -> ViewState {
+        guard b.count == 3 else { throw .malformed("VIEW is \(b.count) bytes, not 3") }
+        return ViewState(page: Int(b[0]), cable: Int(b[1]), fine: b[2] & 1 != 0)
     }
 }
 

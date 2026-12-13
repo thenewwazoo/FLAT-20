@@ -55,6 +55,8 @@ public final class PanelModel {
 
     public private(set) var state: PatchState?
     public private(set) var live = LiveState()
+    /// what the FM-1's screen shows (nil: not heard yet, or a firmware that does not say)
+    public private(set) var view: ViewState?
     public private(set) var status: LinkStatus = .waiting
     /// every knob as the panel shows it now: 0 ... 1 (a switch: position / 3)
     public private(set) var shown: [Double] = Array(repeating: 0, count: Param.allCases.count)
@@ -90,6 +92,7 @@ public final class PanelModel {
         switch m {
         case .state(let s): apply(s)
         case .live(let l): live = l
+        case .view(let v): view = v
         }
     }
 

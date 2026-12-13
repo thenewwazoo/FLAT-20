@@ -8,7 +8,7 @@
  *   SEL (held)             KNOB 1..4 fine: a sixteenth of a step a detent (not the switches, not the patch panel);
  *                          a coarse turn after them snaps to the next even step
  *   HOME/FX/ENV/LFO/EDIT   jump to VCOs, filters, envelopes, MG, or patch panel/ESP
- *   PRESETS / SAVE         select/save one of 26 presets
+ *   PRESETS / SAVE         select/save one of 27 presets
  *   REC                    momentary switch (shorts to ground while held)
  *   PLAY                   key hold
  *   OCT- / OCT+            octave shift (MS-20 keyboard is C3..C6 at 8')
@@ -139,205 +139,254 @@ static const char *const SRC_NAME[MS_NSRC] = {"-", "KBD CV OUT", "KBD TRIG OUT",
     "PHONES", "AMP OUT", "BAND PASS OUT", "F-V CV OUT", "ENV OUT", "ESP TRIG OUT", "VCO 1 *", "VCO 2 *"};
 static const char *const DST_NAME[MS_NDST] = {"-", "TOTAL", "FREQ", "VCO 1+2 CV IN", "VCO 2 CV IN", "EXT SIGNAL IN",
     "HP CUTOFF FREQ", "LP CUTOFF FREQ", "INITIAL GAIN", "TRIG IN", "EG 1 TRIG IN", "S&H IN", "S&H CLOCK", "VCA IN",
-    "VCA CONTROL INPUT", "SIGNAL IN"};
+    "VCA CONTROL INPUT", "SIGNAL IN", "LINE OUT *"};
 static const char *jack_name(uint32_t j)
 {
     return j == 0u || j >= MS_NJACK ? "-" : j < MS_NSRC ? SRC_NAME[j] : DST_NAME[j - (MS_NSRC - 1u)];
 }
 
-/* ---- presets: 26 factory patches until SAVE overwrites a slot (blob 0) */
-#define NPRESET 26u
+/* ---- presets: 27 factory patches until SAVE overwrites a slot (blob 0); a new firmware starts from them again */
+#define NPRESET 27u
 #define W(i) ((i) * 32 + 16)                    /* a four-way switch's position as a stored value */
 #define K(x) ((uint8_t)((x) * 12.7f + 0.5f))    /* a knob as its scale reads, 0 .. 10 */
-#define BASE [P_V1WAVE] = W(1), [P_V1SCALE] = W(2), [P_V2WAVE] = W(0), [P_V2PITCH] = 64, [P_V2SCALE] = W(1), [P_TUNE] = 64, \
-    [P_MIX1] = K(10), [P_LP_CUT] = K(10), [P_MG_WAVE] = K(5), [P_MG_RATE] = K(3), [P_E2_DEC] = K(5), [P_E2_SUS] = K(10), \
-    [P_E2_REL] = K(1.5), [P_VOLUME] = K(10), [P_ESP_CV] = K(6.5), [P_ESP_LEVEL] = K(0.2), [P_ESP_LOW] = K(2), \
-    [P_ESP_HIGH] = K(4), [P_ESP_THR] = K(3)
 static const ms20_patch_t FACTORY[NPRESET] = {
-    {.name = "INIT", .p = {BASE}},
+    /* every knob where a fresh panel would have it: dials at 0, the centred ones (PITCH, MASTER TUNE, CV ADJUST) at
+     * their middle, and only what it takes to hear a key at 10: VCO 1's LEVEL, the low-pass's CUTOFF, EG2's SUSTAIN and
+     * VOLUME. Both VCOs a sawtooth at 8'; no cables */
+    {.name = "INIT", .p = {
+        [P_V1WAVE] = W(1), [P_V1SCALE] = W(2), [P_V2WAVE] = W(0), [P_V2PITCH] = 64, [P_V2SCALE] = W(1), [P_TUNE] = 64,
+        [P_MIX1] = K(10), [P_LP_CUT] = K(10), [P_E2_SUS] = K(10), [P_VOLUME] = K(10), [P_ESP_CV] = 64}},
     /* The "Flat Beat" bass as GAK's KORG Sound Icons video sets it on an MS-20 mini: one square at 32', the low-pass
      * open with a little PEAK, EG2 with only a DECAY, and one cable: EG2's REV OUT into the low-pass's CUTOFF FREQ, its
      * EG2 / EXT at the top. The envelope upside down: the filter shuts as the note starts and opens as it dies away. */
-    {.name = "FLAT BEAT", .p = {BASE, [P_V1WAVE] = W(2), [P_V1PW] = 0, [P_V1SCALE] = W(0), [P_MIX1] = K(9.5), [P_PORTA] = K(2),
-        [P_HP_CUT] = K(0.3), [P_LP_PEAK] = K(4.5), [P_LP_EG] = K(10), [P_E2_DEC] = K(1.6), [P_E2_SUS] = 0, [P_E2_REL] = 0},
+    {.name = "FLAT BEAT", .p = {
+        [P_V1WAVE] = W(2), [P_V1PW] = 0, [P_V1SCALE] = W(0), [P_PORTA] = K(2), [P_V2WAVE] = W(0), [P_V2PITCH] = 64,
+        [P_V2SCALE] = W(1), [P_TUNE] = 64, [P_MIX1] = K(9.5), [P_HP_CUT] = K(0.3), [P_LP_CUT] = K(10),
+        [P_LP_PEAK] = K(4.5), [P_LP_EG] = K(10), [P_MG_WAVE] = K(5), [P_MG_RATE] = K(3), [P_E2_DEC] = K(1.6),
+        [P_E2_SUS] = 0, [P_E2_REL] = 0, [P_VOLUME] = K(10), [P_ESP_CV] = K(6.5), [P_ESP_LEVEL] = K(0.2),
+        [P_ESP_LOW] = K(2), [P_ESP_HIGH] = K(4), [P_ESP_THR] = K(3)},
         .cable = {{MS_JACK_OUT(SRC_EG2_REV), MS_JACK_IN(DST_LP_CUT)}}},
     /* The "Da Funk" lead as the same series sets it: two sawtooths a fourth apart, both PEAKs at 8, and EG1's OUT
      * (0 V rising to +5 V) into the high-pass's CUTOFF FREQ: the high-pass sweeps up into every note. */
-    {.name = "DA FUNK", .p = {BASE, [P_V2SCALE] = W(0), [P_V2PITCH] = 99, [P_MIX1] = K(9), [P_MIX2] = K(9), [P_PORTA] = K(2.3),
-        [P_HP_CUT] = K(0.5), [P_HP_PEAK] = K(8), [P_HP_EG] = K(9), [P_LP_CUT] = K(9.5), [P_LP_PEAK] = K(8),
-        [P_E1_ATK] = K(1.5), [P_E1_REL] = K(5), [P_E2_REL] = K(3)},
+    {.name = "DA FUNK", .p = {
+        [P_V1WAVE] = W(1), [P_V1SCALE] = W(2), [P_PORTA] = K(2.3), [P_V2WAVE] = W(0), [P_V2PITCH] = 99,
+        [P_V2SCALE] = W(0), [P_TUNE] = 64, [P_MIX1] = K(9), [P_MIX2] = K(9), [P_HP_CUT] = K(0.5), [P_HP_PEAK] = K(8),
+        [P_HP_EG] = K(9), [P_LP_CUT] = K(9.5), [P_LP_PEAK] = K(8), [P_MG_WAVE] = K(5), [P_MG_RATE] = K(3),
+        [P_E1_ATK] = K(1.5), [P_E1_REL] = K(5), [P_E2_DEC] = K(5), [P_E2_SUS] = K(10), [P_E2_REL] = K(3),
+        [P_VOLUME] = K(10), [P_ESP_CV] = K(6.5), [P_ESP_LEVEL] = K(0.2), [P_ESP_LOW] = K(2), [P_ESP_HIGH] = K(4),
+        [P_ESP_THR] = K(3)},
         .cable = {{MS_JACK_OUT(SRC_EG1), MS_JACK_IN(DST_HP_CUT)}}},
     /* both filters near singing, EG2 pulling the low-pass up from below (SUSTAIN at 6: the filters get EG2 less that) */
-    {.name = "SCREAMER", .p = {BASE, [P_V2WAVE] = W(1), [P_V2PITCH] = 66, [P_MIX2] = K(10), [P_PORTA] = K(3), [P_HP_CUT] = K(3.5),
-        [P_HP_PEAK] = K(7.5), [P_LP_CUT] = K(6.5), [P_LP_PEAK] = K(8), [P_LP_EG] = K(7), [P_E2_ATK] = K(0.5), [P_E2_DEC] = K(4),
-        [P_E2_SUS] = K(6), [P_E2_REL] = K(3)}},
+    {.name = "SCREAMER", .p = {
+        [P_V1WAVE] = W(1), [P_V1SCALE] = W(2), [P_PORTA] = K(3), [P_V2WAVE] = W(1), [P_V2PITCH] = 66,
+        [P_V2SCALE] = W(1), [P_TUNE] = 64, [P_MIX1] = K(10), [P_MIX2] = K(10), [P_HP_CUT] = K(3.5),
+        [P_HP_PEAK] = K(7.5), [P_LP_CUT] = K(6.5), [P_LP_PEAK] = K(8), [P_LP_EG] = K(7), [P_MG_WAVE] = K(5),
+        [P_MG_RATE] = K(3), [P_E2_ATK] = K(0.5), [P_E2_DEC] = K(4), [P_E2_SUS] = K(6), [P_E2_REL] = K(3),
+        [P_VOLUME] = K(10), [P_ESP_CV] = K(6.5), [P_ESP_LEVEL] = K(0.2), [P_ESP_LOW] = K(2), [P_ESP_HIGH] = K(4),
+        [P_ESP_THR] = K(3)}},
     /* the high-pass singing along (PEAK just past where it starts), swept by the MG */
-    {.name = "HP SQUEAL", .p = {BASE, [P_V1SCALE] = W(1), [P_HP_CUT] = K(4.5), [P_HP_PEAK] = K(9), [P_HP_MG] = K(6),
-        [P_MG_RATE] = K(0.8), [P_E2_REL] = K(3)}},
-    {.name = "RING BELL", .p = {BASE, [P_V1WAVE] = W(2), [P_MIX1] = 0, [P_V2WAVE] = W(3), [P_V2PITCH] = 100, [P_MIX2] = K(10),
-        [P_LP_CUT] = K(7.5), [P_LP_EG] = K(5), [P_E2_DEC] = K(5), [P_E2_SUS] = 0, [P_E2_REL] = K(5)}},
+    {.name = "HP SQUEAL", .p = {
+        [P_V1WAVE] = W(1), [P_V1SCALE] = W(1), [P_V2WAVE] = W(0), [P_V2PITCH] = 64, [P_V2SCALE] = W(1), [P_TUNE] = 64,
+        [P_MIX1] = K(10), [P_HP_CUT] = K(4.5), [P_HP_PEAK] = K(9), [P_HP_MG] = K(6), [P_LP_CUT] = K(10),
+        [P_MG_WAVE] = K(5), [P_MG_RATE] = K(0.8), [P_E2_DEC] = K(5), [P_E2_SUS] = K(10), [P_E2_REL] = K(3),
+        [P_VOLUME] = K(10), [P_ESP_CV] = K(6.5), [P_ESP_LEVEL] = K(0.2), [P_ESP_LOW] = K(2), [P_ESP_HIGH] = K(4),
+        [P_ESP_THR] = K(3)}},
+    {.name = "RING BELL", .p = {
+        [P_V1WAVE] = W(2), [P_V1SCALE] = W(2), [P_V2WAVE] = W(3), [P_V2PITCH] = 100, [P_V2SCALE] = W(1), [P_TUNE] = 64,
+        [P_MIX1] = 0, [P_MIX2] = K(10), [P_LP_CUT] = K(7.5), [P_LP_EG] = K(5), [P_MG_WAVE] = K(5), [P_MG_RATE] = K(3),
+        [P_E2_DEC] = K(5), [P_E2_SUS] = 0, [P_E2_REL] = K(5), [P_VOLUME] = K(10), [P_ESP_CV] = K(6.5),
+        [P_ESP_LEVEL] = K(0.2), [P_ESP_LOW] = K(2), [P_ESP_HIGH] = K(4), [P_ESP_THR] = K(3)}},
     /* The MS-20's "sample and hold" follows while its clock is high: the MG's rectangle, made narrow by WAVE FORM,
      * lets a moment of noise through and holds it. S&H OUT into TOTAL: the MG / T.EXT knobs now turn it up. */
-    {.name = "S&H RANDOM", .p = {BASE, [P_V1WAVE] = W(2), [P_V1PW] = K(3), [P_FM_MG] = K(6.5), [P_LP_CUT] = K(6), [P_LP_PEAK] = K(6),
-        [P_LP_MG] = K(5), [P_MG_RATE] = K(3.5), [P_MG_WAVE] = K(9.4)},
+    {.name = "S&H RANDOM", .p = {
+        [P_V1WAVE] = W(2), [P_V1PW] = K(3), [P_V1SCALE] = W(2), [P_V2WAVE] = W(0), [P_V2PITCH] = 64, [P_V2SCALE] = W(1),
+        [P_TUNE] = 64, [P_MIX1] = K(10), [P_FM_MG] = K(6.5), [P_LP_CUT] = K(6), [P_LP_PEAK] = K(6), [P_LP_MG] = K(5),
+        [P_MG_WAVE] = K(9.4), [P_MG_RATE] = K(3.5), [P_E2_DEC] = K(5), [P_E2_SUS] = K(10), [P_E2_REL] = K(1.5),
+        [P_VOLUME] = K(10), [P_ESP_CV] = K(6.5), [P_ESP_LEVEL] = K(0.2), [P_ESP_LOW] = K(2), [P_ESP_HIGH] = K(4),
+        [P_ESP_THR] = K(3)},
         .cable = {{MS_JACK_OUT(SRC_WHITE), MS_JACK_IN(DST_SH_IN)}, {MS_JACK_OUT(SRC_MG_RECT), MS_JACK_IN(DST_SH_CLOCK)}, {MS_JACK_OUT(SRC_SH), MS_JACK_IN(DST_TOTAL)}}},
     /* Vibrato that comes in late: the MG through the modulation VCA into TOTAL. With nothing in its CONTROL INPUT the
      * VCA is opened by EG1: DELAY and ATTACK are how late and how slowly. */
-    {.name = "DELAY VIB", .p = {BASE, [P_FM_MG] = K(2.4), [P_MG_RATE] = K(3), [P_LP_CUT] = K(7.5), [P_E1_DELAY] = K(4),
-        [P_E1_ATK] = K(4), [P_E1_REL] = K(2), [P_E2_REL] = K(3)},
+    {.name = "DELAY VIB", .p = {
+        [P_V1WAVE] = W(1), [P_V1SCALE] = W(2), [P_V2WAVE] = W(0), [P_V2PITCH] = 64, [P_V2SCALE] = W(1), [P_TUNE] = 64,
+        [P_MIX1] = K(10), [P_FM_MG] = K(2.4), [P_LP_CUT] = K(7.5), [P_MG_WAVE] = K(5), [P_MG_RATE] = K(3),
+        [P_E1_DELAY] = K(4), [P_E1_ATK] = K(4), [P_E1_REL] = K(2), [P_E2_DEC] = K(5), [P_E2_SUS] = K(10),
+        [P_E2_REL] = K(3), [P_VOLUME] = K(10), [P_ESP_CV] = K(6.5), [P_ESP_LEVEL] = K(0.2), [P_ESP_LOW] = K(2),
+        [P_ESP_HIGH] = K(4), [P_ESP_THR] = K(3)},
         .cable = {{MS_JACK_OUT(SRC_MG_TRI), MS_JACK_IN(DST_MVCA_IN)}, {MS_JACK_OUT(SRC_MVCA), MS_JACK_IN(DST_TOTAL)}}},
     /* the headphone output back into EXT SIGNAL IN: the MS-20's own overdrive (VOLUME is how much) */
-    {.name = "FEEDBACK", .p = {BASE, [P_V1SCALE] = W(1), [P_V2WAVE] = W(1), [P_V2SCALE] = W(0), [P_MIX1] = K(7), [P_MIX2] = K(7),
-        [P_LP_CUT] = K(6), [P_LP_PEAK] = K(6), [P_LP_EG] = K(5), [P_E2_DEC] = K(4), [P_E2_SUS] = K(7), [P_VOLUME] = K(8.5)},
+    {.name = "FEEDBACK", .p = {
+        [P_V1WAVE] = W(1), [P_V1SCALE] = W(1), [P_V2WAVE] = W(1), [P_V2PITCH] = 64, [P_V2SCALE] = W(0), [P_TUNE] = 64,
+        [P_MIX1] = K(7), [P_MIX2] = K(7), [P_LP_CUT] = K(6), [P_LP_PEAK] = K(6), [P_LP_EG] = K(5), [P_MG_WAVE] = K(5),
+        [P_MG_RATE] = K(3), [P_E2_DEC] = K(4), [P_E2_SUS] = K(7), [P_E2_REL] = K(1.5), [P_VOLUME] = K(8.5),
+        [P_ESP_CV] = K(6.5), [P_ESP_LEVEL] = K(0.2), [P_ESP_LOW] = K(2), [P_ESP_HIGH] = K(4), [P_ESP_THR] = K(3)},
         .cable = {{MS_JACK_OUT(SRC_PHONES), MS_JACK_IN(DST_EXT_IN)}}},
     /* the MG's rectangle into TRIG IN: a trigger is a contact to ground, so the note sounds while the rectangle is low.
      * The keys only choose the pitch. */
-    {.name = "AUTO TRIG", .p = {BASE, [P_V1WAVE] = W(2), [P_V1SCALE] = W(1), [P_LP_CUT] = K(4.5), [P_LP_PEAK] = K(6.5),
-        [P_LP_EG] = K(7), [P_MG_RATE] = K(4), [P_E2_DEC] = K(2.2), [P_E2_SUS] = 0, [P_E2_REL] = K(1)},
+    {.name = "AUTO TRIG", .p = {
+        [P_V1WAVE] = W(2), [P_V1SCALE] = W(1), [P_V2WAVE] = W(0), [P_V2PITCH] = 64, [P_V2SCALE] = W(1), [P_TUNE] = 64,
+        [P_MIX1] = K(10), [P_LP_CUT] = K(4.5), [P_LP_PEAK] = K(6.5), [P_LP_EG] = K(7), [P_MG_WAVE] = K(5),
+        [P_MG_RATE] = K(4), [P_E2_DEC] = K(2.2), [P_E2_SUS] = 0, [P_E2_REL] = K(1), [P_VOLUME] = K(10),
+        [P_ESP_CV] = K(6.5), [P_ESP_LEVEL] = K(0.2), [P_ESP_LOW] = K(2), [P_ESP_HIGH] = K(4), [P_ESP_THR] = K(3)},
         .cable = {{MS_JACK_OUT(SRC_MG_RECT), MS_JACK_IN(DST_TRIG)}}},
     /* no oscillator: the low-pass sings, EG2 throws its pitch down */
-    {.name = "KICK", .p = {BASE, [P_MIX1] = 0, [P_LP_CUT] = K(1.7), [P_LP_PEAK] = K(10), [P_LP_EG] = K(6.5), [P_E2_DEC] = K(2.3),
-        [P_E2_SUS] = 0, [P_E2_REL] = K(2.3)}},
-    {.name = "WIND", .p = {BASE, [P_V1WAVE] = W(3), [P_HP_CUT] = K(4), [P_LP_CUT] = K(6), [P_LP_PEAK] = K(8.3), [P_LP_MG] = K(6.5),
-        [P_MG_RATE] = K(0.2), [P_E2_ATK] = K(4.5), [P_E2_REL] = K(5.5)}},
+    {.name = "KICK", .p = {
+        [P_V1WAVE] = W(1), [P_V1SCALE] = W(2), [P_V2WAVE] = W(0), [P_V2PITCH] = 64, [P_V2SCALE] = W(1), [P_TUNE] = 64,
+        [P_MIX1] = 0, [P_LP_CUT] = K(1.7), [P_LP_PEAK] = K(10), [P_LP_EG] = K(6.5), [P_MG_WAVE] = K(5),
+        [P_MG_RATE] = K(3), [P_E2_DEC] = K(2.3), [P_E2_SUS] = 0, [P_E2_REL] = K(2.3), [P_VOLUME] = K(10),
+        [P_ESP_CV] = K(6.5), [P_ESP_LEVEL] = K(0.2), [P_ESP_LOW] = K(2), [P_ESP_HIGH] = K(4), [P_ESP_THR] = K(3)}},
+    {.name = "WIND", .p = {
+        [P_V1WAVE] = W(3), [P_V1SCALE] = W(2), [P_V2WAVE] = W(0), [P_V2PITCH] = 64, [P_V2SCALE] = W(1), [P_TUNE] = 64,
+        [P_MIX1] = K(10), [P_HP_CUT] = K(4), [P_LP_CUT] = K(6), [P_LP_PEAK] = K(8.3), [P_LP_MG] = K(6.5),
+        [P_MG_WAVE] = K(5), [P_MG_RATE] = K(0.2), [P_E2_ATK] = K(4.5), [P_E2_DEC] = K(5), [P_E2_SUS] = K(10),
+        [P_E2_REL] = K(5.5), [P_VOLUME] = K(10), [P_ESP_CV] = K(6.5), [P_ESP_LEVEL] = K(0.2), [P_ESP_LOW] = K(2),
+        [P_ESP_HIGH] = K(4), [P_ESP_THR] = K(3)}},
     /* EG1 / EXT: the VCOs get EG1 as -5 V at rest, so the note climbs to its pitch and falls away after */
-    {.name = "EG1 SWOOP", .p = {BASE, [P_V2WAVE] = W(1), [P_V2SCALE] = W(0), [P_MIX2] = K(8), [P_FM_EG] = K(5.5), [P_LP_CUT] = K(7),
-        [P_E1_ATK] = K(2.5), [P_E1_REL] = K(3.5), [P_E2_REL] = K(4.5)}},
+    {.name = "EG1 SWOOP", .p = {
+        [P_V1WAVE] = W(1), [P_V1SCALE] = W(2), [P_V2WAVE] = W(1), [P_V2PITCH] = 64, [P_V2SCALE] = W(0), [P_TUNE] = 64,
+        [P_MIX1] = K(10), [P_MIX2] = K(8), [P_FM_EG] = K(5.5), [P_LP_CUT] = K(7), [P_MG_WAVE] = K(5),
+        [P_MG_RATE] = K(3), [P_E1_ATK] = K(2.5), [P_E1_REL] = K(3.5), [P_E2_DEC] = K(5), [P_E2_SUS] = K(10),
+        [P_E2_REL] = K(4.5), [P_VOLUME] = K(10), [P_ESP_CV] = K(6.5), [P_ESP_LEVEL] = K(0.2), [P_ESP_LOW] = K(2),
+        [P_ESP_HIGH] = K(4), [P_ESP_THR] = K(3)}},
     /* a plug in VCO 2 CV IN takes VCO 2 off the keyboard: here the wheel is its pitch, in Hz / V (ALGORITHM) */
-    {.name = "WHEEL>VCO2", .p = {BASE, [P_MIX1] = K(8.5), [P_MIX2] = K(8.5), [P_LP_CUT] = K(7.5), [P_LP_PEAK] = K(4)},
+    {.name = "WHEEL>VCO2", .p = {
+        [P_V1WAVE] = W(1), [P_V1SCALE] = W(2), [P_V2WAVE] = W(0), [P_V2PITCH] = 64, [P_V2SCALE] = W(1), [P_TUNE] = 64,
+        [P_MIX1] = K(8.5), [P_MIX2] = K(8.5), [P_LP_CUT] = K(7.5), [P_LP_PEAK] = K(4), [P_MG_WAVE] = K(5),
+        [P_MG_RATE] = K(3), [P_E2_DEC] = K(5), [P_E2_SUS] = K(10), [P_E2_REL] = K(1.5), [P_VOLUME] = K(10),
+        [P_ESP_CV] = K(6.5), [P_ESP_LEVEL] = K(0.2), [P_ESP_LOW] = K(2), [P_ESP_HIGH] = K(4), [P_ESP_THR] = K(3)},
         .cable = {{MS_JACK_OUT(SRC_WHEEL), MS_JACK_IN(DST_VCO2_CV)}}},
     /* The external signal processor listening to the synthesizer itself: its frequency-to-voltage converter plays
-     * VCO 2 from VCO 1's pitch (CV ADJUST tunes it), with the converter's lag. */
-    {.name = "F-V TRACK", .p = {BASE, [P_V1WAVE] = W(0), [P_V2WAVE] = W(1), [P_MIX1] = K(7), [P_MIX2] = K(9), [P_LP_CUT] = K(7.5)},
+     * VCO 2 from VCO 1's pitch (CV ADJUST tunes it: at 10 the converter gives the keyboard's volts, unison at 8'),
+     * with the converter's lag. SIGNAL LEVEL where PEAK lights, as the owner's manual has it set. */
+    {.name = "F-V TRACK", .p = {
+        [P_V1WAVE] = W(0), [P_V1SCALE] = W(2), [P_V2WAVE] = W(1), [P_V2PITCH] = 64, [P_V2SCALE] = W(1), [P_TUNE] = 64,
+        [P_MIX1] = K(7), [P_MIX2] = K(9), [P_LP_CUT] = K(7.5), [P_MG_WAVE] = K(5), [P_MG_RATE] = K(3),
+        [P_E2_DEC] = K(5), [P_E2_SUS] = K(10), [P_E2_REL] = K(1.5), [P_VOLUME] = K(10), [P_ESP_CV] = K(10),
+        [P_ESP_LEVEL] = K(7), [P_ESP_LOW] = K(2), [P_ESP_HIGH] = K(4), [P_ESP_THR] = K(3)},
         .cable = {{MS_JACK_OUT(SRC_VCO1), MS_JACK_IN(DST_ESP_IN)}, {MS_JACK_OUT(SRC_ESP_FV), MS_JACK_IN(DST_VCO2_CV)}}},
     /* FLAT ALEX: one pulse at 32', both filters low with some PEAK (the high-pass tuned for a bump around 40-80 Hz), the
      * MG and EG2 sweeping the low-pass nearly all the way, EG2 a long decay to half. MG WAVE is the performance control:
      * 10 (the ramp) wubs, 0 (the sawtooth) snaps the filter open and lets it fall. Bb, A and C; on the last note, hold
      * it and turn MG RATE up. MG and EG2 into the low-pass are steep between 9 and 10: trim them by ear. */
-    {.name = "FLAT ALEX", .p = {BASE, [P_V1WAVE] = W(2), [P_V1PW] = 0, [P_V1SCALE] = W(0), [P_MIX1] = K(9.5), [P_MIX2] = 0,
-        [P_HP_CUT] = K(1.7), [P_HP_PEAK] = K(4.5), [P_LP_CUT] = K(1.5), [P_LP_PEAK] = K(5), [P_LP_MG] = K(9.5),
-        [P_LP_EG] = K(9.5), [P_E2_ATK] = 0, [P_E2_DEC] = K(9.5), [P_E2_SUS] = K(4.5), [P_E2_REL] = 0, [P_MG_RATE] = K(1.7),
-        [P_MG_WAVE] = K(10)}},
+    {.name = "FLAT ALEX", .p = {
+        [P_V1WAVE] = W(2), [P_V1PW] = 0, [P_V1SCALE] = W(0), [P_V2WAVE] = W(0), [P_V2PITCH] = 64, [P_V2SCALE] = W(1),
+        [P_TUNE] = 64, [P_MIX1] = K(9.5), [P_MIX2] = 0, [P_HP_CUT] = K(1.7), [P_HP_PEAK] = K(4.5), [P_LP_CUT] = K(1.5),
+        [P_LP_PEAK] = K(5), [P_LP_MG] = K(9.5), [P_LP_EG] = K(9.5), [P_MG_WAVE] = K(10), [P_MG_RATE] = K(1.7),
+        [P_E2_ATK] = 0, [P_E2_DEC] = K(9.5), [P_E2_SUS] = K(4.5), [P_E2_REL] = 0, [P_VOLUME] = K(10),
+        [P_ESP_CV] = K(6.5), [P_ESP_LEVEL] = K(0.2), [P_ESP_LOW] = K(2), [P_ESP_HIGH] = K(4), [P_ESP_THR] = K(3)}},
     /* Visage - "Fade to Grey" (1980): punchy resonant synth-pop bass */
-    {.name = "FADE TO GRY", .p = {BASE, [P_V1SCALE] = W(1), [P_V2WAVE] = W(1), [P_V2SCALE] = W(0), [P_V2PITCH] = 65,
+    {.name = "FADE TO GRY", .p = {
+        [P_V1WAVE] = W(1), [P_V1SCALE] = W(1), [P_V2WAVE] = W(1), [P_V2PITCH] = 65, [P_V2SCALE] = W(0), [P_TUNE] = 64,
         [P_MIX1] = K(9.5), [P_MIX2] = K(8.5), [P_HP_CUT] = K(1.5), [P_HP_PEAK] = K(3.5), [P_LP_CUT] = K(4.5),
-        [P_LP_PEAK] = K(4.5), [P_LP_EG] = K(6.5), [P_E2_DEC] = K(2.5), [P_E2_SUS] = K(2.5), [P_E2_REL] = K(1.5)}},
+        [P_LP_PEAK] = K(4.5), [P_LP_EG] = K(6.5), [P_MG_WAVE] = K(5), [P_MG_RATE] = K(3), [P_E2_DEC] = K(2.5),
+        [P_E2_SUS] = K(2.5), [P_E2_REL] = K(1.5), [P_VOLUME] = K(10), [P_ESP_CV] = K(6.5), [P_ESP_LEVEL] = K(0.2),
+        [P_ESP_LOW] = K(2), [P_ESP_HIGH] = K(4), [P_ESP_THR] = K(3)}},
     /* The Normal - "Warm Leatherette" (1978): stark minimal-wave pulse bass */
-    {.name = "LEATHERETTE", .p = {BASE, [P_V1SCALE] = W(1), [P_V2WAVE] = W(1), [P_V2SCALE] = W(0), [P_MIX1] = K(9.5),
-        [P_MIX2] = K(9.5), [P_HP_CUT] = K(1.8), [P_HP_PEAK] = K(5.5), [P_LP_CUT] = K(3.8), [P_LP_PEAK] = K(7.2),
-        [P_LP_EG] = K(8.5), [P_E2_DEC] = K(1.9), [P_E2_SUS] = K(1), [P_E2_REL] = K(1)}},
+    {.name = "LEATHERETTE", .p = {
+        [P_V1WAVE] = W(1), [P_V1SCALE] = W(1), [P_V2WAVE] = W(1), [P_V2PITCH] = 64, [P_V2SCALE] = W(0), [P_TUNE] = 64,
+        [P_MIX1] = K(9.5), [P_MIX2] = K(9.5), [P_HP_CUT] = K(1.8), [P_HP_PEAK] = K(5.5), [P_LP_CUT] = K(3.8),
+        [P_LP_PEAK] = K(7.2), [P_LP_EG] = K(8.5), [P_MG_WAVE] = K(5), [P_MG_RATE] = K(3), [P_E2_DEC] = K(1.9),
+        [P_E2_SUS] = K(1), [P_E2_REL] = K(1), [P_VOLUME] = K(10), [P_ESP_CV] = K(6.5), [P_ESP_LEVEL] = K(0.2),
+        [P_ESP_LOW] = K(2), [P_ESP_HIGH] = K(4), [P_ESP_THR] = K(3)}},
     /* Fad Gadget - "Collapsing New People" (1984): metallic ring-mod industrial bass/lead */
-    {.name = "FAD GADGET", .p = {BASE, [P_V1SCALE] = W(1), [P_V2WAVE] = W(3), [P_V2SCALE] = W(1), [P_V2PITCH] = 84,
+    {.name = "FAD GADGET", .p = {
+        [P_V1WAVE] = W(1), [P_V1SCALE] = W(1), [P_V2WAVE] = W(3), [P_V2PITCH] = 84, [P_V2SCALE] = W(1), [P_TUNE] = 64,
         [P_MIX1] = K(8.5), [P_MIX2] = K(6.5), [P_HP_CUT] = K(2.5), [P_HP_PEAK] = K(6), [P_LP_CUT] = K(4.8),
-        [P_LP_PEAK] = K(7), [P_LP_EG] = K(8), [P_E2_DEC] = K(2.4), [P_E2_SUS] = K(1.5), [P_E2_REL] = K(1.5)}},
+        [P_LP_PEAK] = K(7), [P_LP_EG] = K(8), [P_MG_WAVE] = K(5), [P_MG_RATE] = K(3), [P_E2_DEC] = K(2.4),
+        [P_E2_SUS] = K(1.5), [P_E2_REL] = K(1.5), [P_VOLUME] = K(10), [P_ESP_CV] = K(6.5), [P_ESP_LEVEL] = K(0.2),
+        [P_ESP_LOW] = K(2), [P_ESP_HIGH] = K(4), [P_ESP_THR] = K(3)}},
     /* Jean-Michel Jarre - "Equinoxe" / "Magnetic Fields" (1978-81): dual-filter cosmic lead (EG1 -> HPF) */
-    {.name = "JARRE SWEEP", .p = {BASE, [P_V2WAVE] = W(2), [P_V2SCALE] = W(2), [P_MIX1] = K(8.5), [P_MIX2] = K(6.5),
-        [P_PORTA] = K(2), [P_HP_CUT] = K(1.5), [P_HP_PEAK] = K(5), [P_HP_EG] = K(5.5), [P_LP_CUT] = K(4.2),
-        [P_LP_PEAK] = K(7.8), [P_LP_MG] = K(3), [P_LP_EG] = K(6.5), [P_MG_RATE] = K(1.8), [P_E1_ATK] = K(3.5),
-        [P_E1_REL] = K(4.5), [P_E2_ATK] = K(1.8), [P_E2_DEC] = K(5.5), [P_E2_SUS] = K(5), [P_E2_REL] = K(4.5)},
+    {.name = "JARRE SWEEP", .p = {
+        [P_V1WAVE] = W(1), [P_V1SCALE] = W(2), [P_PORTA] = K(2), [P_V2WAVE] = W(2), [P_V2PITCH] = 64,
+        [P_V2SCALE] = W(2), [P_TUNE] = 64, [P_MIX1] = K(8.5), [P_MIX2] = K(6.5), [P_HP_CUT] = K(1.5),
+        [P_HP_PEAK] = K(5), [P_HP_EG] = K(5.5), [P_LP_CUT] = K(4.2), [P_LP_PEAK] = K(7.8), [P_LP_MG] = K(3),
+        [P_LP_EG] = K(6.5), [P_MG_WAVE] = K(5), [P_MG_RATE] = K(1.8), [P_E1_ATK] = K(3.5), [P_E1_REL] = K(4.5),
+        [P_E2_ATK] = K(1.8), [P_E2_DEC] = K(5.5), [P_E2_SUS] = K(5), [P_E2_REL] = K(4.5), [P_VOLUME] = K(10),
+        [P_ESP_CV] = K(6.5), [P_ESP_LEVEL] = K(0.2), [P_ESP_LOW] = K(2), [P_ESP_HIGH] = K(4), [P_ESP_THR] = K(3)},
         .cable = {{MS_JACK_OUT(SRC_EG1), MS_JACK_IN(DST_HP_CUT)}}},
     /* Aphex Twin - "Didgeridoo" (1992): dual-formant resonant MG-modulated acid drone/bass */
-    {.name = "DIDGERIDOO", .p = {BASE, [P_V1WAVE] = W(2), [P_V1PW] = K(7.5), [P_V1SCALE] = W(0), [P_V2SCALE] = W(0),
-        [P_MIX1] = K(9), [P_MIX2] = K(8), [P_HP_CUT] = K(3.2), [P_HP_PEAK] = K(8.2), [P_HP_MG] = K(5.5),
-        [P_LP_CUT] = K(5.5), [P_LP_PEAK] = K(8.2), [P_LP_MG] = K(4.5), [P_MG_WAVE] = K(3.5), [P_MG_RATE] = K(4.2),
-        [P_E2_REL] = K(2.5)}},
+    {.name = "DIDGERIDOO", .p = {
+        [P_V1WAVE] = W(2), [P_V1PW] = K(7.5), [P_V1SCALE] = W(0), [P_V2WAVE] = W(0), [P_V2PITCH] = 64,
+        [P_V2SCALE] = W(0), [P_TUNE] = 64, [P_MIX1] = K(9), [P_MIX2] = K(8), [P_HP_CUT] = K(3.2), [P_HP_PEAK] = K(8.2),
+        [P_HP_MG] = K(5.5), [P_LP_CUT] = K(5.5), [P_LP_PEAK] = K(8.2), [P_LP_MG] = K(4.5), [P_MG_WAVE] = K(3.5),
+        [P_MG_RATE] = K(4.2), [P_E2_DEC] = K(5), [P_E2_SUS] = K(10), [P_E2_REL] = K(2.5), [P_VOLUME] = K(10),
+        [P_ESP_CV] = K(6.5), [P_ESP_LEVEL] = K(0.2), [P_ESP_LOW] = K(2), [P_ESP_HIGH] = K(4), [P_ESP_THR] = K(3)}},
     /* Stereolab - "French Disko" (1993): nasal motorik pulse organ/lead */
-    {.name = "STEREOLAB", .p = {BASE, [P_V1WAVE] = W(2), [P_V1PW] = K(6.5), [P_V2WAVE] = W(2), [P_V2SCALE] = W(2),
-        [P_V2PITCH] = 65, [P_MIX1] = K(8.5), [P_MIX2] = K(7.5), [P_FM_MG] = K(1), [P_HP_CUT] = K(3.8),
-        [P_HP_PEAK] = K(5.5), [P_LP_CUT] = K(8.2), [P_LP_PEAK] = K(4), [P_MG_RATE] = K(3.6), [P_E2_DEC] = 0,
-        [P_E2_REL] = K(0.8)}},
+    {.name = "STEREOLAB", .p = {
+        [P_V1WAVE] = W(2), [P_V1PW] = K(6.5), [P_V1SCALE] = W(2), [P_V2WAVE] = W(2), [P_V2PITCH] = 65,
+        [P_V2SCALE] = W(2), [P_TUNE] = 64, [P_MIX1] = K(8.5), [P_MIX2] = K(7.5), [P_FM_MG] = K(1), [P_HP_CUT] = K(3.8),
+        [P_HP_PEAK] = K(5.5), [P_LP_CUT] = K(8.2), [P_LP_PEAK] = K(4), [P_MG_WAVE] = K(5), [P_MG_RATE] = K(3.6),
+        [P_E2_DEC] = 0, [P_E2_SUS] = K(10), [P_E2_REL] = K(0.8), [P_VOLUME] = K(10), [P_ESP_CV] = K(6.5),
+        [P_ESP_LEVEL] = K(0.2), [P_ESP_LOW] = K(2), [P_ESP_HIGH] = K(4), [P_ESP_THR] = K(3)}},
     /* Portishead - "Sour Times" (1994): theremin-like triangle lead with delayed vibrato */
-    {.name = "SOUR TIMES", .p = {BASE, [P_V1WAVE] = W(0), [P_PORTA] = K(5.2), [P_FM_MG] = K(2.2), [P_LP_CUT] = K(6.8),
-        [P_LP_PEAK] = K(3.5), [P_MG_RATE] = K(3.2), [P_E1_DELAY] = K(2.5), [P_E1_ATK] = K(3.5), [P_E1_REL] = K(2),
-        [P_E2_ATK] = K(2), [P_E2_SUS] = K(9), [P_E2_REL] = K(4.5)},
+    {.name = "SOUR TIMES", .p = {
+        [P_V1WAVE] = W(0), [P_V1SCALE] = W(2), [P_PORTA] = K(5.2), [P_V2WAVE] = W(0), [P_V2PITCH] = 64,
+        [P_V2SCALE] = W(1), [P_TUNE] = 64, [P_MIX1] = K(10), [P_FM_MG] = K(2.2), [P_LP_CUT] = K(6.8),
+        [P_LP_PEAK] = K(3.5), [P_MG_WAVE] = K(5), [P_MG_RATE] = K(3.2), [P_E1_DELAY] = K(2.5), [P_E1_ATK] = K(3.5),
+        [P_E1_REL] = K(2), [P_E2_ATK] = K(2), [P_E2_DEC] = K(5), [P_E2_SUS] = K(9), [P_E2_REL] = K(4.5),
+        [P_VOLUME] = K(10), [P_ESP_CV] = K(6.5), [P_ESP_LEVEL] = K(0.2), [P_ESP_LOW] = K(2), [P_ESP_HIGH] = K(4),
+        [P_ESP_THR] = K(3)},
         .cable = {{MS_JACK_OUT(SRC_MG_TRI), MS_JACK_IN(DST_MVCA_IN)}, {MS_JACK_OUT(SRC_MVCA), MS_JACK_IN(DST_TOTAL)}}},
     /* The Prodigy - "Voodoo People" (1994): screaming rave acid lead */
-    {.name = "VOODOO PPL", .p = {BASE, [P_V1WAVE] = W(2), [P_V1PW] = K(6.5), [P_V2PITCH] = 67, [P_MIX1] = K(10),
-        [P_MIX2] = K(10), [P_PORTA] = K(2.8), [P_HP_CUT] = K(3), [P_HP_PEAK] = K(8), [P_LP_CUT] = K(5.2),
-        [P_LP_PEAK] = K(8.5), [P_LP_EG] = K(7.5), [P_E2_DEC] = K(2.8), [P_E2_SUS] = K(4), [P_E2_REL] = K(1.8)}},
+    {.name = "VOODOO PPL", .p = {
+        [P_V1WAVE] = W(2), [P_V1PW] = K(6.5), [P_V1SCALE] = W(2), [P_PORTA] = K(2.8), [P_V2WAVE] = W(0),
+        [P_V2PITCH] = 67, [P_V2SCALE] = W(1), [P_TUNE] = 64, [P_MIX1] = K(10), [P_MIX2] = K(10), [P_HP_CUT] = K(3),
+        [P_HP_PEAK] = K(8), [P_LP_CUT] = K(5.2), [P_LP_PEAK] = K(8.5), [P_LP_EG] = K(7.5), [P_MG_WAVE] = K(5),
+        [P_MG_RATE] = K(3), [P_E2_DEC] = K(2.8), [P_E2_SUS] = K(4), [P_E2_REL] = K(1.8), [P_VOLUME] = K(10),
+        [P_ESP_CV] = K(6.5), [P_ESP_LEVEL] = K(0.2), [P_ESP_LOW] = K(2), [P_ESP_HIGH] = K(4), [P_ESP_THR] = K(3)}},
     /* Air - "Sexy Boy" (1998): fuzzy detuned Moon Safari riff */
-    {.name = "SEXY BOY", .p = {BASE, [P_V1SCALE] = W(1), [P_V2PITCH] = 66, [P_MIX1] = K(10), [P_MIX2] = K(9),
-        [P_PORTA] = K(1.5), [P_HP_CUT] = K(2.2), [P_HP_PEAK] = K(7), [P_LP_CUT] = K(6.5), [P_LP_PEAK] = K(7.5),
-        [P_LP_EG] = K(4.5), [P_E2_DEC] = K(3.5), [P_E2_SUS] = K(6), [P_E2_REL] = K(2)}},
+    {.name = "SEXY BOY", .p = {
+        [P_V1WAVE] = W(1), [P_V1SCALE] = W(1), [P_PORTA] = K(1.5), [P_V2WAVE] = W(0), [P_V2PITCH] = 66,
+        [P_V2SCALE] = W(1), [P_TUNE] = 64, [P_MIX1] = K(10), [P_MIX2] = K(9), [P_HP_CUT] = K(2.2), [P_HP_PEAK] = K(7),
+        [P_LP_CUT] = K(6.5), [P_LP_PEAK] = K(7.5), [P_LP_EG] = K(4.5), [P_MG_WAVE] = K(5), [P_MG_RATE] = K(3),
+        [P_E2_DEC] = K(3.5), [P_E2_SUS] = K(6), [P_E2_REL] = K(2), [P_VOLUME] = K(10), [P_ESP_CV] = K(6.5),
+        [P_ESP_LEVEL] = K(0.2), [P_ESP_LOW] = K(2), [P_ESP_HIGH] = K(4), [P_ESP_THR] = K(3)}},
     /* Goldfrapp - "Strict Machine" (2003): driving electroclash sub-saw + pulse bass */
-    {.name = "STRICT MCH", .p = {BASE, [P_V1SCALE] = W(0), [P_V2WAVE] = W(2), [P_V2SCALE] = W(0), [P_V2PITCH] = 65,
-        [P_MIX1] = K(10), [P_MIX2] = K(9), [P_PORTA] = K(1.8), [P_HP_CUT] = K(2), [P_HP_PEAK] = K(7.5),
-        [P_LP_CUT] = K(5.8), [P_LP_PEAK] = K(8), [P_LP_EG] = K(6.5), [P_E2_DEC] = K(3), [P_E2_SUS] = K(7),
-        [P_E2_REL] = K(1.8)}},
+    {.name = "STRICT MCH", .p = {
+        [P_V1WAVE] = W(1), [P_V1SCALE] = W(0), [P_PORTA] = K(1.8), [P_V2WAVE] = W(2), [P_V2PITCH] = 65,
+        [P_V2SCALE] = W(0), [P_TUNE] = 64, [P_MIX1] = K(10), [P_MIX2] = K(9), [P_HP_CUT] = K(2), [P_HP_PEAK] = K(7.5),
+        [P_LP_CUT] = K(5.8), [P_LP_PEAK] = K(8), [P_LP_EG] = K(6.5), [P_MG_WAVE] = K(5), [P_MG_RATE] = K(3),
+        [P_E2_DEC] = K(3), [P_E2_SUS] = K(7), [P_E2_REL] = K(1.8), [P_VOLUME] = K(10), [P_ESP_CV] = K(6.5),
+        [P_ESP_LEVEL] = K(0.2), [P_ESP_LOW] = K(2), [P_ESP_HIGH] = K(4), [P_ESP_THR] = K(3)}},
+    /* The external signal processor as a fuzz: SIGNAL OUT into its input amplifier,
+     * and its BAND PASS OUT, not SIGNAL OUT, to the mixer (LINE OUT, the FM-1's). SIGNAL LEVEL is the drive: under
+     * about 5 it is clean, past it the amplifier clips. LOW CUT and HIGH CUT are its tone. Crunchy: one sawtooth at
+     * 16' through the high-pass with a lot of PEAK, the amplifier near the top (125: 9.8 on the screen) and the band
+     * pass wide open */
+    {.name = "ESP FUZZ", .p = {
+        [P_V1WAVE] = W(1), [P_V1SCALE] = W(1), [P_V2WAVE] = W(0), [P_V2PITCH] = 64, [P_V2SCALE] = W(1), [P_TUNE] = 64,
+        [P_MIX1] = K(10), [P_HP_CUT] = K(3.6), [P_HP_PEAK] = K(8.5), [P_LP_CUT] = K(10), [P_MG_WAVE] = K(5),
+        [P_MG_RATE] = K(3), [P_E2_DEC] = K(0.3), [P_E2_SUS] = K(10), [P_E2_REL] = 0, [P_VOLUME] = K(10),
+        [P_ESP_CV] = K(6.5), [P_ESP_LEVEL] = 125, [P_ESP_LOW] = 0, [P_ESP_HIGH] = K(10), [P_ESP_THR] = K(3)},
+        .cable = {{MS_JACK_OUT(SRC_SIGNAL), MS_JACK_IN(DST_ESP_IN)}, {MS_JACK_OUT(SRC_ESP_BPF), MS_JACK_IN(DST_LINE_OUT)}}},
 };
 static ms20_patch_t bank[NPRESET];
 static struct { uint8_t oct, preset; } set = {0, 1};
 
-/* Bank in flash (blob 0): format version followed by NPRESET patches. Format 3 = 26 presets, jack-pair cables;
- * format 4 = and the knobs' sixteenths (ms20_patch_t.f). Format 3 and the headerless bank before it still load, f 0:
- * every knob where it was saved. Format 5: VCO 2's PITCH a step of 20 cents, not the circuit's 21.07 (ms20.h): a bank
- * from before has each PITCH moved to where it sounds the same, to the nearest sixteenth (pitch_v5). */
-#define BANK_FORMAT 5u
-typedef struct { uint8_t p[MS_NPARAM], cable[MS_NCABLE][2]; char name[12]; } patch3_t;   /* a patch, format 3 and before */
-_Static_assert(sizeof(patch3_t) == 64u && __builtin_offsetof(ms20_patch_t, f) == sizeof(patch3_t), "f follows the old patch");
-static union {
-    struct { uint32_t format; ms20_patch_t bank[NPRESET]; } v4;
-    struct { uint32_t format; patch3_t bank[NPRESET]; } v3;
-    patch3_t v2[NPRESET];                       /* (before format 3: no header, cables as source and destination) */
-} store;
+/* Bank in flash (blob 0): the build's stamp, then NPRESET patches. Until 1.0 a bank is only good for the build that
+ * saved it: any other (a firmware installed since) finds another stamp and starts from FACTORY, the saves gone, and
+ * so do the settings (ms20_main). FLAT20_STAMP: tools/build.py, a hash of the firmware's sources */
+#ifndef FLAT20_STAMP
+#ifdef DINGHY_HOST
+#define FLAT20_STAMP 0u                         /* (the host build: tests write their own blob 0) */
+#else
+#error "FLAT20_STAMP: build with tools/build.py"
+#endif
+#endif
+static struct { uint32_t stamp; ms20_patch_t bank[NPRESET]; } store;
 _Static_assert(sizeof store <= SECTOR_MAX, "the bank fits its blob");
-/* a saved bank's slot that still holds an empty placeholder ("INIT nn", INIT's knobs, no cables) takes the factory
- * preset that has since been put there (FLAT ALEX went into 16 so); a slot anyone changed and saved stays as it is */
-static void bank_fill(void)
-{
-    static const uint8_t none[MS_NCABLE][2];
-    uint32_t i;
-    for (i = 1; i < NPRESET; i++)
-        if (!memcmp(bank[i].name, "INIT ", 5) && !memcmp(bank[i].p, FACTORY[0].p, sizeof bank[i].p) &&
-            !memcmp(bank[i].f, FACTORY[0].f, sizeof bank[i].f) &&
-            !memcmp(bank[i].cable, none, sizeof none) && memcmp(bank[i].name, FACTORY[i].name, sizeof bank[i].name))
-            memcpy(&bank[i], &FACTORY[i], sizeof bank[i]);
-}
-static void bank_old(const patch3_t *o)        /* a bank from before format 4: each knob where it was, f 0 */
-{
-    uint32_t i;
-    memset(bank, 0, sizeof bank);
-    for (i = 0; i < NPRESET; i++)
-        memcpy(&bank[i], &o[i], sizeof o[i]);
-}
-static void pitch_v5(void)                     /* PITCH in a bank from before format 5: the same pitch, in 1.25 cent sixteenths */
-{
-    uint32_t i;
-    for (i = 0; i < NPRESET; i++) {             /* (2.230 octaves / 2032 a sixteenth was 1.3169 cents: 669 / 635 of 1.25) */
-        int32_t q = (int32_t)ms20_knob(&bank[i], P_V2PITCH) - 64 * (int32_t)MS_FINE;
-        q = (q * 669 + (q < 0 ? -317 : 317)) / 635;
-        ms20_set_knob(&bank[i], P_V2PITCH, 64 * (int32_t)MS_FINE + q);
-    }
-}
 static int bank_load(void)
 {
-    uint32_t i, c, old = 1;                     /* old: a bank from before format 5 */
-    if (!blob_load(0, &store.v4, sizeof store.v4) && (store.v4.format == BANK_FORMAT || store.v4.format == 4u)) {
-        memcpy(bank, store.v4.bank, sizeof bank);
-        old = store.v4.format == 4u;
-    } else if (!blob_load(0, &store.v3, sizeof store.v3) && store.v3.format == 3u) {
-        bank_old(store.v3.bank);
-    } else if (!blob_load(0, store.v2, sizeof store.v2)) {
-        bank_old(store.v2);
-        for (i = 0; i < NPRESET; i++)
-            for (c = 0; c < MS_NCABLE; c++) {
-                uint32_t s0 = bank[i].cable[c][0], d0 = bank[i].cable[c][1];
-                int ok = s0 && s0 < MS_NSRC && d0 && d0 < MS_NDST;
-                bank[i].cable[c][0] = ok ? MS_JACK_OUT(s0) : 0u;
-                bank[i].cable[c][1] = ok ? MS_JACK_IN(d0) : 0u;
-            }
-    } else {
+    if (blob_load(0, &store, sizeof store) || store.stamp != (uint32_t)FLAT20_STAMP)
         return -1;
-    }
-    if (old) pitch_v5();
-    bank_fill();
+    memcpy(bank, store.bank, sizeof bank);
     return 0;
 }
 static void bank_save(void)
 {
-    store.v4.format = BANK_FORMAT;
-    memcpy(store.v4.bank, bank, sizeof bank);
-    blob_save(0, &store.v4, sizeof store.v4);
+    store.stamp = (uint32_t)FLAT20_STAMP;
+    memcpy(store.bank, bank, sizeof bank);
+    blob_save(0, &store, sizeof store);
 }
 
 static uint32_t eg_shown[2];                    /* the span EG1's and EG2's graphs show (eg_span); 0: start afresh */
@@ -748,6 +797,28 @@ static void jack_text(int32_t x, int32_t y, int32_t w, uint32_t j, uint32_t othe
     if (m) mark(m, (x + 9) * 16, (y + 4) * 16);
 }
 
+/* what the FM-1 plays, under the cables: LINE OUT * (the lead to the mixer) and what is in it. With no plug, its normal:
+ * SIGNAL OUT, dim; a cable in it, the jack at its other end in that cable's colour ("LOOSE": a plug to nothing, silence) */
+static void draw_line_out(int32_t y)
+{
+    const uint32_t lo = MS_JACK_IN(DST_LINE_OUT);
+    uint32_t c, from = 0, cab = MS_NCABLE;
+    int32_t x, q = (y + 4) * 16;
+    for (c = 0; c < MS_NCABLE; c++)
+        if (patch.cable[c][0] == lo || patch.cable[c][1] == lo) { cab = c; from = patch.cable[c][patch.cable[c][0] == lo]; }
+    hline(2, y - 3, 236, C_RULE);
+    x = cv_text(10, y, &FONT_LBL, "TO THE MIXER: LINE OUT *", C_INK2);
+    cv_seg((x + 5) * 16, q, (x + 17) * 16, q, 9, C_INK2);  /* an arrow back, from the source */
+    cv_seg((x + 5) * 16, q, (x + 10) * 16, q - 56, 9, C_INK2);
+    cv_seg((x + 5) * 16, q, (x + 10) * 16, q + 56, 9, C_INK2);
+    if (cab == MS_NCABLE) {
+        x = cv_text(x + 22, y, &FONT_LBL, "SIGNAL OUT", C_INK);
+        cv_text(x + 4, y, &FONT_LBL, "(NORMAL)", C_INK2);
+    } else {
+        cv_text(x + 22, y, &FONT_LBL, from ? jack_name(from) : "LOOSE", CABLE_C[cab]);
+    }
+}
+
 static void draw_patch(uint32_t sel, int32_t y0, uint32_t h)   /* the patch panel: eight cables, the chosen one lit */
 {
     uint32_t c;
@@ -757,9 +828,9 @@ static void draw_patch(uint32_t sel, int32_t y0, uint32_t h)   /* the patch pane
     cv_text(236 - text_w(&FONT_LBL, "K1 CABLE  K2 K3 ENDS  K4 PULL"), 10, &FONT_LBL, "K1 CABLE  K2 K3 ENDS  K4 PULL", C_INK2);
     for (c = 0; c < MS_NCABLE; c++) {
         uint32_t a = patch.cable[c][0], b = patch.cable[c][1];
-        int32_t y = 27 + (int32_t)c * 23, q = (y + 11) * 16 + 8;
+        int32_t y = 26 + (int32_t)c * 22, q = (y + 10) * 16 + 8;
         uint16_t col = a || b ? C_INK : C_INK2;
-        if (c == sel) cv_rect(2, y, 236, 22, C_SEL);
+        if (c == sel) cv_rect(2, y, 236, 21, C_SEL);
         text_c(10, y + 7, &FONT_LBL, (const char[]){(char)('1' + c), 0}, C_INK2);
         if (a || b) cv_seg(18 * 16, q, 26 * 16, q, 48, CABLE_C[c]);   /* the cable's colour, as on the Mac panel */
         else cv_seg(18 * 16, q, 26 * 16, q, 10, C_RULE);
@@ -769,6 +840,7 @@ static void draw_patch(uint32_t sel, int32_t y0, uint32_t h)   /* the patch pane
         cv_seg(139 * 16, q, 134 * 16, q + 56, 9, C_INK2);
         jack_text(144, y + 7, 92, b, a, col);
     }
+    draw_line_out(204);
     cv_oy = 0;
     cv_blit(0, (uint32_t)y0);
 }
@@ -1287,17 +1359,21 @@ static void turn(uint32_t pi, int32_t e, int fine)   /* a knob: e detents; fine 
 }
 
 /* ---- the panel link (ms20_link.h): the patch to a computer, one way. STATE when something changes (at most every
- * 30 ms while a knob turns) and every second; LIVE (the key, the wheel, the switch, the lamps) when it changes, at most
- * every 33 ms, and every second. A message the USB cannot take now is tried again on the next pass. */
-static void link_service(uint32_t now)
+ * 30 ms while a knob turns) and every second; LIVE (the key, the wheel, the switch, the lamps) and VIEW (the page, the
+ * chosen cable, SEL) when they change, at most every 33 ms, and every second. A message the USB cannot take now is
+ * tried again on the next pass. */
+static void link_service(uint32_t now, uint32_t page, uint32_t sel, uint32_t fine)
 {
     static ms20_patch_t sent;
     static link_meta_t sent_m;
     static link_live_t sent_l;
-    static uint32_t t_state, t_live, beat_state, beat_live, primed;
+    static link_view_t sent_v;
+    static uint32_t t_state, t_live, t_view, beat_state, beat_live, beat_view, primed_v;
+    static uint32_t primed;
     uint8_t b[LINK_MAX];
     link_meta_t m;
     link_live_t l;
+    link_view_t v;
     m.preset = set.preset;
     m.flags = (uint8_t)((hold_on ? 1u : 0u) | (edited ? 2u : 0u) | LINK_TAKES_CABLES);
     m.octave = (uint8_t)((int8_t)set.oct + 3);
@@ -1323,6 +1399,18 @@ static void link_service(uint32_t now)
         }
     } else if (now - beat_live >= 1000u && !sysex_send(b, link_live(b, &l))) {
         beat_live = now;
+    }
+    v.page = (uint8_t)page;
+    v.cable = (uint8_t)sel;
+    v.flags = (uint8_t)(fine ? 1u : 0u);
+    if (!primed_v || memcmp(&sent_v, &v, sizeof v)) {
+        if ((!primed_v || now - t_view >= 33u) && !sysex_send(b, link_view(b, &v))) {
+            sent_v = v;
+            t_view = beat_view = now;
+            primed_v = 1;
+        }
+    } else if (now - beat_view >= 1000u && !sysex_send(b, link_view(b, &v))) {
+        beat_view = now;
     }
 }
 
@@ -1380,8 +1468,10 @@ static void app_main(void)
     uint8_t key_note[27] = {0};
     if (settings_load(&set, sizeof set) || (int8_t)set.oct < -3 || (int8_t)set.oct > 3 || set.preset >= NPRESET)
         set.oct = 0, set.preset = 1;
-    if (bank_load())
+    if (bank_load()) {                          /* a new firmware (or none saved): the factory presets, settings as at a first start */
         memcpy(bank, FACTORY, sizeof bank);
+        set.oct = 0, set.preset = 1;
+    }
     load_preset(set.preset);
     draw_splash();                              /* (it stays until the main loop's first draw: see `splash` below) */
     t_boot = fm1_ms;                            /* (after the saved settings: their preset is not a change) */
@@ -1505,7 +1595,7 @@ static void app_main(void)
         fm1_led_key(BTN_SAVE, edited);
         fm1_led_key(BTN_SEL, (int)fine);
 
-        link_service(fm1_ms);
+        link_service(fm1_ms, page, sel, fine);
         syn.scope_src[1] = page == PG_PATCH ? 0u : SCOPE[page].src[1];
         syn.scope_src[0] = page == PG_PATCH ? 0u : SCOPE[page].src[0];
         syn.scope_trig = (uint8_t)scope_trig(page);

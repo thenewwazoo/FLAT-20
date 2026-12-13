@@ -19,7 +19,8 @@ run() { echo "== $1"; shift; "$@" || fail=1; }
 
 ${CC:-cc} -O2 -Wall -Ifirmware/src -o "$OUT/ms20_test" tests/ms20_test.c -lm
 run "the engine against the MS-20's circuit (pitch in Hz / V, triggers, filters, envelopes, the patch panel)" "$OUT/ms20_test"
-run "the panel link: what the FM-1 tells a computer (STATE, LIVE, rates, echo safety)" ${PYTHON:-python3} tests/link_test.py
+run "the panel link: what the FM-1 tells a computer (STATE, LIVE, VIEW, rates, echo safety)" ${PYTHON:-python3} tests/link_test.py
+run "tools/fm1_record.py: a session replayed from the link alone shows the screen it showed" ${PYTHON:-python3} tests/record_test.py
 run "tools/fm1_patch.py: what it writes, through the firmware, comes back as asked" ${PYTHON:-python3} tests/patch_tool_test.py
 run "the panel app's lists of knobs and jacks match ms20.h (mac/Sources/FlatLink/Generated.swift)" ${PYTHON:-python3} tools/gen_link_swift.py --check
 if [ "$(uname -s)" = Darwin ] && command -v swift >/dev/null 2>&1; then   # (SwiftUI, AppKit, CoreMIDI: macOS only)
@@ -33,7 +34,8 @@ $CC -o "$OUT/ota_test" tests/ota_test.c
 run "M-UPGRADE entry (FM-1)" "$OUT/ota_test" build/flat20.fwsc
 head -c 60000 build/flat20.bin > "$OUT/old_app.bin"
 python3 tools/fm1pkg_make.py "$OUT/old_app.bin" build/loader/ota.bin "$OUT/old.fwsc" >/dev/null
-$CC -o "$OUT/ldr_screen_test" tests/ldr_screen_test.c
+LDR_NAME=$(sed -n 's/^SCREEN_NAME = "\(.*\)".*/\1/p' tools/build.py)   # (the name the build gives it: every letter in the font)
+$CC -DLDR_NAME="\"$LDR_NAME\"" -o "$OUT/ldr_screen_test" tests/ldr_screen_test.c
 run "update loader's screen (from Skiff): UPDATE MODE, WRITING and its bar, UPDATE FAILED" "$OUT/ldr_screen_test" "$OUT"
 $CC -o "$OUT/ldr_test" tests/ldr_test.c
 run "update loader (FM-1): other app -> this build" "$OUT/ldr_test" "$OUT/old.fwsc" build/flat20.fwsc

@@ -48,10 +48,12 @@ enum {
     SRC_WHITE, SRC_PINK, SRC_WHEEL, SRC_BUTTON, SRC_SIGNAL, SRC_PHONES, SRC_ESP_AMP, SRC_ESP_BPF, SRC_ESP_FV,
     SRC_ESP_ENV, SRC_ESP_TRIG, SRC_VCO1, SRC_VCO2, MS_NSRC
 };
-/* Patch panel inputs. Plugging into an input breaks its internal normal regardless of the other end. */
+/* Patch panel inputs. Plugging into an input breaks its internal normal regardless of the other end. LINE OUT is the
+ * FM-1's (placed last): the lead from the synth to the mixer, which is what the FM-1 plays (USB and its jack). Normalled
+ * to SIGNAL OUT, as an MS-20 is wired up; a plug in it takes whatever it carries to the mixer instead (ESP OUT, say). */
 enum {
     DST_NONE, DST_TOTAL, DST_FREQ, DST_VCO_CV, DST_VCO2_CV, DST_EXT_IN, DST_HP_CUT, DST_LP_CUT, DST_GAIN, DST_TRIG,
-    DST_EG1_TRIG, DST_SH_IN, DST_SH_CLOCK, DST_MVCA_IN, DST_MVCA_CTL, DST_ESP_IN, MS_NDST
+    DST_EG1_TRIG, DST_SH_IN, DST_SH_CLOCK, DST_MVCA_IN, DST_MVCA_CTL, DST_ESP_IN, DST_LINE_OUT, MS_NDST
 };
 
 /* Unified jack numbering (cables can connect any two jacks): 0 = unconnected, 1..NSRC-1 = outputs, then inputs. */
@@ -97,13 +99,13 @@ typedef struct {
     float cv, sv[MS_NSRC];                          /* the keyboard's voltage after PORTAMENTO; the outputs' volts, last sample */
     float jv[MS_NDST];                              /* each plugged input's volts: what its cable's jacks settle at, last sample */
     float e1, e2, e1_t, e2_t;                       /* EG1 0..1; EG2 in volts; EG1's delay and EG2's hold (samples left) */
-    uint8_t e1_st, e2_st, gate1, gate2, key2, mg_up, esp_gate, esp_pos, ok, lamp;
+    uint8_t e1_st, e2_st, gate1, gate2, key2, mg_up, esp_gate, esp_pos, esp_pk, ok, lamp;   /* esp_pk: PEAK (TR5) on */
     float mg, sh, pk, wheel, mvca;
     ms20_k35_t hp, lp;
-    float hp_dc, lp_dc, vca_i, vca_c, vca_u, out_lp, out_dc;
+    float hp_dc, lp_dc, vca_i, vca_c, vca_u, out_lp, out_dc, line_dc;   /* out_dc: C33's charge; line_dc: LINE OUT's coupling capacitor */
     float fm_x, fm_y, hp_t, lp_t;                   /* kept between samples: the FM's exponential, the filters' tan(pi f / fs) */
     float sm[MS_NPARAM];                            /* the knobs, smoothed (0..1) */
-    float esp_c, esp_h1, esp_h2, esp_l[4], esp_env, esp_f1, esp_f2, esp_t, esp_pk;   /* esp_pk: the PEAK lamp's samples left */
+    float esp_v1, esp_c, esp_h1, esp_h2, esp_l[4], esp_env, esp_f1, esp_f2, esp_t, esp_b;  /* esp_v1: the first amplifier's output; esp_t: the F-V pulse (samples left); esp_b: last sample's band-passed signal */
     float dec[64];                                  /* the decimator's history (two copies of 32) */
     uint32_t dec_i;
     /* the screen's scope: two signals, every scope_div-th sample at 88.2 kHz, in millivolts. scope_src[] (the main
@@ -134,6 +136,17 @@ static inline float ms_exp2(float x)                /* 2^x, relative error below
     s.u = (uint32_t)(i + 127) << 23;
     return s.f * (1.f + f * (0.69314718f + f * (0.24022651f + f * (0.05550411f + f * (0.00961813f
                  + f * (0.00133336f + f * (0.00015404f + f * 0.00001525f)))))));
+}
+
+static inline float ms_log2(float x)                /* x > 0: log2 x, absolute error below 2e-5 */
+{
+    union { float f; uint32_t u; } s;
+    float e, t;
+    s.f = x;
+    e = (float)((int32_t)(s.u >> 23 & 255u) - 127);
+    s.u = (s.u & 0x007fffffu) | 0x3f800000u;      /* the mantissa, 1 .. 2 */
+    t = s.f - 1.f;
+    return e + t * (1.44188f + t * (-0.7088652f + t * (0.4152456f + t * (-0.1935165f + t * 0.04526829f))));
 }
 
 static inline float ms_tan(float x)                 /* 0 <= x < 1.4: Pade (5, 4), error below 1e-4 */
@@ -193,6 +206,13 @@ static inline float ms20_peak(float v)
 #define MS20_CUT_SPAN 5.266f                        /* CUTOFF's octaves either side of 500 Hz (see the cutoffs, below) */
 #endif
 #define MS20_CUT_OCTV (MS20_CUT_SPAN * 0.31333f)    /* a volt through 100 k against CUTOFF's 15 V through 470 k */
+/* The ESP's F-V pulse, in samples. C2 (12000 p) charges through R16 220 k and R23 22 k (from IC2 pin 14's pull-ups,
+ * R27 + R32) until it reaches IC2 pin 9, which R17 2.2 M, R24 100 k and VR2 100 k B + R25 100 k (to IC2 pin 13, held low)
+ * set: 0.19 ms with VR2 at 0, 0.31 ms at 100 k. VR2 is a factory trimmer, and the service manual's adjustment
+ * procedure has no step for it. INFERRED: set so that at CV ADJUST 10 the converter gives the keyboard's own volts for
+ * the same pitch at 8' (1 V for 130.81 Hz), the target the trimmer's range brackets (VR2 about 60 k). Two pulses a cycle,
+ * 15 V each, through R36 / VR4 / R38 (11 k of 11.47 k): 2 * 15 * width * 11 / 11.47 = 1 / 130.81 V a hertz: 0.266 ms */
+#define MS20_FV_W ((11.47f / 11.f) / (2.f * 15.f * 130.81f) * MS_FS)
 #define K35_NVT 0.04529f                            /* 1S1555 as a 1N4148: n 1.752, at 300 K */
 #define K35_A 7.8837e-4f                            /* Rg / Rf * nVT:  4.7 k / 270 k */
 #define K35_B 1.1844e-5f                            /* Is * Rg:        2.52 nA * 4.7 k */
@@ -317,24 +337,44 @@ static const float MS_ROUT[MS_NSRC] = {             /* ohms */
     [SRC_SH] = 1000.f,                              /* R7 */
     [SRC_MVCA] = 470.f,                             /* R23 */
     [SRC_WHITE] = 1000.f, [SRC_PINK] = 1000.f,      /* R37, R30 */
-    [SRC_WHEEL] = 2500.f,                           /* the wheel's 10 k pot, at its middle */
+    [SRC_WHEEL] = 1.f,                              /* (ms20_rout: with the wheel's position) */
     [SRC_BUTTON] = 0.f,                             /* (a contact: see ms20_nets) */
-    [SRC_SIGNAL] = 2000.f,                          /* R119 1 k into VOLUME, 10 k A */
+    [SRC_SIGNAL] = 655.f,                           /* (ms20_rout: with VOLUME; R119 1 k, VOLUME 10 k B, the phones' 2.35 k) */
     [SRC_PHONES] = 220.f,                           /* R43, R46 */
     [SRC_ESP_AMP] = 2400.f,                         /* R47 22 k, R46 2.7 k */
     [SRC_ESP_BPF] = 2130.f,                         /* R39 10 k, R40 2.7 k */
-    [SRC_ESP_FV] = 1500.f,                          /* R36 470, CV ADJUST 10 k A, R38 1 k */
+    [SRC_ESP_FV] = 451.f,                           /* (ms20_rout: with CV ADJUST; R36 470, VR4 10 k A, R38 1 k) */
     [SRC_ESP_ENV] = 1350.f,                         /* R11, R35 2.7 k */
     [SRC_ESP_TRIG] = 1660.f,                        /* R9 4.3 k, R34 2.7 k */
     [SRC_VCO1] = 1000.f, [SRC_VCO2] = 1000.f,       /* (not on an MS-20: taken as 1 k) */
 };
+/* The output stage (KLM-127, KLM-128): IC11's output through C33 1 uF and R119 1 k to the top of VOLUME, 10 k B (the
+ * parts list's 24 mm 10KB, with the power switch: every other pot there is another knob's). Its wiper is SIGNAL OUT
+ * (J35) and the headphone amplifier's input: R42 and R47, 4.7 k each, into IC5's two inverting halves, a load of
+ * 2.35 k to ground that is always there. At v (0 .. 1) of the track: 1 k + (1 - v) 10 k above the wiper, v 10 k and the
+ * 2.35 k below it */
+#define MS_PH_R (4.7e3f * 0.5f)
+static inline float ms20_vol_rs(float v) { return 1e3f + (1.f - v) * 10e3f; }
+static inline float ms20_vol_rp(float v) { float r = v * 10e3f; return r * MS_PH_R / (r + MS_PH_R); }
+/* LINE OUT: a mixer's line input, taken as 10 k, normalled to SIGNAL OUT (a lead in SIGNAL OUT: ms20_nets joins them
+ * when nothing is in LINE OUT), so it loads VOLUME's wiper as a lead would. Its channel's gain (the FM-1's, no part of
+ * the MS-20): VOLUME at 10 gives 10 / 11 of IC11's output at the FM-1's output, as FLAT-20 has always played it */
+/* The ESP's first amplifier (IC7, pins 1-3): SIGNAL LEVEL (VR7, 1 M B) has one end on the input (after R51 2.2 k), the
+ * other on the output (through C16), and its wiper on the inverting input; R53 1 M and C17 100 p also from the output
+ * to it. Turning it up moves resistance from the input's side to the feedback's: at k (0 .. 1) the input sees
+ * R51 + (1 - k) 1 M to the virtual ground, the feedback is k 1 M || R53. Gain 0 at 0, 0.66 at 5, 2.2 at 8, 227 at 10. */
+static inline float ms20_esp_rin(float k) { return 2200.f + (1.f - k) * 1e6f; }
+static inline float ms20_esp_rf(float k) { return k * 1e6f / (k + 1.f); }
+#define MS_LINE_R 10e3f
+#define MS_LINE_RL10 (1.f / (1.f / 10e3f + 1.f / MS_PH_R + 1.f / MS_LINE_R))   /* below the wiper at 10, with the lead */
+#define MS_LINE_GAIN ((10.f / 11.f) * (1e3f + MS_LINE_RL10) / MS_LINE_RL10)
 static const float MS_TERM[MS_NDST][2] = {          /* volts, ohms */
     [DST_TOTAL] = {0.f, 100e3f},                    /* R72 */
-    [DST_FREQ] = {0.f, 100e3f},                     /* EG1 / EXT, 100 k A */
+    [DST_FREQ] = {0.f, 100e3f},                     /* EG1 / EXT, 100 k A (ms20_rterm: with its knob) */
     [DST_VCO_CV] = {0.27f, 393e3f},                 /* the SCALE ladder (~400 k) to IC3's virtual ground; R207 22 M to +15 V */
     [DST_VCO2_CV] = {0.27f, 393e3f},                /* (VCO 2's ladder, the same; R205 / R206) */
     [DST_EXT_IN] = {0.f, 50e3f},                    /* R90 100 k, R75 100 k to IC8's virtual ground */
-    [DST_HP_CUT] = {0.f, 100e3f}, [DST_LP_CUT] = {0.f, 100e3f},   /* EG2 / EXT, 100 k A */
+    [DST_HP_CUT] = {0.f, 100e3f}, [DST_LP_CUT] = {0.f, 100e3f},   /* EG2 / EXT, 100 k A (ms20_rterm: with its knob) */
     [DST_GAIN] = {0.f, 1e6f},                       /* R122 */
     [DST_TRIG] = {15.f, 220e3f},                    /* R193, up */
     [DST_EG1_TRIG] = {15.f, 220e3f},                /* R158, up */
@@ -342,23 +382,63 @@ static const float MS_TERM[MS_NDST][2] = {          /* volts, ohms */
     [DST_SH_CLOCK] = {4.69f, 68.75e3f},             /* R38 220 k up, R13 100 k down */
     [DST_MVCA_IN] = {0.f, 100e3f},                  /* R17 to IC3's virtual ground */
     [DST_MVCA_CTL] = {0.f, 110e3f},                 /* R22 10 k, R25 100 k */
-    [DST_ESP_IN] = {0.f, 1e6f},                     /* R51 2.2 k, SIGNAL LEVEL 1 M */
+    [DST_ESP_IN] = {0.f, 1.0022e6f},                /* R51 2.2 k and SIGNAL LEVEL at 0 (ms20_rterm: with its knob) */
+    [DST_LINE_OUT] = {0.f, MS_LINE_R},              /* (not on an MS-20: a mixer's line input) */
 };
+
+static inline float ms20_knob01(const ms20_patch_t *pt, uint32_t k) { return (float)ms20_knob(pt, k) * (1.f / (float)MS_KNOB_MAX); }
+/* An output's resistance where a knob or the wheel sets it (MS_ROUT has the rest). SIGNAL OUT: see MS_PH_R.
+ * F-V CV OUT: R36 470 from IC3 to CV ADJUST's top, VR4 10 k A, R38 1 k under it; the wiper sees both sides: 451 ohms
+ * at 10, 913 at 0, 2.9 k between. WHEEL: a 10 k B pot from +15 V to -15 V with its middle tap on ground (the
+ * KLM-128's CONTROL WHEEL); the wiper is on one half, u = |V| / 15 of the way from the tap: 5 k u (1 - u), so 0 at
+ * rest (the tap itself: taken as a contact, 1 ohm, as the momentary switch is) and 1.11 k at +-5 V */
+static float ms20_rout(uint32_t i, const ms20_patch_t *pt, float wheel_v)
+{
+    if (i == SRC_ESP_FV) {
+        float x = 10e3f * ms_taper(ms20_knob01(pt, P_ESP_CV));
+        return (470.f + 10e3f - x) * (1e3f + x) * (1.f / 11470.f);
+    }
+    if (i == SRC_WHEEL) {
+        float u = (wheel_v < 0.f ? -wheel_v : wheel_v) * (1.f / 15.f), r = 5e3f * u * (1.f - u);
+        return r > 1.f ? r : 1.f;
+    }
+    if (i == SRC_SIGNAL) {                          /* VOLUME's wiper: what is above it || what is below (0 at 0: 1 ohm) */
+        float v = ms20_knob01(pt, P_VOLUME), a = ms20_vol_rs(v), b = ms20_vol_rp(v), r = a * b / (a + b);
+        return r > 1.f ? r : 1.f;
+    }
+    return MS_ROUT[i];
+}
+/* An input's resistance to its bias where a knob sets it (MS_TERM has the rest). ESP SIGNAL IN: ms20_esp_rin. FREQ
+ * and the filters' CUTOFF FREQ inputs: the jack is the top of a 100 k A pot (EG1 / EXT, EG2 / EXT) whose wiper is
+ * loaded as ms_amount has it (100 k; 108.1 k): at a of the track, 100 k ((1 - a) + a L / (a + L)), 100 k at 0 down to
+ * 50 k (FREQ) or 52 k (the filters) at 10 */
+static float ms20_rterm(uint32_t d, const ms20_patch_t *pt)
+{
+    float a, l;
+    if (d == DST_ESP_IN) return ms20_esp_rin(ms20_knob01(pt, P_ESP_LEVEL));
+    if (d == DST_FREQ) a = ms_taper(ms20_knob01(pt, P_FM_EG)), l = 1.f;
+    else if (d == DST_HP_CUT) a = ms_taper(ms20_knob01(pt, P_HP_EG)), l = 1.081f;
+    else if (d == DST_LP_CUT) a = ms_taper(ms20_knob01(pt, P_LP_EG)), l = 1.081f;
+    else return MS_TERM[d][1];
+    return 100e3f * ((1.f - a) + a * l / (a + l));
+}
 
 /* the jacks joined, as the render uses them: for each set with an input on it, its constant part and its outputs' shares */
 typedef struct {
     uint8_t plug[MS_NDST];                          /* a plug is in this input */
     uint8_t net[MS_NDST];                           /* which set it is in */
-    uint8_t nnet, nout[MS_NCABLE * 2], out[MS_NCABLE * 2][MS_NCABLE * 2];
-    float c[MS_NCABLE * 2], w[MS_NCABLE * 2][MS_NCABLE * 2];
+    uint8_t onet[MS_NSRC];                          /* which set an output is in (255: none) */
+    uint8_t nnet, nout[MS_NCABLE * 2 + 1], out[MS_NCABLE * 2 + 1][MS_NCABLE * 2];
+    float c[MS_NCABLE * 2 + 1], w[MS_NCABLE * 2 + 1][MS_NCABLE * 2];
 } ms20_nets_t;
 
-static void ms20_nets(ms20_nets_t *nt, const ms20_patch_t *pt, uint32_t btn)
+static void ms20_nets(ms20_nets_t *nt, const ms20_patch_t *pt, uint32_t btn, float wheel_v)
 {
     uint8_t root[MS_NJACK], used[MS_NJACK], id[MS_NJACK];
     uint32_t i, j;
     for (i = 0; i < MS_NJACK; i++) { root[i] = (uint8_t)i; used[i] = 0; id[i] = 255; }
     for (i = 0; i < MS_NDST; i++) nt->plug[i] = 0;
+    for (i = 0; i < MS_NSRC; i++) nt->onet[i] = 255;
     nt->nnet = 0;
     for (i = 0; i < MS_NCABLE; i++) {               /* union the cables' ends */
         uint32_t a = pt->cable[i][0], b = pt->cable[i][1];
@@ -371,13 +451,21 @@ static void ms20_nets(ms20_nets_t *nt, const ms20_patch_t *pt, uint32_t btn)
             if (a != b) root[b] = (uint8_t)a;
         }
     }
+    {                                               /* LINE OUT's normal: nothing in it, the mixer's lead is in SIGNAL OUT */
+        uint32_t a = MS_JACK_OUT(SRC_SIGNAL), b = MS_JACK_IN(DST_LINE_OUT);
+        if (!used[b]) {
+            used[a] = used[b] = 1;
+            while (root[a] != a) a = root[a];
+            root[b] = (uint8_t)a;
+        }
+    }
     for (i = 1; i < MS_NJACK; i++) {                /* each set: its conductances and the voltages behind them */
         uint32_t r = i, k;
         float g;
         if (!used[i]) continue;
         while (root[r] != r) r = root[r];
         if (id[r] == 255) {
-            if (nt->nnet >= MS_NCABLE * 2) continue;
+            if (nt->nnet >= MS_NCABLE * 2 + 1u) continue;
             id[r] = nt->nnet++;
             nt->nout[id[r]] = 0;
             nt->c[id[r]] = 0.f;
@@ -388,7 +476,8 @@ static void ms20_nets(ms20_nets_t *nt, const ms20_patch_t *pt, uint32_t btn)
             if (i == SRC_BUTTON) {                  /* the momentary switch: a contact to ground, or nothing */
                 if (btn) nt->w[k][0] += 1.f;           /* (1 ohm to 0 V: c gains nothing) */
             } else if (nt->nout[k] < MS_NCABLE * 2 - 1u) {
-                g = 1.f / MS_ROUT[i];
+                nt->onet[i] = (uint8_t)k;
+                g = 1.f / ms20_rout(i, pt, wheel_v);
                 nt->out[k][1u + nt->nout[k]] = (uint8_t)i;
                 nt->w[k][1u + nt->nout[k]] = g;
                 nt->nout[k]++;
@@ -396,7 +485,7 @@ static void ms20_nets(ms20_nets_t *nt, const ms20_patch_t *pt, uint32_t btn)
             }
         } else {                                    /* an input: its pull-up or pull-down */
             uint32_t d = i - (MS_NSRC - 1u);
-            g = 1.f / MS_TERM[d][1];
+            g = 1.f / ms20_rterm(d, pt);
             nt->c[k] += MS_TERM[d][0] * g;
             nt->w[k][0] += g;
             nt->plug[d] = 1;
@@ -415,7 +504,6 @@ static void ms20_nets(ms20_nets_t *nt, const ms20_patch_t *pt, uint32_t btn)
 /* a trigger input: on while its voltage is under 2.2 V (D31 / R187 100 k / R186 33 k into Q22's base) */
 #define MS_TRIG(d, normal) (nets.plug[d] ? s->jv[d] < 2.2f : (normal))
 
-/* n mono samples at 44.1 kHz into out: SIGNAL OUT's volts / MS_VFS */
 /* What a VCO does with no control voltage. R203 220 k / R201 1 k off +15 V into R202 10 M (VCO 2: R205, R204, R206)
  * put 6.79 nA into the integrator whatever the keyboard says. The adjustment procedure (7-2) trims each VCO at 8' with
  * two screws: the high one sets the gain (VR1, VR6: the exponential pair's bias), the low one is the TL081's offset null
@@ -430,19 +518,20 @@ static inline float ms20_voff(uint32_t n, uint32_t n8)
     return r * i0 - d * (1.f + r * 1e-7f);
 }
 
+/* n mono samples at 44.1 kHz into out: what reaches the mixer, LINE OUT (SIGNAL OUT unless a plug is in it), / MS_VFS */
 static void ms20_render(ms20_t *s, const ms20_patch_t *pt, const ms20_ctl_t *ctl, float *out, uint32_t n)
 {
     /* the half-band decimator: 23 taps (Kaiser 7), -0.3 dB at 16 kHz, -50 dB from 30 kHz (what folds below 14 kHz) */
     static const float HB[6] = {0.3098484f, -0.0830214f, 0.0314702f, -0.0105175f, 0.0024218f, -0.0001716f};
     ms20_nets_t nets;
     float *sm = s->sm;
-    float kbd, porta, r_e1a, r_e1r, r_e2a, r_e2d, r_e2r, e1_delay, e2_hold, sus, mg_su, mg_sd, be_hp, be_lp, pw_v, vol;
+    float kbd, porta, r_e1a, r_e1r, r_e2a, r_e2d, r_e2r, e1_delay, e2_hold, sus, mg_su, mg_sd, be_hp, be_lp, pw_v, vol, vol_k;
     float c1, c2, e2f, hp_base, lp_base, a_fm_mg, a_fm_eg, a_hp_mg, a_hp_eg, a_lp_mg, a_lp_eg, lv1, lv2, rs1, rs2, sc = 0.f, sc2 = 0.f, voff1, voff2;
-    float esp_g, esp_klo, esp_khi, esp_kfv, esp_thr, esp_adj, wheel_v = (float)ctl->wheel * (5.f / 127.f);
+    float esp_g, esp_k17, esp_klo, esp_khi, esp_kfv, esp_thr, esp_adj, wheel_v = (float)ctl->wheel * (5.f / 127.f);
     uint32_t i, w1 = pt->p[P_V1WAVE] >> 5, w2 = pt->p[P_V2WAVE] >> 5, pw, esp_on, kgate = ctl->gate, btn = ctl->button;
     uint32_t ph1 = s->ph1, ph2 = s->ph2;
 
-    ms20_nets(&nets, pt, btn);
+    ms20_nets(&nets, pt, btn, wheel_v);
     kbd = (float)n * (1.f / 900.f);                 /* the knobs glide to their places in some 20 ms (a detent is a step otherwise) */
     if (kbd > 1.f)
         kbd = 1.f;
@@ -493,7 +582,11 @@ static void ms20_render(ms20_t *s, const ms20_patch_t *pt, const ms20_ctl_t *ctl
      * 3.49 V of the sawtooth's 3.75. Half the cycle down to a sliver of 3.5 % */
     pw_v = 0.5f + sm[P_V1PW] * (3.49f / 7.5f);
     pw = (uint32_t)(pw_v * 4294967040.f);
-    vol = ms_taper(sm[P_VOLUME]) * (10.f / 11.f);   /* R119 1 k into VOLUME (10 k A) */
+    {                                               /* VOLUME (MS_PH_R): C33's far side to the open wiper; C33 through R119 and the track above */
+        float a = ms20_vol_rs(sm[P_VOLUME]), b = ms20_vol_rp(sm[P_VOLUME]);
+        vol = b / (a + b);
+        vol_k = 1.f / (a * 1e-6f * MS_FS);
+    }
 
     /* A VCO's frequency is its control voltage through the SCALE resistors (100 k x 8, 0.1 %: 800 k .. 100 k) as a
      * current into C2 6200 p (VCO 1) or C11 3000 p (VCO 2): 130.81 Hz a volt at 8' on VCO 1. c1, c2: phase steps a volt.
@@ -527,12 +620,17 @@ static void ms20_render(ms20_t *s, const ms20_patch_t *pt, const ms20_ctl_t *ctl
     lv1 = ms_level(sm[P_MIX1], rs1);
     lv2 = ms_level(sm[P_MIX2], rs2);
 
-    /* The external signal processor (KLM-129). SIGNAL LEVEL: VR7 1 M B with R53 1 M across it, over R51 2.2 k, then
-     * 22 times: far more than a line needs (it is for a microphone). LOW CUT 47 Hz .. 2.4 kHz (2 poles, 0.033 uF),
+    /* The external signal processor (KLM-129). The first amplifier (ms20_esp_rin, _rf: SIGNAL LEVEL) and C17 across its
+     * feedback (3.2 kHz at 10, higher below), then C15 / C16, then x22 (R50 10 k, R49 220 k), each clipping at its
+     * rails. LOW CUT 47 Hz .. 2.4 kHz (2 poles, 0.033 uF),
      * HIGH CUT 104 Hz .. 5.3 kHz (4 poles, 0.015 uF), both 2 k + 100 k "C" (reverse audio) pots; the frequency-to-
      * voltage converter's smoothing (0.056 uF, 10 k + the same pot) follows LOW CUT. */
     esp_on = nets.plug[DST_ESP_IN];
-    esp_g = sm[P_ESP_LEVEL] / (1.f + sm[P_ESP_LEVEL]) * 454.5f * 22.f;
+    {
+        float rf = ms20_esp_rf(sm[P_ESP_LEVEL]);
+        esp_g = rf / ms20_esp_rin(sm[P_ESP_LEVEL]);
+        esp_k17 = 1.f / (1.f + rf * 100e-12f * MS_FS);
+    }
     {
         float rl = 2e3f + 100e3f * ms_taper(1.f - sm[P_ESP_LOW]), rh = 2e3f + 100e3f * ms_taper(1.f - sm[P_ESP_HIGH]);
         esp_klo = 1.f / (1.f + rl * 0.033e-6f * MS_FS);
@@ -540,7 +638,7 @@ static void ms20_render(ms20_t *s, const ms20_patch_t *pt, const ms20_ctl_t *ctl
         esp_kfv = 1.f / (1.f + (rl + 8e3f) * 0.056e-6f * MS_FS);
     }
     esp_thr = 1.07f + sm[P_ESP_THR] * 13.04f;       /* VR3 10 k between R20 680 and R1 820: 1.07 .. 14.1 V at the comparator */
-    esp_adj = (1.f + 10.f * ms_taper(sm[P_ESP_CV])) * (1.f / 11.f);   /* CV ADJUST: VR4 10 k A over R38 1 k */
+    esp_adj = (1.f + 10.f * ms_taper(sm[P_ESP_CV])) * (1.f / 11.47f); /* CV ADJUST: VR4 10 k A over R38 1 k, R36 470 above */
 
     for (i = 0; i < 2u * n; i++) {
         float mg_rect, v_tb, v_freq, cv, cv2, fm, o1, o2, sq1, x, y, g, e1v, white, pink, f, u, vx, v;
@@ -623,7 +721,7 @@ static void ms20_render(ms20_t *s, const ms20_patch_t *pt, const ms20_ctl_t *ctl
          * sample, S&H to VCO 2, count with last sample's: a cable is a sample long) */
         {
             uint32_t k, q;
-            float nv[MS_NCABLE * 2];
+            float nv[MS_NCABLE * 2 + 1];
             for (k = 0; k < nets.nnet; k++) {
                 float v2 = nets.c[k];
                 for (q = 1; q <= nets.nout[k]; q++) v2 += nets.w[k][q] * s->sv[nets.out[k][q]];
@@ -640,19 +738,20 @@ static void ms20_render(ms20_t *s, const ms20_patch_t *pt, const ms20_ctl_t *ctl
         s->sv[SRC_SH] = s->sh;
 
         /* The modulation VCA: -0.75, then a photocell as the next amplifier's input resistor, lit by an LED whose
-         * current is 0.94 mA a volt of CONTROL from 0.18 V up (TR1, R26 1 k, R27 33 k). CONTROL is wired to EG1 (0 V at
-         * rest, +5 V at the top). Trimmed (VR2) to pass a signal as it is at 5 V. The cell's law (conductance as the
-         * current to the 0.75) and its slowness (3 ms on, 40 ms off) are a CdS cell's, not from the diagram. */
+         * current is 0.94 mA a volt of CONTROL from 0.18 V up (TR1, R26 1 k, R27 33 k): 4.52 mA at 5 V. CONTROL is wired
+         * to EG1 (0 V at rest, +5 V at the top). TR1 saturates where its collector (15 V less the LED's 1.97 V and R24
+         * 1 k's drop) comes down to its emitter: 6.7 mA, 1.49 of 5 V's, from 7.4 V of CONTROL (the KBD CV's top notes).
+         * The photocoupler is Hamamatsu's P873-G35-201B (parts list); its data sheet's figure 5 (the cell's resistance
+         * against the LED's current, 0.1 to 20 mA) is log10 R = 1.284 - 1.0252 L + 0.1473 L^2 (R in k, L = log10 mA).
+         * The amplifier's gain is its feedback over R, trimmed (VR2) to pass a signal as it is at 5 V: at c of 5 V's
+         * current, 2 ^ (l (0.8322 - 0.04434 l)), l = log2 c. Its slowness (3 ms on, 40 ms off) is a CdS cell's,
+         * not from the data sheet (which times it only at 20 mA). */
         if (nets.plug[DST_MVCA_IN]) {
             float c = MS_IN(DST_MVCA_CTL, s->e1 * 5.f), want = 0.f, d;
-            c = ms_clamp(c * 0.2072f - 0.0363f, 0.f, 1.2f);       /* the LED's current, of what 5 V gives */
-            if (c > 0.f) {
-                float r = c;                         /* c ^ 0.75 = sqrt(c) * sqrt(sqrt(c)): two Newton steps each */
-                float q = 0.5f * (1.f + r);
-                q = 0.5f * (q + r / q); q = 0.5f * (q + r / q); q = 0.5f * (q + r / q);
-                r = 0.5f * (1.f + q);
-                r = 0.5f * (r + q / r); r = 0.5f * (r + q / r); r = 0.5f * (r + q / r);
-                want = q * r;
+            c = ms_clamp(c * 0.2072f - 0.0363f, 0.f, 1.49f);      /* the LED's current, of what 5 V gives */
+            if (c > 1e-6f) {
+                float l = ms_log2(c);
+                want = ms_exp2(l * (0.8322f - 0.04434f * l));
             }
             d = want - s->mvca;
             s->mvca += d * (d > 0.f ? 0.003773f : 0.0002834f);
@@ -661,11 +760,11 @@ static void ms20_render(ms20_t *s, const ms20_patch_t *pt, const ms20_ctl_t *ctl
 
         /* the external signal processor */
         if (esp_on) {
-            float a = s->jv[DST_ESP_IN] * esp_g, b, r, k;
-            if (a > 13.5f || a < -13.5f) { a = ms_clamp(a, -13.5f, 13.5f); s->esp_pk = 0.05f * MS_FS; }   /* PEAK: the amplifier clips (lit 50 ms) */
-            else if (s->esp_pk > 0.f) s->esp_pk -= 1.f;
-            s->esp_c += (a - s->esp_c) * 0.00227f;  /* C15 / C16 between the two amplifiers: 32 Hz */
-            a -= s->esp_c;
+            float a, b, r, k, h;
+            s->esp_v1 += (-s->jv[DST_ESP_IN] * esp_g - s->esp_v1) * esp_k17;   /* (inverting; C17 across the feedback) */
+            s->esp_v1 = ms_clamp(s->esp_v1, -13.5f, 13.5f);
+            s->esp_c += (s->esp_v1 - s->esp_c) * 0.00227f;  /* C15 / C16 (0.5 uF) into R50 10 k: 32 Hz */
+            a = ms_clamp(-22.f * (s->esp_v1 - s->esp_c), -13.5f, 13.5f);   /* R49 220 k / R50 10 k, inverting again */
             s->sv[SRC_ESP_AMP] = a * 0.1093f;       /* R47 22 k / R46 2.7 k */
             b = a * 0.595f;                         /* R55 680 / R56 1 k */
             s->esp_h1 += (b - s->esp_h1) * esp_klo; b -= s->esp_h1;      /* LOW CUT: two equal poles */
@@ -676,28 +775,35 @@ static void ms20_render(ms20_t *s, const ms20_patch_t *pt, const ms20_ctl_t *ctl
             s->esp_l[3] += (s->esp_l[2] - s->esp_l[3]) * esp_khi;
             b = s->esp_l[3];
             s->sv[SRC_ESP_BPF] = b * 0.2126f;       /* R39 10 k / R40 2.7 k */
-            /* the envelope follower, off the amplifier: D4, R48 1 k into C1 1 uF, R3 22 k (and R2 100 k) down */
+            /* the envelope follower, off the amplifier: D4, R48 1 k into C1 1 uF, R3 22 k down; IC1 (pins 1-3) twice
+             * that (R4 100 k, R2 100 k), at most its rails. ENV OUT: half of it (R11 / R35, 2.7 k each) */
             r = a - 0.5f;
             if (r > s->esp_env) s->esp_env += (r - s->esp_env) * 0.0118f;
-            s->esp_env -= s->esp_env * 0.00063f;
-            s->sv[SRC_ESP_ENV] = s->esp_env * 0.5f; /* R11 / R35, 2.7 k each */
-            if (s->esp_env > esp_thr + 0.45f) s->esp_gate = 1;            /* (R19 100 k / R21 3.3 k: the comparator's hysteresis) */
-            else if (s->esp_env < esp_thr - 0.45f) s->esp_gate = 0;
+            s->esp_env -= s->esp_env * 0.000515f;
+            r = ms_clamp(2.f * s->esp_env, 0.f, 13.5f);
+            s->sv[SRC_ESP_ENV] = r * 0.5f;
+            if (r > esp_thr + 0.45f) s->esp_gate = 1;                     /* (R19 100 k / R21 3.3 k: the comparator's hysteresis) */
+            else if (r < esp_thr - 0.45f) s->esp_gate = 0;
+            /* PEAK: TR5 from it through R5 100 k against R6 150 k to -15 V, on from 11 V (0.6 V at its base) */
+            s->esp_pk = r > 11.f;
             s->sv[SRC_ESP_TRIG] = s->esp_gate ? 0.f : 5.2f;
-            /* F-V: a pulse of a fixed width for every cycle of the band-passed signal (two comparators of an LM339,
-             * TR2, C2 12000 p), smoothed: a voltage proportional to the frequency, as the VCOs want it. The pulse's
-             * width (taken as 1.5 ms: 22.5 mV a hertz at CV ADJUST 10) is not on the diagram. */
-            k = 0.f;
-            s->esp_t += 1.f;
-            if (b > 0.068f && !s->esp_pos) {
-                s->esp_pos = 1;
-                if (s->esp_t >= 1.5e-3f * MS_FS) { s->esp_t = 0.f; k = 15.f * 1.5e-3f * MS_FS; }   /* (a cycle inside the last pulse is lost) */
-            } else if (b < -0.068f) {
-                s->esp_pos = 0;
-            }
-            s->esp_f1 += (k - s->esp_f1) * esp_kfv;
+            /* F-V: a voltage proportional to the frequency, as the VCOs want it. IC2 (pins 2, 4, 5) squares the band-
+             * passed signal with +-68 mV of hysteresis (R29 220 k / R30 1 k from its +-15 V output) and IC2 (pins 1, 6,
+             * 7) turns it over; C4 / D3 and C3 / D2 (220 p) put the rising edge of either into TR2's base: two
+             * triggers a cycle. TR2 empties C2 whenever one comes, and the CD4069s give 15 V until C2 has charged
+             * again (MS20_FV_W): a trigger inside a pulse starts it over, so from 1 / (2 MS20_FV_W), 1.9 kHz, up the
+             * pulses join and the output stays at the top. The signal crosses inside a sample, and each sample counts
+             * the part of it the pulse covers. Then the 2-pole low-pass, IC3 (a TL081 follower) stopping at its rail. */
+            k = 2.f;                                /* where in this sample a trigger came: 0 its start .. 1 its end */
+            h = b - s->esp_b;
+            if (!s->esp_pos && b > 0.068f) { s->esp_pos = 1; k = h > 0.f ? ms_clamp((0.068f - s->esp_b) / h, 0.f, 1.f) : 0.f; }
+            else if (s->esp_pos && b < -0.068f) { s->esp_pos = 0; k = h < 0.f ? ms_clamp((-0.068f - s->esp_b) / h, 0.f, 1.f) : 0.f; }
+            s->esp_b = b;
+            if (k <= 1.f) { h = (s->esp_t < k ? s->esp_t : k) + 1.f - k; s->esp_t = MS20_FV_W - (1.f - k); }
+            else { h = s->esp_t < 1.f ? s->esp_t : 1.f; s->esp_t = s->esp_t > 1.f ? s->esp_t - 1.f : 0.f; }
+            s->esp_f1 += (15.f * h - s->esp_f1) * esp_kfv;
             s->esp_f2 += (s->esp_f1 - s->esp_f2) * esp_kfv;
-            s->sv[SRC_ESP_FV] = ms_clamp(s->esp_f2, 0.f, 15.f) * esp_adj;
+            s->sv[SRC_ESP_FV] = ms_clamp(s->esp_f2, -13.5f, 13.5f) * esp_adj;
         }
 
         /* The VCOs. TOTAL (wired to the MG's triangle) goes through a buffer with 10 k / 100 k in front of it (0.909)
@@ -803,16 +909,35 @@ static void ms20_render(ms20_t *s, const ms20_patch_t *pt, const ms20_ctl_t *ctl
         s->vca_c += s->vca_i * 1.134f;              /* C35 10 uF between the transistor and the amplifier, charged by that current */
         y = -180e3f * s->vca_i;
         s->out_lp += (y - s->out_lp) * 0.4674f;
-        y = s->out_lp;
-        s->out_dc += (y - s->out_dc) * 0.001032f;   /* 14.5 Hz */
-        y = ms_clamp(y - s->out_dc, -13.5f, 13.5f) * vol;
-        s->sv[SRC_SIGNAL] = y;
-        s->sv[SRC_PHONES] = ms_clamp(y * -5.74f, -13.5f, 13.5f);    /* the headphone amplifier: R41 27 k / R42 4.7 k, inverting */
+        y = ms_clamp(s->out_lp, -13.5f, 13.5f) - s->out_dc;   /* IC11's output (at its rails), less C33's charge */
+        s->sv[SRC_SIGNAL] = y * vol;                /* VOLUME's wiper, nothing else on it (MS_PH_R) */
+        /* the wiper as it is: in its set of jacks (with the mixer's lead, unless something is in LINE OUT), what they
+         * settle at now (not a sample late). C33 charges with what flows through R119 and the track above the wiper:
+         * 14.5 Hz with nothing below it, 61 Hz at VOLUME 10 into the phones and a 10 k lead. The headphone amplifier
+         * (R41 27 k / R42 4.7 k, inverting) hears the wiper */
+        {
+            uint32_t q, m = nets.onet[SRC_SIGNAL];
+            float wv = s->sv[SRC_SIGNAL];
+            if (m != 255u) { wv = nets.c[m]; for (q = 1; q <= nets.nout[m]; q++) wv += nets.w[m][q] * s->sv[nets.out[m][q]]; }
+            s->out_dc += (y - wv) * vol_k;
+            s->sv[SRC_PHONES] = ms_clamp(wv * -5.74f, -13.5f, 13.5f);
+        }
 
         /* two samples in, one out: the half-band filter over the last 23 (kept twice, so they lie in a row) */
         {
             uint32_t k = s->dec_i;
-            s->dec[k] = s->dec[k + 32u] = y * (1.f / MS_VFS);
+            float lo = s->sv[SRC_SIGNAL];
+            if (nets.plug[DST_LINE_OUT]) {          /* the mixer's lead (in SIGNAL OUT when nothing is in LINE OUT): its jacks as they are now */
+                uint32_t q, m = nets.net[DST_LINE_OUT];
+                lo = nets.c[m];
+                for (q = 1; q <= nets.nout[m]; q++) lo += nets.w[m][q] * s->sv[nets.out[m][q]];
+                /* the mixer's input: a capacitor (5 Hz: a CV patched in is no DC at the FM-1's output), its rails */
+                s->line_dc += (lo - s->line_dc) * 0.000356f;
+                lo = ms_clamp((lo - s->line_dc) * MS_LINE_GAIN, -13.5f, 13.5f);
+            } else {
+                s->line_dc = 0.f;
+            }
+            s->dec[k] = s->dec[k + 32u] = lo * (1.f / MS_VFS);
             s->dec_i = k = (k + 1u) & 31u;
             if (i & 1u) {
                 const float *d = s->dec + k + 9u;   /* d[0] .. d[22]: the oldest .. the newest */
@@ -822,12 +947,12 @@ static void ms20_render(ms20_t *s, const ms20_patch_t *pt, const ms20_ctl_t *ctl
         }
     }
     /* the panel's lamps (ms20_link.h): the MG's, the trigger's, the ESP's TRIG and PEAK */
-    s->lamp = (uint8_t)((s->mg_up ? 0u : 1u) | (s->gate2 ? 2u : 0u) | (esp_on && s->esp_gate ? 4u : 0u) | (esp_on && s->esp_pk > 0.f ? 8u : 0u));
+    s->lamp = (uint8_t)((s->mg_up ? 0u : 1u) | (s->gate2 ? 2u : 0u) | (esp_on && s->esp_gate ? 4u : 0u) | (esp_on && s->esp_pk ? 8u : 0u));
     if (!(s->out_lp - s->out_lp == 0.f)) {         /* not a number, whatever made it: the signal path starts again */
         ms20_k35_t z = {0.f, 0.f, 0.f, 0.f, 0.f};
         s->hp = s->lp = z;
-        s->hp_dc = s->lp_dc = s->vca_i = s->vca_c = s->out_lp = s->out_dc = s->pk = s->sh = s->mvca = 0.f;
-        s->esp_c = s->esp_h1 = s->esp_h2 = s->esp_env = s->esp_f1 = s->esp_f2 = s->esp_t = 0.f;
+        s->hp_dc = s->lp_dc = s->vca_i = s->vca_c = s->out_lp = s->out_dc = s->line_dc = s->pk = s->sh = s->mvca = 0.f;
+        s->esp_v1 = s->esp_c = s->esp_h1 = s->esp_h2 = s->esp_env = s->esp_f1 = s->esp_f2 = s->esp_t = s->esp_b = 0.f;
         for (i = 0; i < 4u; i++) s->esp_l[i] = 0.f;
         for (i = 0; i < MS_NSRC; i++) s->sv[i] = 0.f;
         for (i = 0; i < 64u; i++) s->dec[i] = 0.f;

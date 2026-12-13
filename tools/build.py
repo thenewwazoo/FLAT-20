@@ -155,9 +155,18 @@ def build_loader():
 
 # ---- app
 
+def stamp():
+    """FLAT20_STAMP: a hash of the firmware's sources. A build that differs in any of them does not load the preset bank
+    another one saved (flat20.c: until 1.0, installing a firmware starts from the factory presets)"""
+    h = hashlib.sha256()
+    for f in sorted(p for p in FW.rglob("*") if p.is_file() and p.suffix in (".c", ".h", ".S", ".ld")):
+        h.update(str(f.relative_to(FW)).encode() + b"\0" + f.read_bytes())
+    return "0x" + h.hexdigest()[:8] + "u"
+
+
 def build_app():
     flags = [*CFLAGS, "-Ifirmware/hal", "-Ifirmware/src", "-Ifirmware/gen", f'-DFELUCCA_ID="{PRODUCT}"',
-             f'-DAPP_VER="{VERSION or "0.0"}"']
+             f'-DAPP_VER="{VERSION or "0.0"}"', f"-DFLAT20_STAMP={stamp()}"]
     flags += os.environ.get("FLAT20_DEFS", "").split()   # (a test build: FLAT20_DEFS=-DFELUCCA_UAC=0 ./build.sh)
     cmds = [("cc", "-c", FW / "crt0.S", "-o", OUT / "crt0.o"),
             ("cc", "-c", FW / "hal" / "fm1_vec.S", "-o", OUT / "fm1_vec.o"),

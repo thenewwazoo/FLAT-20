@@ -414,6 +414,7 @@ enum Still {
         let r = Geometry.strip
         ctx.fill(Path(CGRect(x: 0, y: r.minY + 4, width: r.width, height: r.height - 6)), with: .color(Color(white: 0.06)))
         ctx.text("FM-1 OUTPUTS, NOT ON AN MS-20 →", CGPoint(x: 1006, y: r.midY + 2), size: 8, weight: .semibold, color: Palette.inkDim, anchor: .trailing)
+        ctx.text("TO THE MIXER (THE FM-1'S OUTPUT) →", CGPoint(x: Layout.lineOut.x - 82, y: r.midY + 2), size: 8, weight: .semibold, color: Palette.inkDim, anchor: .trailing)
     }
 
     static func keyboard(_ ctx: inout GraphicsContext) {
@@ -517,6 +518,7 @@ enum Moving {
         for k in Layout.knobs { pointer(&ctx, k, m.shown[k.param.rawValue]) }
         lamps(&ctx, m)
         keys(&ctx, m)
+        normal(&ctx, m)
         for c in m.cables { cable(&ctx, c, m.cables, lit: m.hover == .cable(c.id)) }
         patching(&ctx, m)
         status(&ctx, m)
@@ -583,6 +585,21 @@ enum Moving {
             ctx.text(below ? "◀︎ \(oct) oct" : "\(oct) oct ▶︎", CGPoint(x: x, y: Geometry.keys.maxY - 18), size: 10, weight: .bold,
                      color: Palette.cables[0], anchor: below ? .trailing : .trailing)
         }
+    }
+
+    /// LINE OUT's normal: with no plug in it, the FM-1 plays SIGNAL OUT. A faint dashed line from SIGNAL OUT round the
+    /// panel's edge (clear of PHONES) down to LINE OUT: wiring behind the panel, not a cable (it is not one of the eight,
+    /// and a click goes through it); a plug in LINE OUT and it is gone
+    static func normal(_ ctx: inout GraphicsContext, _ m: PanelFrame) {
+        guard let s = m.state, Layout.lineOutNormalled(s), let a = Layout.jack(.output(.signal))?.center else { return }
+        let b = Layout.lineOut, x = Geometry.size.width - 7   // (outside the screw at the panel's edge)
+        var p = Path()
+        p.move(to: a + CGPoint(x: 15, y: 0))
+        p.addQuadCurve(to: CGPoint(x: x, y: a.y + 24), control: CGPoint(x: x, y: a.y))
+        p.addLine(to: CGPoint(x: x, y: b.y - 40))
+        p.addQuadCurve(to: b + CGPoint(x: 0, y: -15), control: CGPoint(x: x, y: b.y - 15))
+        ctx.stroke(p, with: .color(Color(white: 0.75).opacity(0.45)), style: StrokeStyle(lineWidth: 2, lineCap: .round, dash: [5, 5]))
+        ctx.text("NORMAL", CGPoint(x: x - 4, y: (a.y + b.y) / 2), size: 6.5, weight: .semibold, color: Palette.inkDim.opacity(0.8), anchor: .trailing)
     }
 
     static func cable(_ ctx: inout GraphicsContext, _ c: ShownCable, _ all: [ShownCable], lit: Bool = false) {
@@ -655,7 +672,7 @@ enum Moving {
         if s.hold { right += "   HOLD" }
         ctx.text(right, CGPoint(x: 330, y: y), size: 12, weight: .semibold, color: Palette.inkDim, anchor: .leading)
         if case .connected(let src) = m.status {
-            ctx.text(src, CGPoint(x: Geometry.size.width - 20, y: y), size: 10, weight: .regular, color: Palette.inkDim, anchor: .trailing)
+            ctx.text(src, CGPoint(x: 470, y: y), size: 10, weight: .regular, color: Palette.inkDim, anchor: .leading)   // (LINE OUT is at the right)
         }
     }
 }

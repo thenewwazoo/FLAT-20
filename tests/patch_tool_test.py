@@ -85,6 +85,15 @@ check("jacks as the patch page names them", [J("s&h out"), J("s&h cl"), J("mg ou
 try: T.jack_id("trig out"); ok = False
 except ValueError as e: ok = "KBD TRIG OUT" in str(e) and "ESP TRIG OUT" in str(e)
 check("TRIG OUT: the keyboard's or the ESP's, asked", ok)
+check("LINE OUT *, the FM-1's lead to the mixer, by name", J("line out") == "LINE OUT *" and J("band pass") == "BAND PASS OUT")
+# a STATE from a firmware before LINE OUT * (one input fewer, every jack the same number): read, and written to as it is
+old = T.parse_state(T.HEAD + [T.STATE, T.NPARAM, T.NSRC, T.NDST - 1] + [0] * (2 * T.NPARAM + 2 * T.NCABLE) + [0, 0, 3] + [0] * 12)
+check("a firmware with one input fewer: its STATE read", old is not None and old["ndst"] == T.NDST - 1)
+m = T.messages(old, cab=[(T.jack_id("s&h out"), T.jack_id("total"))])
+check("... its cables sent with its own count of inputs", m and m[-1][1][5:8] == [T.CABLES, T.NSRC, T.NDST - 1], m)
+try: T.messages(old, cab=[(T.jack_id("band pass"), T.jack_id("line out"))]); ok = False
+except ValueError as e: ok = "LINE OUT" in str(e)
+check("... and a cable into LINE OUT * refused there: it has none", ok)
 
 # 2. through the firmware: knobs of every kind, to the sixteenth, and a new patch panel
 S0 = run(["1500 end"])
@@ -118,6 +127,11 @@ S = run(["300 midi 0xC0 5 0"] + as_script(T.messages(None, k2, c2), 700) + ["160
 got = [s for t, s in S if t >= 700]
 check("JSON kept, then written onto preset 6: the same knobs and cables back", got and got[-1]["n"] == st["n"] and got[-1]["cab"] == st["cab"],
       got and [(T.PARAMS[i], a, b) for i, (a, b) in enumerate(zip(got[-1]["n"], st["n"])) if a != b])
+# the patch from the videos: SIGNAL OUT into the ESP, BAND PASS OUT to the mixer
+cab = [(T.jack_id(a), T.jack_id(b)) for a, b in [("SIGNAL OUT", "SIGNAL IN"), ("BAND PASS OUT", "LINE OUT")]]
+S = run(as_script(T.messages(cur, cab=cab), 400) + ["1200 end"])
+got = [s for t, s in S if t >= 400]
+check("SIGNAL OUT > SIGNAL IN, BAND PASS OUT > LINE OUT *: written and read back", got and got[-1]["cab"][:2] == cab, got and got[-1]["cab"])
 # a preset
 S = run(as_script(T.messages(cur, preset=6), 400) + ["1200 end"])
 got = [s for t, s in S if t >= 400]

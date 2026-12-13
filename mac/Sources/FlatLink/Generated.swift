@@ -5,6 +5,8 @@ public enum LinkFormat {
     public static let id: UInt8 = 0x7D
     public static let state: UInt8 = 1
     public static let live: UInt8 = 2
+    /// what the screen shows: the page, the chosen cable, SEL
+    public static let view: UInt8 = 4
     /// computer -> FM-1: the whole patch panel
     public static let cableSet: UInt8 = 3
     /// STATE's flag: this firmware takes CABLES
@@ -99,4 +101,5 @@ public enum Destination: Int, CaseIterable, Sendable {
     case mvcaIn = 13
     case mvcaCtl = 14
     case espIn = 15
+    case lineOut = 16
 }

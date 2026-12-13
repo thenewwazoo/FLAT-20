@@ -76,7 +76,7 @@ All internal signals in the engine are represented in real MS-20 voltages. Most 
 | `HOLD`: VR34 (2 MΩ A), C42 (10 µF), CMOS threshold; sits after `TRIG IN` and feeds EG2 only | D (1) | Extends EG2 gate by `0.69 * RC`, up to 13.9 s at knob 10 |
 | VCA: R123 (6.2 kΩ) / R121 (220 Ω), series transistor Q19 (2SC945, unbiased collector), C35 (10 µF), IC11 with R118 (180 kΩ) and C34 (100 pF) | D (1) | `I = bR * Ib * (1 - exp(-v / VT))` into 180 kΩ (asymmetric except at small signals); 8.8 kHz low-pass roll-off. `bR = 5`, `Is = 2e-14 A` (**A**) |
 | VCA control: EG2 via R125 (100 kΩ), R122 (1 MΩ) to ground, R124 (1 MΩ); `INITIAL GAIN` via diode D22 | D (1) | Closed below ~0.4 V EG2; `INITIAL GAIN` takes `max(INITIAL GAIN, EG2)` |
-| Output stage: C33 (1 µF), R119 (1 kΩ), `VOLUME`; headphone amp R41 (27 kΩ) / R42 (4.7 kΩ), inverting | D (1), (2) | 14.5 Hz high-pass; `PHONES = -5.74 * SIGNAL OUT` (see feedback note below) |
+| Output stage: IC11 → C33 (1 µF) → R119 (1 kΩ) → `VOLUME` (10 kΩ **B**: the parts list's 24 mm 10KB, the only pot left once every other knob has its own); the wiper is `SIGNAL OUT` (J35) and the headphone amp's input, R42 / R47 (4.7 kΩ each) into IC5's inverting halves: 2.35 kΩ always on the wiper. Headphone amp R41 (27 kΩ) / R42, inverting | D (1), (2), parts list | At v of the track: open wiper `(v·10k ∥ 2.35k) / (1k + (1−v)·10k + v·10k ∥ 2.35k)` of IC11's output (0.656 at 10); `SIGNAL OUT`'s resistance is the two sides in parallel (655 Ω at 10). C33 charges through R119, the track above the wiper and whatever the wiper sees, so its low cut moves: 14.5 Hz unloaded, 55 Hz at `VOLUME` 10 with the headphone amp alone, 61 Hz with the FM-1's 10 kΩ lead too. `PHONES = -5.74 ×` the wiper as loaded (see feedback note below) |
 | Audio-taper ("A") pot curve | **A**: standard 15% midpoint. **R**: gives 0.17 s EG2 decay at 1.6, matching Flat Beat amplitude within 2 dB from 20–250 ms (3 dB at 300 ms) | Exponential taper |
 
 ## MG, Noise, Track & Hold, Modulation VCA
@@ -87,18 +87,19 @@ All internal signals in the engine are represented in real MS-20 voltages. Most 
 | MG rectangle: R145 (4.3 kΩ) / R146 (2.7 kΩ), D14 | D (1) | 0 V / +5.2 V, high while triangle is falling |
 | White noise (5 V p-p); "pink" noise: R35 (6.8 kΩ) into IC4 with R28 (220 kΩ), C2 (0.022 µF) | D (2) | "Pink" is a 1-pole 6 dB/oct low-pass at 33 Hz (not true 3 dB/oct pink) |
 | Sample & Hold: FET F1 between IC2 and C1 (0.1 µF), conducts when `CLOCK > 1.36 V` (R6 = 10 kΩ / R9 = 1 kΩ); `CLOCK` pulled up by R38 (220 kΩ) | D (2); confirmed on hardware (Arturia forum) | Track-and-hold: tracks input when clock is high or unplugged, holds when low |
-| Modulation VCA: IC3 (× -0.75), optocoupler, IC3; LED driven by TR1, R26 (1 kΩ), R27 (33 kΩ); `CONTROL INPUT` normalled to EG1 (0 to +5 V) | D (2) | Driven by EG1 unless patched. Photocell law (`current^0.75`) and rise/fall times (3 ms / 40 ms): **A** |
-| Mod wheel (-5 to +5 V); momentary switch (contact to ground) | D (2), spec | Switch pulls a `TRIG IN` to ground; outputs no voltage on its own |
+| Modulation VCA: IC3 (× -0.75), photocoupler, IC3; LED driven by TR1 (R22 10 kΩ / R25 100 kΩ to its base, R26 1 kΩ and R27 33 kΩ to −15 V at its emitter, R24 1 kΩ and the LED to +15 V at its collector); `CONTROL INPUT` normalled to EG1 (0 to +5 V) | D (2), parts list; Hamamatsu P873 series data sheet (P873-G35-201B: figures 4 and 5) | Driven by EG1 unless patched. LED current 0.94 mA/V from 0.18 V (4.52 mA at 5 V); TR1 saturates at 6.7 mA (1.49 × 5 V's), from 7.4 V of `CONTROL`, with the LED's 1.97 V (figure 4). The cell's resistance against LED current is figure 5's curve for the P873-G35-201B, fitted as `log10 R(kΩ) = 1.284 − 1.0252 L + 0.1473 L²`, L = log10 mA (89 points, 0.1–20 mA, 0.008 decades rms); the gain is IC3's feedback over it, trimmed (VR2) to unity at 5 V. KBD CV in `CONTROL`: the top C is 17.3 dB over the lowest (16–18 dB in a recorded MS-20 mini doing so, the noise of "How To Turn Your MS-20 Into a DFAM" at 4:14). Rise/fall times (3 ms / 40 ms): **A** (the data sheet times the cell only at 20 mA: 4 ms / 1 ms typical) |
+| Control wheel: 10 kΩ B pot from +15 V to −15 V, its middle tap on ground (−5 to +5 V, spec); momentary switch (contact to ground) | D (2), spec | Wheel output resistance 5 kΩ · u(1 − u), u = \|V\| / 15: 0 at rest (the grounded tap, taken as a 1 Ω contact), 1.11 kΩ at ±5 V. Switch pulls a `TRIG IN` to ground; outputs no voltage on its own |
 
 ## External Signal Processor (ESP)
 
 | Circuit block | Source | Model in `ms20.h` |
 | --- | --- | --- |
-| Input amp: VR7 (1 MΩ B) with R53 (1 MΩ) across, over R51 (2.2 kΩ), followed by ×22; `OUT` via R47 (22 kΩ) / R46 (2.7 kΩ) | D (2) | Up to 10,000× gain (mic preamp); internal patch signals clip it almost immediately |
+| Input amp (IC7): `SIGNAL LEVEL` VR7 (1 MΩ B) from the input (after R51 2.2 kΩ) to the output (via C16), its wiper on the inverting input; R53 (1 MΩ) and C17 (100 pF) also in the feedback. Then C15 / C16 (0.5 µF) into R50 (10 kΩ), ×22 (R49 220 kΩ); each stage clips at its rails. `OUT` via R47 (22 kΩ) / R46 (2.7 kΩ) | D (2) | At knob k: gain (k·1 MΩ ∥ 1 MΩ) / (2.2 kΩ + (1−k)·1 MΩ) × 22: 0 at 0, 14.6 at 5, 100 at 9, 5,000 at 10. The input impedance falls with the knob, 1 MΩ to 2.2 kΩ. C17 rolls the first stage off at 3.2 kHz at 10 (higher below). `SIGNAL OUT` at `VOLUME` 10 clips the second stage from about 5.2 |
+| Envelope follower and `PEAK`: D4, R48 (1 kΩ) into C1 (1 µF), R3 (22 kΩ) down; IC1 ×2 (R4, R2 100 kΩ). `ENV OUT` half that (R11 / R35); THRESHOLD's comparator sees it whole; TR5 (R5 100 kΩ, R6 150 kΩ to −15 V) lights `PEAK` from 11 V | D (2) | A sawtooth's envelope sits well under its peak (C1 charges only near the ramp's top), so with `SIGNAL OUT` in it (`VOLUME` 10, loaded by the headphone amp) `PEAK` lights from about 7.8, past where the amplifier clips |
 | `LOW CUT`: 2-pole, 0.033 µF, 2 kΩ + 100 kΩ C; `HIGH CUT`: 4-pole, 0.015 µF | D (2) | 47 Hz – 2.4 kHz (`LOW CUT`); 104 Hz – 5.3 kHz (`HIGH CUT`) |
 | Envelope follower: D4, R48 (1 kΩ), C1 (1 µF), R3 (22 kΩ) off preamp; `ENV OUT` via R11 / R35 | D (2) | 1 ms attack, 18 ms release, 0 to +6 V |
 | `TRIG OUT`: comparator vs. VR3 (R20 = 680 Ω, R1 = 820 Ω), hysteresis R19 / R21 | D (2) | +5 V idle, 0 V when signal exceeds threshold |
-| F-to-V converter: fixed-width pulse per cycle, 2-pole low-pass (0.056 µF, 10 kΩ + `LOW CUT` pot); `CV ADJUST` VR4 (10 kΩ A) over R38 (1 kΩ) | D (2) | Linear Hz/V output (can pitch-track VCOs via `CV IN`). Pulse width 1.5 ms: **A** |
+| F-to-V converter: IC2 (pins 2, 4, 5) squares the band-passed signal (±68 mV hysteresis, R29 220 kΩ / R30 1 kΩ) and IC2 (pins 1, 6, 7) inverts it; C3 / D2 and C4 / D3 (220 pF) put the rising edge of either into TR2, which empties C2 (12000 pF). IC2 (pins 8, 9, 14) holds its output off while C2 charges through R16 (220 kΩ) and R23 (22 kΩ) up to pin 9's threshold: R17 (2.2 MΩ), R24 (100 kΩ), VR2 (100 kΩ B) + R25 (100 kΩ). R27 / R32 into the CD4069s (0 / +15 V); 2-pole low-pass (C11 / C6 0.056 µF, 10 kΩ + `LOW CUT` pot) into IC3 (TL081 follower); `CV ADJUST` VR4 (10 kΩ A) over R38 (1 kΩ), R36 (470 Ω) above them | D (2) | Two triggers per cycle; a trigger during a pulse restarts it, so the output rises linearly (Hz/V) until the pulses join at 1/(2 × width) and then holds at IC3's rail (13.5 V). Pulse width 0.19 ms (VR2 0) to 0.31 ms (VR2 100 kΩ). VR2 is a factory trimmer with no step in the adjustment procedure: **inferred** as set so that `CV ADJUST` 10 gives the keyboard's volts for the same pitch at 8′ (1 V at 130.81 Hz): 0.266 ms (VR2 about 60 kΩ), joining at 1.9 kHz. Evidence: that target lies inside VR2's range; the specification gives `CV Out (F-V)` the keyboard's 0–8.4 V; below VR2 ≈ 55 kΩ the owner's manual's step "adjust CV ADJUST until the MS-20 pitch matches" could not be done at 8′ |
 
 Because the FM-1 has no physical audio input, `ESP SIGNAL IN` is fed by patching from another internal jack.
 
@@ -111,19 +112,20 @@ Because the network is solved directly from these impedances, no special cases a
 | Output jack | Output impedance | Input jack | Tip sees (when plugged) |
 | --- | --- | --- | --- |
 | `KBD CV OUT` | 100 Ω (R46) | `TOTAL` | 100 kΩ to ground (R72) |
-| `KBD TRIG OUT` | 880 Ω (R82 = 1.3 kΩ, R81 = 2.7 kΩ) | `FREQ` | 100 kΩ to ground (`EG1 / EXT`) |
+| `KBD TRIG OUT` | 880 Ω (R82 = 1.3 kΩ, R81 = 2.7 kΩ) | `FREQ` | the top of `EG1 / EXT` (100 kΩ A), its wiper loaded by 100 kΩ: 100 kΩ · ((1 − a) + a / (a + 1)), 100 kΩ at 0 to 50 kΩ at 10 |
 | `MG OUT` (triangle) | 1 kΩ (R144) | `VCO 1+2 CV IN`, `VCO 2 CV IN` | SCALE ladder (~400 kΩ to ground) + R207 (22 MΩ to +15 V): 0.27 V via 393 kΩ |
 | `MG OUT` (rectangle) | 1.66 kΩ (R145 = 4.3 kΩ, R146 = 2.7 kΩ) | `EXT SIGNAL IN` | 50 kΩ (R90 = 100 kΩ to ground, R75 = 100 kΩ to mixer) |
-| `EG 1 OUT` | 667 Ω (R19 = 1 kΩ, R18 = 2 kΩ) | `CUTOFF FREQ` (HP & LP) | 100 kΩ to ground (`EG2 / EXT`) |
+| `EG 1 OUT` | 667 Ω (R19 = 1 kΩ, R18 = 2 kΩ) | `CUTOFF FREQ` (HP & LP) | the top of `EG2 / EXT` (100 kΩ A), its wiper loaded by 108.1 kΩ: 100 kΩ at 0 to 52 kΩ at 10 |
 | `EG 1 REV OUT` | 1.35 kΩ (R164, R165) | `INITIAL GAIN` | 1 MΩ to ground (R122) |
 | `EG 2 REV OUT` | 1 kΩ (R170) | `TRIG IN`, `EG 1 TRIG IN` | 220 kΩ to +15 V (R193, R158): off |
 | `S&H OUT` | 1 kΩ (R7) | `S&H IN` | 100 kΩ to ground (R10) |
 | `MOD VCA OUT` | 470 Ω (R23) | `S&H CLOCK` | 220 kΩ up, 100 kΩ down (R38, R13): 4.7 V via 69 kΩ |
 | `WHITE`, `PINK` | 1 kΩ (R37, R30) | `VCA IN` | 100 kΩ (R17) |
-| Wheel | ~2.5 kΩ (10 kΩ pot) | `CONTROL INPUT` | 110 kΩ to ground (R22, R25) |
-| Momentary switch | Contact to ground | `ESP SIGNAL IN` | ~1 MΩ (R51, `SIGNAL LEVEL`) |
-| `SIGNAL OUT`, `PHONES` | ~2 kΩ, 220 Ω | | |
-| ESP outputs | 1.35–2.4 kΩ (output dividers) | | |
+| Wheel | 0 to 1.11 kΩ with its position (centre-tapped 10 kΩ pot) | `CONTROL INPUT` | 110 kΩ to ground (R22, R25) |
+| Momentary switch | Contact to ground | `ESP SIGNAL IN` | R51 2.2 kΩ + (1−k)·1 MΩ (`SIGNAL LEVEL` at k) to a virtual ground |
+| | | `LINE OUT *` (the FM-1's: the mixer) | 10 kΩ to ground, a line input; normalled to `SIGNAL OUT` |
+| `SIGNAL OUT`, `PHONES` | `VOLUME`'s wiper (655 Ω at 10, 1.3 kΩ at 8, 0 at 0), 220 Ω | `LINE OUT *` | (FM-1, not MS-20) a 10 kΩ line input; with nothing in it, the lead is in `SIGNAL OUT` and loads the wiper. Its channel gain makes `VOLUME` 10 as loud at the FM-1's output as FLAT-20 has always been |
+| ESP outputs | 1.35–2.4 kΩ (output dividers); `F-V CV OUT` (R36 + VR4 upper) ∥ (VR4 lower + R38): 451 Ω at `CV ADJUST` 10, 913 Ω at 0, up to 2.9 kΩ between | | |
 
 Examples that emerge directly from this model (matching the real instrument):
 - Dummy plug in `TRIG IN` disconnects keyboard triggering.
@@ -131,7 +133,7 @@ Examples that emerge directly from this model (matching the real instrument):
 - Dummy plug in `VCO 2 CV IN` leaves VCO 2 idling at ~35 Hz (0.27 V pull-up).
 - Patching `S&H CLOCK` to `CONTROL INPUT` partially opens the modulation VCA (2.9 V).
 - Patching two outputs together simply shorts them through their output resistors with nothing reading the node.
-- Patching the wheel into a VCO `CV IN` drops 0.6% due to loading.
+- Patching the wheel into a VCO `CV IN` drops 0.2–0.3% due to loading (none at rest).
 
 ### Feedback patching polarity
 
@@ -139,6 +141,7 @@ Per the schematic, the audio path has two inversions before `SIGNAL OUT` (mixer 
 
 - **`PHONES -> EXT SIGNAL IN`** has 3 inversions (negative feedback at low/mid frequencies), which cancels bass and drops level until filter phase shift flips it to positive feedback near cutoff (thinning and whistling rather than fattening).
 - **`SIGNAL OUT -> EXT SIGNAL IN`** skips the headphone amp (2 inversions = positive feedback, at unity gain).
+- **The ESP as a fuzz, to the mixer:** `SIGNAL OUT -> ESP SIGNAL IN`, and `BAND PASS OUT` (or `AMP OUT`) into `LINE OUT *` (the FM-1's lead to the mixer) instead of `SIGNAL OUT`: no feedback, the microphone preamplifier clipping (`ESP FUZZ`). `LINE OUT *` is a 10 kΩ input, normalled to `SIGNAL OUT` (the lead in it loads `VOLUME`'s wiper as a real lead would); its gain (× 1.478) makes `VOLUME` 10 as loud as FLAT-20 has always played, and applies to whatever is plugged in. It is AC-coupled at 5 Hz and clips at the rails.
 - **Classic MS-20 overdrive** on hardware (e.g., Patchwerks and Switched On Austin MS-20 Mini demos) avoids direct `PHONES -> EXT SIGNAL IN` cancellation by either routing **`SIGNAL OUT -> ESP SIGNAL IN -> ESP BPF OUT -> EXT SIGNAL IN`** (positive feedback with `SIGNAL LEVEL` and `LOW CUT`/`HIGH CUT` shaping) or **`PHONES -> ESP SIGNAL IN -> ESP OUT -> TOTAL`** (audio-rate filter cutoff FM).
 
 ## Not modeled

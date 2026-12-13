@@ -31,6 +31,7 @@ The firmware broadcasts its state via USB MIDI SysEx (`firmware/src/ms20_link.h`
 
 - **`STATE`:** All 36 knobs/switches (each knob with its sixteenths of a step, from fine adjustment with `SEL` held), 8 patch cables, preset index, hold state, and octave. Sent on any change and as a 1 Hz heartbeat.
 - **`LIVE`:** Active key, mod wheel, momentary switch, and LEDs. Sent on change.
+- **`VIEW`:** What the FM-1's screen shows: the page, the patch page's chosen cable, and whether `SEL` is held. Sent on change and as a 1 Hz heartbeat. The app keeps it (`PanelModel.view`); `tools/fm1_record.py` films the screen by it.
 - **`CABLES` (Mac → FM-1):** Sent when you edit cables in the app. Contains the full 8-cable patch table. The firmware validates every jack ID and ensures no input has duplicate cables, applies the patch, and reflects it in the next `STATE` message (~5 ms round-trip).
 
 The app listens on all CoreMIDI sources for packets matching the FLAT-20 SysEx header. If the firmware's link format, parameter or jack layout doesn't match the app's version, the window displays a mismatch notice instead of rendering garbage.
@@ -54,5 +55,5 @@ FLAT20_CLICKS="out:white in:shIn cable:0 din:trig" ...
 
 ## Layout and codegen
 
-- `Sources/FlatPanelUI/Layout.swift`: Knob coordinates were measured from a perspective-corrected frontal photo of an original MS-20; the patch panel layout was measured from an MS-20 mini. Normalled signal-flow arrows were verified against photos of an original MS-20 and a full-size reissue. All graphics are drawn procedurally with no Korg trademarks or logos. `VCO 1 OUT` and `VCO 2 OUT` (which don't exist on the hardware) appear in the bottom strip.
+- `Sources/FlatPanelUI/Layout.swift`: Knob coordinates were measured from a perspective-corrected frontal photo of an original MS-20; the patch panel layout was measured from an MS-20 mini. Normalled signal-flow arrows were verified against photos of an original MS-20 and a full-size reissue. All graphics are drawn procedurally with no Korg trademarks or logos. `VCO 1 OUT` and `VCO 2 OUT` (which don't exist on the hardware) appear in the bottom strip, and so does `LINE OUT`, the FM-1's output, under `SIGNAL OUT`. While nothing is plugged into it, a dashed line from `SIGNAL OUT` shows its normal; it is drawn, not a cable (not one of the eight, and a click goes through it).
 - `Sources/FlatLink/Generated.swift`: Auto-generated from `firmware/src/ms20.h` by `tools/gen_link_swift.py`. `tests/run_tests.sh` verifies that it stays in sync.

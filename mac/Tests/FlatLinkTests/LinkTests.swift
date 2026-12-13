@@ -39,18 +39,31 @@ func fixtureMessages() throws -> [(ms: Int, bytes: [UInt8])] {
     #expect(Set(sh.cables.compactMap { $0 }) == [Cable(source: .white, destination: .shIn), Cable(source: .mgRect, destination: .shClock), Cable(source: .sh, destination: .total)])
 }
 
+@Test func lineOutIsNormalledUntilAPlugGoesIn() throws {
+    let states = try fixtureMessages().compactMap { m -> PatchState? in
+        if case .state(let s) = try? LinkDecoder.decode(m.bytes) { return s } else { return nil }
+    }
+    let boot = try #require(states.first), fuzz = try #require(states.first { $0.name == "ESP FUZZ" })
+    #expect(Layout.lineOutNormalled(boot), "FLAT BEAT: nothing in LINE OUT, SIGNAL OUT plays")
+    #expect(fuzz.preset == 26)
+    #expect(Set(fuzz.cables.compactMap { $0 }) == [Cable(source: .signal, destination: .espIn), Cable(source: .espBpf, destination: .lineOut)])
+    #expect(!Layout.lineOutNormalled(fuzz), "ESP FUZZ: BAND PASS OUT in LINE OUT")
+}
+
 @MainActor @Test func fineTurnArrivesWithItsSixteenths() throws {
     let states = try fixtureMessages().compactMap { m -> PatchState? in
         if case .state(let s) = try? LinkDecoder.decode(m.bytes) { return s } else { return nil }
     }
     let sh = try #require(states.first { $0.name == "S&H RANDOM" })
     #expect(sh.fine.allSatisfy { $0 == 0 } && sh[.lpPeak] == 76)          // a factory preset: whole steps
-    let f = try #require(states.last)
+    let f = try #require(states.last { $0.name == "S&H RANDOM" })   // (ESP FUZZ comes after it)
     #expect(f[.lpPeak] == 76 && f.fine[Param.lpPeak.rawValue] == 5 && f.edited)   // SEL held, KNOB 2 five detents
     #expect(abs(f.knob(.lpPeak) - (76 + 5.0 / 16) / 127) < 1e-12)
     #expect(f.fine.enumerated().allSatisfy { $0.offset == Param.lpPeak.rawValue || $0.element == 0 })
     let m = PanelModel(); m.animates = false
-    m.receive(try #require(try fixtureMessages().last { $0.bytes[6] == LinkFormat.state }).bytes, from: "x")
+    m.receive(try #require(try fixtureMessages().last {
+        if $0.bytes[6] == LinkFormat.state, case .state(let s) = try? LinkDecoder.decode($0.bytes) { return s.name == "S&H RANDOM" } else { return false }
+    }).bytes, from: "x")
     #expect(abs(m.shown[Param.lpPeak.rawValue] - (76 + 5.0 / 16) / 127) < 1e-12)
 }
 
@@ -60,6 +73,22 @@ func fixtureMessages() throws -> [(ms: Int, bytes: [UInt8])] {
     }
     #expect(lives.contains { $0.gate && $0.note == 53 })
     #expect(lives.contains { $0.wheel != 0 })
+}
+
+@MainActor @Test func viewFollowsTheScreen() throws {
+    let views = try fixtureMessages().compactMap { m -> (Int, ViewState)? in
+        if case .view(let v) = try? LinkDecoder.decode(m.bytes) { return (m.ms, v) } else { return nil }
+    }
+    let first = try #require(views.first)
+    #expect(first.1 == ViewState(page: 4, cable: 0, fine: false))       // the low-pass filter's page, as it starts
+    #expect(views.contains { $0.0 >= 1800 && $0.0 < 2000 && $0.1.fine })   // SEL held
+    #expect(views.last?.1.fine == false)
+    let m = PanelModel()
+    m.receive(try #require(try fixtureMessages().first { $0.bytes[6] == LinkFormat.view }).bytes, from: "x")
+    #expect(m.view?.page == 4)
+    #expect(throws: LinkError.malformed("VIEW is 2 bytes, not 3")) {
+        try LinkDecoder.decode([0xF0, 0x7D, 0x46, 0x32, 0x30, LinkFormat.version, LinkFormat.view, 4, 0, 0xF7])
+    }
 }
 
 @Test func otherSysExIsNotOurs() {

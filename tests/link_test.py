@@ -63,6 +63,7 @@ def plug_end(cab, c, end, e, bump=None):
     return [tuple(x) for x in cab]
 STATE_LEN = 7 + 3 + 2 * NPARAM + 2 * NCABLE + 3 + 12 + 1
 LIVE_LEN = 14
+VIEW_LEN = 11
 
 def build():
     os.makedirs(os.path.dirname(BIN), exist_ok=True)
@@ -99,6 +100,10 @@ def state(b):
 def live(b):
     return dict(gate=b[7], note=b[8], wheel=(b[9] << 7 | b[10]) - 127, button=b[11], lamps=b[12])
 
+def view(b):
+    return dict(page=b[7], cable=b[8], fine=b[9] & 1)
+
+def views(msgs): return [(t, view(b)) for t, b in msgs if len(b) > 6 and b[6] == 4]
 def states(msgs): return [(t, state(b)) for t, b in msgs if len(b) > 6 and b[6] == 1]
 def lives(msgs): return [(t, live(b)) for t, b in msgs if len(b) > 6 and b[6] == 2]
 def after(lst, t0, t1=10**9): return [(t, d) for t, d in lst if t0 <= t < t1]
@@ -132,8 +137,8 @@ def main():
     # 1. well formed
     bad = []
     for t, b in msgs:
-        ok = (b[:5] == bytes([0xF0, 0x7D, 0x46, 0x32, 0x30]) and b[5] == LINK_VER and b[6] in (1, 2) and b[-1] == 0xF7
-              and len(b) == (STATE_LEN if b[6] == 1 else LIVE_LEN) and all(x < 0x80 for x in b[1:-1]))
+        ok = (b[:5] == bytes([0xF0, 0x7D, 0x46, 0x32, 0x30]) and b[5] == LINK_VER and b[6] in (1, 2, 4) and b[-1] == 0xF7
+              and len(b) == {1: STATE_LEN, 2: LIVE_LEN, 4: VIEW_LEN}[b[6]] and all(x < 0x80 for x in b[1:-1]))
         if not ok: bad.append((t, b.hex()))
     check("1 every SysEx is well formed (header, version, type, length, 7-bit)", msgs and not bad, bad[:1])
     check("1 LINK_VERSION %d in every message" % LINK_VER, msgs and all(b[5] == LINK_VER for _, b in msgs), [b[5] for _, b in msgs][:1])
@@ -153,6 +158,9 @@ def main():
     check("3 STATE at least every 1100 ms over 5 s", beats(S), [t for t, _ in S])
     check("3 LIVE at least every 1100 ms over 5 s", beats(L), [t for t, _ in L])
     check("3 no two STATEs closer than 25 ms", gaps_ok(S, 25))
+    V = views(msgs)
+    check("3 VIEW at least every 1100 ms over 5 s", beats(V), [t for t, _ in V])
+    check("3 VIEW at boot: the low-pass page, cable 0, SEL up", V and V[0][0] <= 50 and V[0][1] == dict(page=4, cable=0, fine=0), V[:1])
 
     # 4. knob
     msgs, _, _ = run("knob", ["800 enc 2 -3", "2000 end"])
@@ -431,53 +439,63 @@ def main():
     check("13 NRPN on a knob at 127: no sixteenths past it", kf(last(S, 1850), "P_LP_CUT") == (127, 0), kf(last(S, 1850), "P_LP_CUT"))
     check("13 CC 16..51 as ever: 100 and 0/16", kf(last(S, 2100), "P_LP_PEAK") == (100, 0), kf(last(S, 2100), "P_LP_PEAK"))
 
-    # 14. every factory preset is whole steps; a saved bank from before (format 4, 3, or none) loads as it was saved, but
-    # for VCO 2's PITCH, now 20 cents a step: it is moved to where it sounds the same (flat20.c: pitch_v5)
-    msgs, _, _ = run("factory", ["%d midi 0xC0 %d 0" % (200 + 100 * i, i) for i in range(26)] + ["3000 end"])
+    # 14. every factory preset is whole steps; INIT is the panel at rest. A bank (blob 0: the build's stamp, then 27
+    # patches) loads only into the build that saved it (the host build's stamp is 0): any other stamp, an old format's
+    # header among them, and the FM-1 starts from the factory presets
+    msgs, _, _ = run("factory", ["%d midi 0xC0 %d 0" % (200 + 100 * i, i) for i in range(27)] + ["3100 end"])
     S = states(msgs)
     names = {s["name"] for _, s in S}
-    check("14 all 26 factory presets: no sixteenths", len(names) == 26 and all(not any(s["f"]) for _, s in S), (len(names), [s["name"] for _, s in S if any(s["f"])]))
+    check("14 all 27 factory presets: no sixteenths", len(names) == 27 and all(not any(s["f"]) for _, s in S), (len(names), [s["name"] for _, s in S if any(s["f"])]))
     init = [s for _, s in S if s["name"] == "INIT"][0]
+    rest = {E["P_V1WAVE"]: 48, E["P_V1SCALE"]: 80, E["P_V2WAVE"]: 16, E["P_V2PITCH"]: 64, E["P_V2SCALE"]: 48, E["P_TUNE"]: 64,
+            E["P_MIX1"]: 127, E["P_LP_CUT"]: 127, E["P_E2_SUS"]: 127, E["P_VOLUME"]: 127, E["P_ESP_CV"]: 64}
+    check("14 INIT: every dial at 0 but VCO 1 LEVEL, LP CUTOFF, SUSTAIN and VOLUME; PITCH, MASTER TUNE, CV ADJUST centred; saws at 8'; no cables",
+          init["p"] == [rest.get(k, 0) for k in range(NPARAM)] and all(c == (0, 0) for c in init["cab"]), init["p"])
     import struct
-    def old_patch(p, cab, name): return bytes(p) + bytes(j for c in cab for j in c) + name.encode().ljust(12, b"\0")
+    def patch(p, cab, name, f=None): return bytes(p) + bytes(j for c in cab for j in c) + name.encode().ljust(12, b"\0") + bytes(f or [0] * NPARAM)
     mine = [(i * 7 + 3) % 128 for i in range(NPARAM)]
-    blank = lambda i: old_patch(init["p"], [(0, 0)] * NCABLE, "INIT %02d" % (i + 1))
-    def bank(slot1, cab1, jacks):
-        cabs = cab1 if jacks else [(E["SRC_EG2_REV"], E["DST_LP_CUT"]), (E["SRC_WHITE"], E["DST_SH_IN"])] + [(0, 0)] * (NCABLE - 2)
-        return b"".join(old_patch(slot1, cabs, "OLD ONE") if i == 1 else blank(i) for i in range(26))
     cab1 = [(jout("SRC_EG2_REV"), jin("DST_LP_CUT")), (jout("SRC_WHITE"), jin("DST_SH_IN"))] + [(0, 0)] * (NCABLE - 2)
-    V2 = E["P_V2PITCH"]
-    def pitch_v5(p, f):                    # (2.230 octaves / 2032 a sixteenth, as 1.25 cent sixteenths: the same pitch)
-        q = (p * FINE + f) - 64 * FINE
-        q = int((q * 669 + (-317 if q < 0 else 317)) / 635)
-        n = max(0, min(127 * FINE, 64 * FINE + q))
-        return n // FINE, n % FINE
-    pv, fv = pitch_v5(mine[V2], 0)
-    want_p = mine[:V2] + [pv] + mine[V2 + 1:]
-    want_f = [0] * NPARAM; want_f[V2] = fv
-    v4 = lambda: struct.pack("<I", 4) + b"".join((old_patch(mine, cab1, "OLD ONE") + bytes(NPARAM)) if i == 1 else
-                                                 (blank(i) + bytes(NPARAM)) for i in range(26))
-    check("14 PITCH %d saved before format 5 (%+.1f cents) loads as %d and %d/16 (%+.2f cents)" % (mine[V2],
-          (mine[V2] - 64) * 2.230 * 1200 / 127, pv, fv, (pv * FINE + fv - 64 * FINE) * 1.25),
-          abs((mine[V2] - 64) * 2.230 * 1200 / 127 - (pv * FINE + fv - 64 * FINE) * 1.25) < 0.63)
-    for nm, blob in [("format 4", v4()), ("format 3", struct.pack("<I", 3) + bank(mine, cab1, True)),
-                     ("headerless (before format 3)", bank(mine, cab1, False))]:
-        path = os.path.join(TMP, "blob0.bin")
-        open(path, "wb").write(blob)
-        msgs, out, _ = run("old", ["300 midi 0xC0 2 0", "600 midi 0xC0 1 0", "700 btndown %d" % SEL, "800 enc 3 3", "900 btnup %d" % SEL,
-                                   "1000 btn %d" % SAVE, "4500 end"], {"DINGHY_BLOB0": path})
+    fine = [0] * NPARAM; fine[PK] = 5
+    blank = patch(init["p"], [(0, 0)] * NCABLE, "INIT")
+    bank = lambda stamp: struct.pack("<I", stamp) + b"".join(patch(mine, cab1, "MINE", fine) if i == 1 else blank for i in range(27))
+    path = os.path.join(TMP, "blob0.bin")
+    for stamp, ours in ((0, True), (1, False), (6, False)):
+        open(path, "wb").write(bank(stamp))
+        msgs, out, _ = run("bank", ["300 midi 0xC0 1 0", "600 midi 0xC0 2 0", "4500 end"], {"DINGHY_BLOB0": path})
         S = states(msgs)
-        s0 = last(S, 250)
-        check("14 %s bank: preset 1 as saved (its knobs, PITCH where it sounded, cables, name)" % nm,
-              s0 and s0["p"] == want_p and s0["f"] == want_f and s0["cab"] == cab1 and s0["name"] == "OLD ONE", s0 and (s0["p"], s0["f"], s0["cab"], s0["name"]))
-        check("14 %s bank: an INIT placeholder in slot 3 takes DA FUNK" % nm, last(S, 550).get("name") == "DA FUNK", last(S, 550).get("name"))
-        check("14 %s bank: saved again as format 5 (4 + 26 x 100 bytes)" % nm, "blob 0 saved (%d B)" % (4 + 26 * (64 + NPARAM)) in out,
-              [l for l in out.splitlines() if "saved" in l])
-        msgs, _, _ = run("old2", ["500 end"], {"DINGHY_BLOB0": path})
-        s1 = last(states(msgs), 250)
-        check("14 %s bank, saved and read again: the fine turn kept (PEAK %d and 3/16), the rest as it was" % (nm, mine[PK]),
-              s1 and s1["p"] == want_p and s1["f"][PK] == 3 and s1["f"][V2] == fv and sum(s1["f"]) == 3 + fv and s1["cab"] == cab1,
-              s1 and (s1["p"], s1["f"]))
+        s1, s2 = last(S, 450), last(S, 750)
+        if ours:
+            check("14 a bank this build saved: preset 2 as saved (knobs, sixteenths, cables, name)",
+                  s1 and s1["p"] == mine and s1["f"] == fine and s1["cab"] == cab1 and s1["name"] == "MINE", s1 and (s1["name"], s1["p"]))
+        else:
+            check("14 a bank stamped %d (another build): gone, preset 2 is FLAT BEAT and 3 DA FUNK" % stamp,
+                  s1 and s1["name"] == "FLAT BEAT" and s2 and s2["name"] == "DA FUNK", (s1 and s1["name"], s2 and s2["name"]))
+    msgs, out, _ = run("save", ["300 midi 0xC0 4 0", "400 btndown %d" % SEL, "500 enc 3 3", "600 btnup %d" % SEL,
+                                "700 btn %d" % SAVE, "4500 end"], {"DINGHY_BLOB0": path})
+    check("14 SAVE: the stamp and 27 patches (4 + 27 x %d bytes)" % (64 + NPARAM), "blob 0 saved (%d B)" % (4 + 27 * (64 + NPARAM)) in out,
+          [l for l in out.splitlines() if "saved" in l])
+    blob = open(path, "rb").read()
+    check("14 ... stamped 0, the host build's", blob[:4] == struct.pack("<I", 0), blob[:4])
+    msgs, _, _ = run("save2", ["300 midi 0xC0 4 0", "600 end"], {"DINGHY_BLOB0": path})
+    s4 = last(states(msgs), 450)
+    check("14 ... and read again: the fine turn kept (PEAK and 3/16)", s4 and s4["f"][PK] == 3, s4 and s4["f"])
+
+    # 15. VIEW: the page, the patch page's chosen cable, SEL held (what tools/fm1_record.py films the screen by)
+    msgs, _, _ = run("view", ["500 btn 8", "800 btn 6", "1100 enc 2 3", "1400 btn 6", "1700 enc 0 -2", "2000 btndown 3",
+                              "2300 btnup 3", "2600 btn 6", "2800 btndown 3", "2900 btnup 3", "3200 end"])
+    V = views(msgs)
+    for t, want, what in [(500, dict(page=0, cable=0, fine=0), "HOME: VCO 1's page"),
+                          (800, dict(page=9, cable=0, fine=0), "EDIT: the patch panel"),
+                          (1100, dict(page=9, cable=3, fine=0), "KNOB 1 three on: cable 3"),
+                          (1400, dict(page=8, cable=3, fine=0), "EDIT again: the ESP's page"),
+                          (1700, dict(page=6, cable=3, fine=0), "SELECT two back: EG 2's"),
+                          (2000, dict(page=6, cable=3, fine=1), "SEL held"),
+                          (2300, dict(page=6, cable=3, fine=0), "SEL let go"),
+                          (2600, dict(page=9, cable=3, fine=0), "EDIT: the patch panel, the cable kept")]:
+        d = after(V, t, t + 40)
+        check("15 VIEW within 40 ms: %s" % what, d and d[-1][1] == want, d)
+    check("15 SEL held on the patch page: not fine", not any(v["fine"] for _, v in after(V, 2600, 3200)), after(V, 2600, 3200))
+    check("15 no two VIEWs closer than 30 ms", gaps_ok(V, 30), [t for t, _ in V])
 
     shutil.rmtree(TMP, ignore_errors=True)
     print("%d checks, %d failed" % (checks, fails))

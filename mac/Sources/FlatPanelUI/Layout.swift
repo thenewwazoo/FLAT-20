@@ -19,7 +19,7 @@ enum Row { static let top: CGFloat = 107.5, selector: CGFloat = 111, second: CGF
 public enum Geometry {
     /// Main MS-20 front panel area.
     public static let panel = CGRect(x: 0, y: 0, width: 1545, height: 514)
-    /// Bottom strip for FM-1-only controls and extra VCO jacks.
+    /// Bottom strip for FM-1-only controls: the extra VCO jacks and LINE OUT.
     public static let strip = CGRect(x: 0, y: 514, width: 1545, height: 62)
     /// Keyboard and left cheek (mod wheel + momentary switch).
     public static let keys = CGRect(x: 0, y: 576, width: 1545, height: 224)
@@ -186,6 +186,8 @@ public enum Layout {
         // the FM-1's: not on an MS-20's panel
         .init(id: .output(.vco1), center: CGPoint(x: 1040, y: 545), label: "VCO 1", legend: nil, extra: true),
         .init(id: .output(.vco2), center: CGPoint(x: 1110, y: 545), label: "VCO 2", legend: nil, extra: true),
+        // the lead to the mixer (what the FM-1 plays): normalled to SIGNAL OUT, above it (Moving.normal draws that)
+        .init(id: .input(.lineOut), center: lineOut, label: "LINE OUT", legend: nil, extra: true, place: .at(-48, 0)),
     ]
 
     public static let lamps: [LampSpot] = [
@@ -198,6 +200,11 @@ public enum Layout {
 
     /// the trimmers' access holes beside the VCO knobs and under the filters' cutoffs (the original's)
     public static let holes: [CGPoint] = [U(116, 260), U(234, 260), U(116, 374), U(234, 374), U(118, 483), U(235, 483), U(372, 181), U(481, 181)]
+
+    /// LINE OUT *: in the strip, under SIGNAL OUT
+    public static let lineOut = CGPoint(x: 1497, y: 545)
+    /// no plug in LINE OUT: the FM-1 plays SIGNAL OUT, its normal
+    public static func lineOutNormalled(_ s: PatchState) -> Bool { !s.cables.contains { $0?.touches(.input(.lineOut)) == true } }
 
     public static func jack(_ id: JackID) -> JackSpot? { jacks.first { $0.id == id } }
 
