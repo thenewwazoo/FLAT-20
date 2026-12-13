@@ -623,6 +623,40 @@ static void test_vca(void)
     }
 }
 
+/* the MG's rectangle (KLM-127: IC15a's +13.5 V through D14, a 1S1555, and R145 4.3 k; R146 2.7 k to ground) into a load
+ * rt to vt (rt 0: nothing): J7's volts, with D14's drop at the current it carries (Toshiba's curve: Is 3.11 nA, n 1.739),
+ * by bisection on the drop */
+static double mg_rect_hi(double vt, double rt)
+{
+    double a = 0, z = 1, x = 0, j = 0, gt = rt > 0 ? 1 / rt : 0;
+    int i;
+    for (i = 0; i < 60; i++) {
+        x = 0.5 * (a + z);
+        j = ((13.5 - x) / 4.3e3 + vt * gt) / (1 / 4.3e3 + 1 / 2.7e3 + gt);
+        if (3.11e-9 * (exp(x / (1.739 * 0.02569)) - 1) > (13.5 - x - j) / 4.3e3) z = x; else a = x;
+    }
+    return j;
+}
+/* C22's current (0.1 uF) in one half of the MG, FREQUENCY p, WAVE FORM w (0 .. 1): IC15a's 13.5 V across R147 2.2 k,
+ * VR25 10 k, R148 48; R154 8.2 k; the conducting 2SK30A (Q17 rising, Q18 falling; O rank: IDSS 0.917 mA, VGS(off)
+ * 0.95 V, square law, its gate 0.5 V over the channel and fed 13 V through 10 M (R151 / R153): with the divider's
+ * current falling, against it rising); its part of VR26 1 M. Bisection on the channel's volts */
+static double mg_current(double p, double w, int up)
+{
+    double rl = 48 + p * 10e3, rh = 2.2e3 + (1 - p) * 10e3, vth = 13.5 * rl / 12248, rs = 8.2e3 + rl * rh / 12248;
+    double ra = (up ? w : 1 - w) * 1e6, b = 0.9165e-3 / (0.95 * 0.95), vo = 1.45, a = 0, z = vo, x = 0;
+    int i;
+    for (i = 0; i < 60; i++) {
+        double vn, id;
+        x = 0.5 * (a + z);
+        id = b * x * (2 * vo - x);
+        /* the node n between R154 and the channel; the gate over the channel's lower end (n rising, VR26's falling) */
+        vn = up ? -id * ra - x : id * ra + x;
+        if ((up ? (vth + vn) / rs - (13.0 - vn) / 10e6 : (vth - vn) / rs + (13.0 - (vn - x)) / 10e6) < id) z = x; else a = x;
+    }
+    return b * x * (2 * vo - x);
+}
+static double mg_hz(double p, double w) { return 1 / (0.1e-6 * 5.4 * (1 / mg_current(p, w, 1) + 1 / mg_current(p, w, 0))); }
 static void test_triggers(void)
 {
     ms20_patch_t p = init_patch();
@@ -748,8 +782,10 @@ static void test_kbd_trigger(void)
 static void test_trig_inputs(void)
 {
     ms20_patch_t p = init_patch();
-    const double vt = 0.65 * 133 / 33, rr = 4.3e3 * 2.7e3 / 7e3;   /* MG RECT: R145 4.3 k / R146 2.7 k */
-    double lo = loaded_to(0, rr, 15, 110e3), hi = loaded_to(5.2, rr, 15, 110e3), v, pv = 15;
+    const double vt = 0.65 * 133 / 33;
+    /* MG RECT: low, D14 off and R146 2.7 k alone (with 1.66 k for both, as before: 0.223 V); high, D14 at what it carries
+     * (mg_rect_hi: 5.127 V; a fixed 5.2 V behind 1.66 k gave 5.346) */
+    double lo = loaded_to(0, 2.7e3, 15, 110e3), hi = mg_rect_hi(15, 110e3), v, pv = 15;
     int sawlo = 0, sawhi = 0, both = 1;
     uint32_t i;
     CHECK(fabs(MS_VTRIG - vt) < 1e-4, "a trigger input turns at %.3f V", (double)MS_VTRIG);
@@ -772,7 +808,7 @@ static void test_trig_inputs(void)
     fresh(); ctl.gate = 0;
     for (i = 0, sawhi = 0; i < (uint32_t)(0.5 * MS_OUT_FS); i++) {
         ms20_render(&syn, &p, &ctl, buf, 1);
-        if (fabs(syn.jv[DST_TRIG] - loaded_to(5.2, rr, 15, 220e3)) < 0.002) sawhi = 1;
+        if (fabs(syn.jv[DST_TRIG] - mg_rect_hi(15, 220e3)) < 0.002) sawhi = 1;
         if (syn.gate1) sawhi = -1000;
     }
     CHECK(sawhi == 1, "a dummy plug in EG1 TRIG IN: TRIG IN against R193 alone, EG1 never fires");
@@ -789,11 +825,41 @@ static void test_panel(void)
     ms20_patch_t p = init_patch();
     uint32_t i, moved = 0, held = 0;
     double a, b;
-    /* the MG: 0.1 Hz .. 20 Hz, +-2.7 V; the rectangle +5 V while the triangle falls */
+    /* the MG: 0.092 Hz .. 20.07 Hz, +-2.7 V (R149 / R150 x 13.5 V); the rectangle 4.98 V (D14) while the triangle falls */
     p.p[P_MG_RATE] = 127; fresh(); tap_src = SRC_MG_TRI; run(&p, 2.0);
-    CHECK(fabs(pitch(tap, N(2.0)) / 20.2 - 1) < 0.04 && fabs(peak(tap, N(2.0)) - 2.7) < 0.02, "MG at 10: %.2f Hz, %.2f V", pitch(tap, N(2.0)), peak(tap, N(2.0)));
-    p.p[P_MG_RATE] = 0; fresh(); tap_src = SRC_MG_TRI; render(&p, N(11.8));
-    CHECK(fabs(pitch(tap, N(11.8)) / 0.096 - 1) < 0.08, "MG at 0: %.3f Hz", pitch(tap, N(11.8)));
+    CHECK(fabs(pitch(tap, N(2.0)) / mg_hz(1, 64 / 127.) - 1) < 0.005 && fabs(peak(tap, N(2.0)) - 2.7) < 0.02, "MG at 10: %.2f Hz (%.2f by the circuit), %.2f V",
+          pitch(tap, N(2.0)), mg_hz(1, 64 / 127.), peak(tap, N(2.0)));
+    /* FREQUENCY at 0: 53 mV from the divider, and the conducting FET's gate current (13 V / 10 M, R151 / R153) is a
+     * fifth of C22's: with it, the fall is faster than the rise (the old model, without it: the same, 0.0964 Hz) */
+    p.p[P_MG_RATE] = 0; fresh(); tap_src = SRC_MG_TRI; render(&p, N(7.0));
+    a = (tap[N(2.5)] - tap[N(0.5)]) / 2.0;          /* rising from 0 to 2.7 V for 3.3 s */
+    b = (tap[N(4.0)] - tap[N(6.0)]) / 2.0;          /* then falling, from 3.3 s to 7.6 s */
+    CHECK(fabs(a / (mg_current(0, 64 / 127., 1) / 0.1e-6) - 1) < 0.005 && fabs(b / (mg_current(0, 64 / 127., 0) / 0.1e-6) - 1) < 0.005,
+          "MG at 0: rising %.4f V/s, falling %.4f V/s (%.4f, %.4f by the circuit: %.3f Hz, rising %.1f %% of it)", a, b,
+          mg_current(0, 64 / 127., 1) / 0.1e-6, mg_current(0, 64 / 127., 0) / 0.1e-6, mg_hz(0, 64 / 127.),
+          100 * mg_hz(0, 64 / 127.) * 5.4 * 0.1e-6 / mg_current(0, 64 / 127., 1));
+    /* WAVE FORM at 10 (all of VR26 on Q17's side): the rise at FREQUENCY 0 is the gate current's, 20 % slower than
+     * the divider's alone */
+    p.p[P_MG_WAVE] = 127; fresh(); tap_src = SRC_MG_TRI; render(&p, N(2.5));
+    a = (tap[N(2.0)] - tap[N(0.5)]) / 1.5;
+    CHECK(fabs(a / (mg_current(0, 1, 1) / 0.1e-6) - 1) < 0.005, "MG at 0, WAVE FORM 10: rising %.4f V/s (%.4f by the circuit)", a, mg_current(0, 1, 1) / 0.1e-6);
+    /* the rectangle: D14 at 1.84 mA, open; LED1 lit while the triangle rises (IC15b high), the rectangle 0 V */
+    p = init_patch(); p.p[P_MG_RATE] = K(5); fresh(); tap_src = SRC_MG_RECT; blk = 1;
+    for (i = 0, a = 0, b = 1; i < N(0.3); i++) {
+        ms20_render(&syn, &p, &ctl, buf, 1);
+        if (syn.sv[SRC_MG_RECT] > a) a = syn.sv[SRC_MG_RECT];
+        if ((syn.lamp & 1u) != syn.mg_up || (syn.mg_up && syn.sv[SRC_MG_RECT] != 0.f)) b = 0;
+    }
+    CHECK(fabs(a - mg_rect_hi(0, 0)) < 0.002, "MG rectangle, nothing in J7: %.4f V (%.4f by D14's curve)", a, mg_rect_hi(0, 0));
+    CHECK(b == 1, "LED1 (the MG lamp) is lit while the triangle rises and the rectangle is at 0 V");
+    /* TOTAL's normal is J3's tip: R72 100 k on R144 1 k (0.990 of the triangle); with J3 into MODULATION VCA's
+     * SIGNAL IN (100 k) as well, 50 k on it (0.980). IC6 follows it: x 1 */
+    p = init_patch(); fresh(); blk = 1; run(&p, 0.01);
+    a = syn.jv[DST_TOTAL] / syn.sv[SRC_MG_TRI];
+    cable(&p, 0, SRC_MG_TRI, DST_MVCA_IN); run(&p, 0.01);
+    b = syn.jv[DST_TOTAL] / syn.sv[SRC_MG_TRI];
+    CHECK(fabs(a - 100 / 101.) < 1e-5 && fabs(b - 50 / 51.) < 1e-5, "TOTAL's normal: %.4f of the MG's triangle, %.4f with J3 patched as well", a, b);
+    p = init_patch();
     p.p[P_MG_RATE] = K(5); p.p[P_MG_WAVE] = 127; fresh(); tap_src = SRC_MG_RECT; run(&p, 2.0);
     for (i = 0, a = 0; i < N(2.0); i++) a += tap[i] > 2.5;
     b = pitch(tap, N(2.0));

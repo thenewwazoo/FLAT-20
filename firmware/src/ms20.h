@@ -329,6 +329,18 @@ static const float MS20_TRI[66] = {
  * the same law) */
 #define D22_IS 3.11e-9f
 #define D22_NVT (1.739f * 0.02569f)
+/* a 1S1555 in series with r, a volts across the two (a > 0): the diode's volts x, a - x = r Is (e^(x / nVT) - 1). Newton
+ * from x's upper bound nVT ln(1 + a / (r Is)), which it comes down from monotonically (D22, D14) */
+static inline float ms_d1555(float a, float r)
+{
+    float x = D22_NVT * 0.6931472f * ms_log2(1.f + a / (r * D22_IS)), e;
+    uint32_t it;
+    for (it = 0; it < 3u; it++) {
+        e = D22_IS * ms_exp2(x * (1.442695f / D22_NVT));
+        x -= (a - x - r * (e - D22_IS)) / (-1.f - r * e * (1.f / D22_NVT));
+    }
+    return x;
+}
 static const float MS20_VCA[258] = {
     -40.000f, -25.980f, -23.469f, -21.184f, -18.941f, -16.706f, -14.475f, -12.253f, -10.065f, -8.011f, -6.310f,
     -5.094f, -4.259f, -3.661f, -3.207f, -2.846f, -2.549f, -2.298f, -2.080f, -1.889f, -1.719f, -1.565f, -1.425f,
@@ -609,6 +621,72 @@ static void ms20_init(ms20_t *s)
     s->hp_t = s->lp_t = 0.01f;
 }
 
+/* ---- The modulation generator (KLM-127, page 3).
+ *  - IC14 (TL081, pin 3 on ground: the "PW" box under its ground symbol names the ground's return, as "FG-1" does at J6)
+ *    integrates into C22 0.1 uF. IC15a (1/2 4558, pin 2 on ground) is a Schmitt trigger: R149 20 k from IC14's output
+ *    and R150 100 k from its own to pin 3, so it turns where IC14 is at -/+ R149 / R150 x 13.5 V: +-2.7 V, the
+ *    triangle's peaks. IC15a high (+13.5 V): the integrator's input is positive and the triangle falls.
+ *  - FREQUENCY: IC15a's output across R147 2.2 k, VR25 10 k B and R148 48 to ground; the wiper (lo = R148 + p VR25 under
+ *    it, hi = R147 + (1 - p) VR25 over it) is a source of 13.5 lo / 12248 behind lo || hi, through R154 8.2 k to the
+ *    node joining Q17's and Q18's channels. The other end of Q17's channel is one end of VR26 (WAVE FORM, 1 M B), of
+ *    Q18's the other; VR26's wiper is IC14's pin 2. One FET conducts at a time: the current goes through the part of
+ *    VR26 on its side (w 1 M for Q17, (1 - w) 1 M for Q18), the other part hangs from the wiper and carries nothing.
+ *  - Q17 / Q18: 2SK30A. The schematic gives no rank; the parts list has 2SK-30(O) x 4 and 2SK-30(GR) x 4, and the others
+ *    drawn are F1 (KLM-128), Q23, Q1, Q12 "K30A(GR)" and Q5, Q8 "K30A(O)": Q17 and Q18 are the last two O's. Q18's gate:
+ *    R153 10 M from IC15a's output; Q17's: R151 10 M from IC15b's (IC15b, pin 5 on ground, inverts IC15a: it also
+ *    drives R152 4.7 k and LED1 to -15 V, the panel's MG lamp, lit while IC15b is high: IC15a low, the triangle rising;
+ *    at -13.5 V it leaves 1.5 V across R152 and LED1, under a LED's drop: dark. IC15a never sees that load). So Q18
+ *    conducts while IC15a is high (the fall), Q17 while it is low (the rise); the other's gate is at -13.5 V, 2.5 V or
+ *    more under its channel: off (VGS(off) is -0.95 V in the O rank). The conducting FET's gate, pulled up through 10 M,
+ *    stands a junction's drop over the lower end of its channel, and (13.5 - MG_VGF - that end) / 10 M (1.3 uA) goes
+ *    into the channel: in the fall it adds to the integrator's current, in the rise it takes from it. Its share is R154
+ *    and the divider against VR26's part: at FREQUENCY 0 (53 mV from the divider) it is 20 % of the current, and the
+ *    triangle rises for 60 % of the cycle at WAVE FORM 5 (0.092 Hz); at the ends of WAVE FORM the long half is 20 % slower
+ *    or faster (0.077 .. 0.115 Hz). With the channel's resistance, WAVE FORM moves the rate 2.08 .. 2.12 Hz at
+ *    FREQUENCY 1, 20.05 .. 20.10 Hz at 10 (without the FETs' parts the rate stands still).
+ *  - The channel: Toshiba's 2SK30ATM sheet, IDSS 0.6 .. 1.4 mA in the O rank (A: the geometric middle, 0.917 mA), and
+ *    its typical VGS(off) against IDSS (a straight line on log-log, 1.0 V at 1 mA, 0.5 V at 0.3 mA, 2.65 V at 6 mA):
+ *    0.95 V. The square law with those (the sheet's ID - VDS curves at VGS 0, IDSS 2.75 mA, bear it out: 1.1 mA at
+ *    0.4 V against 1.09), the gate MG_VGF over the source: ID = IDSS / Vp^2 (2 (Vp + Vgf) VDS - VDS^2), 340 ohms at
+ *    the start, more as it carries (0.4 V at the 1.05 mA of FREQUENCY 10 with WAVE FORM at an end), saturating at
+ *    2.1 mA (never reached). Solved for each half with the rest of the loop (ms20_mg_i). The TL081's offset (3 mV typ.,
+ *    either sign) would tilt the slowest triangle some 6 %: not modelled (A: it is a unit's, not the circuit's).
+ *  - The rectangle: IC15a's output through D14 (1S1555) and R145 4.3 k, R146 2.7 k to ground: J7. D14 conducts while
+ *    IC15a is high: 13.5 V less D14's drop at the current it carries (1.84 mA open: 0.594 V, 4.98 V at J7 behind
+ *    1.66 k; solved with whatever is patched, ms20_render); while IC15a is low D14 is off and J7 is R146 alone, 0 V
+ *    behind 2.7 k.
+ *  - The triangle: IC14's output through R144 1 k to J3 (MS_ROUT), whose tip is also TOTAL's normal (J4: R72 100 k to
+ *    ground, R71 10 k into IC6, a follower): ms20_nets joins them while nothing is in J4. */
+#define MG_C22 0.1e-6f
+#define MG_TH (KT_VSAT * 20e3f / 100e3f)            /* R149, R150: the Schmitt's turns, +-2.7 V */
+#define MG_R147 2.2e3f
+#define MG_VR25 10e3f
+#define MG_R148 48.f
+#define MG_R154 8.2e3f
+#define MG_VR26 1e6f
+#define MG_RG 10e6f                                 /* R151 (Q17's gate), R153 (Q18's) */
+#define MG_IDSS 0.9165e-3f                          /* 2SK30A, O rank: sqrt(0.6 x 1.4) mA (A: where in it) */
+#define MG_VP 0.95f                                 /* its VGS(off), the sheet's typical line at that IDSS */
+#define MG_VGF 0.5f                                 /* a gate junction forward at ~1.3 uA (A: no sheet gives it; +-0.1 V moves the gate's current 0.8 %) */
+#define MG_R145 4.3e3f
+#define MG_R146 2.7e3f
+#define MG_K146 (MG_R146 / (MG_R145 + MG_R146))
+#define MG_R144 1e3f
+#define MG_R72 100e3f                               /* TOTAL's (J4) R72, on J3's tip through its normal */
+/* the current into C22 in one half: vth the divider's volts (its size), rs R154 plus its resistance, ra VR26's part on
+ * the conducting FET's side; up: Q17 (the rise, the gate's current against the divider's), else Q18. x the channel's
+ * volts: the node's current law, I (1 + ra / rs + ra / RG) = vth / rs +- (13.5 - Vgf) / RG - x (1 / rs [+ 1 / RG
+ * rising]), against the square law I = b x (2 Vo - x): concave and rising in x, so Newton from 0 climbs to it */
+static float ms20_mg_i(float vth, float rs, float ra, uint32_t up)
+{
+    const float b = MG_IDSS / (MG_VP * MG_VP), vo = MG_VP + MG_VGF, ig = (KT_VSAT - MG_VGF) / MG_RG;
+    float d = 1.f + ra / rs + ra / MG_RG, k = vth / rs + (up ? -ig : ig), c = 1.f / rs + (up ? 1.f / MG_RG : 0.f), x = 0.f;
+    uint32_t it;
+    if (b * vo * vo * d - k + vo * c <= 0.f) return b * vo * vo;   /* (saturated: not with these parts) */
+    for (it = 0; it < 6u; it++) x -= (b * x * (2.f * vo - x) * d - k + x * c) / (2.f * b * (vo - x) * d + c);
+    return b * x * (2.f * vo - x);
+}
+
 /* ---- Patch panel network solver
  * Each output is a Thevenin source behind its output resistor; each plugged input sees its internal bias
  * voltage and impedance (normal broken). Connected jack groups resolve to sum(V / R) / sum(1 / R),
@@ -618,7 +696,7 @@ static const float MS_ROUT[MS_NSRC] = {             /* ohms */
     [SRC_KBD_CV] = 100.f,                           /* R46 */
     [SRC_KBD_TRIG] = 1660.f,                        /* (ms20_rout: with D11; R82 4.3 k, R81 2.7 k) */
     [SRC_MG_TRI] = 1000.f,                          /* R144 */
-    [SRC_MG_RECT] = 1660.f,                         /* R145 4.3 k, R146 2.7 k */
+    [SRC_MG_RECT] = 1659.f,                         /* (ms20_rout: with D14; R145 4.3 k || R146 2.7 k, or R146 alone) */
     [SRC_EG1] = 667.f,                              /* R19 1 k, R18 2 k */
     [SRC_EG1_REV] = 1350.f,                         /* R164, R165 2.7 k */
     [SRC_EG2_REV] = 1000.f,                         /* R170 */
@@ -677,12 +755,15 @@ static const float MS_TERM[MS_NDST][2] = {          /* volts, ohms */
 static inline float ms20_knob01(const ms20_patch_t *pt, uint32_t k) { return (float)ms20_knob(pt, k) * (1.f / (float)MS_KNOB_MAX); }
 /* An output's resistance where a knob, the wheel or a diode sets it (MS_ROUT has the rest). SIGNAL OUT: see MS_PH_R.
  * KBD TRIG OUT: d11, IC18's output above D11's drop (1.66 k), or not (D11 off: R81 2.7 k alone; see KT_VSAT).
+ * MG OUT (rectangle): d14, IC15a high, D14 conducting (R145 || R146, 1.66 k), or not (R146 2.7 k alone; see MG_C22).
  * F-V CV OUT: R36 470 from IC3 to CV ADJUST's top, VR4 10 k A, R38 1 k under it; the wiper sees both sides: 451 ohms
  * at 10, 913 at 0, 2.9 k between. WHEEL: a 10 k B pot from +15 V to -15 V with its middle tap on ground (the
  * KLM-128's CONTROL WHEEL); the wiper is on one half, u = |V| / 15 of the way from the tap: 5 k u (1 - u), so 0 at
  * rest (the tap itself: taken as a contact, 1 ohm, as the momentary switch is) and 1.11 k at +-5 V */
-static float ms20_rout(uint32_t i, const ms20_patch_t *pt, float wheel_v, uint32_t d11)
+static float ms20_rout(uint32_t i, const ms20_patch_t *pt, float wheel_v, uint32_t d11, uint32_t d14)
 {
+    if (i == SRC_MG_RECT)                           /* J7: R145 || R146 through D14, or R146 alone with D14 off */
+        return d14 ? MG_R145 * MG_K146 : MG_R146;
     if (i == SRC_KBD_TRIG)                          /* TRIG OUT: R82 4.3 k || R81 2.7 k through D11, or R81 alone with D11 off */
         return d11 ? KT_R82 * KT_R81 / (KT_R82 + KT_R81) : KT_R81;
     if (i == SRC_ESP_FV) {
@@ -730,7 +811,7 @@ typedef struct {
     float c[MS_NCABLE * 2 + 1], w[MS_NCABLE * 2 + 1][MS_NCABLE * 2];
 } ms20_nets_t;
 
-static void ms20_nets(ms20_nets_t *nt, const ms20_patch_t *pt, uint32_t btn, float wheel_v, uint32_t d11)
+static void ms20_nets(ms20_nets_t *nt, const ms20_patch_t *pt, uint32_t btn, float wheel_v, uint32_t d11, uint32_t d14)
 {
     uint8_t root[MS_NJACK], used[MS_NJACK], id[MS_NJACK];
     uint32_t i, j;
@@ -757,6 +838,14 @@ static void ms20_nets(ms20_nets_t *nt, const ms20_patch_t *pt, uint32_t btn, flo
             root[b] = (uint8_t)a;
         }
     }
+    {                                               /* TOTAL's normal (J4): nothing in it, its tip is J3's (R72 on the MG's triangle) */
+        uint32_t a = MS_JACK_OUT(SRC_MG_TRI), b = MS_JACK_IN(DST_TOTAL);
+        if (!used[b]) {
+            used[a] = used[b] = 1;
+            while (root[a] != a) a = root[a];
+            root[b] = (uint8_t)a;
+        }
+    }
     for (i = 1; i < MS_NJACK; i++) {                /* each set: its conductances and the voltages behind them */
         uint32_t r = i, k;
         float g;
@@ -775,7 +864,7 @@ static void ms20_nets(ms20_nets_t *nt, const ms20_patch_t *pt, uint32_t btn, flo
                 if (btn) nt->w[k][0] += 1.f;           /* (1 ohm to 0 V: c gains nothing) */
             } else if (nt->nout[k] < MS_NCABLE * 2 - 1u) {
                 nt->onet[i] = (uint8_t)k;
-                g = 1.f / ms20_rout(i, pt, wheel_v, d11);
+                g = 1.f / ms20_rout(i, pt, wheel_v, d11, d14);
                 nt->out[k][1u + nt->nout[k]] = (uint8_t)i;
                 nt->w[k][1u + nt->nout[k]] = g;
                 nt->nout[k]++;
@@ -828,11 +917,11 @@ static void ms20_render(ms20_t *s, const ms20_patch_t *pt, const ms20_ctl_t *ctl
     float c1, c2, e2f, hp_base, lp_base, a_fm_mg, a_fm_eg, a_hp_mg, a_hp_eg, a_lp_mg, a_lp_eg, lv1, lv2, rs1, rs2, sc = 0.f, sc2 = 0.f, voff1, voff2;
     float esp_g, esp_k17, esp_klo, esp_khi, esp_kfv, esp_thr, esp_adj, wheel_v = (float)ctl->wheel * (5.f / 127.f);
     uint32_t i, w1 = pt->p[P_V1WAVE] >> 5, w2 = pt->p[P_V2WAVE] >> 5, pw, esp_on, kgate = ctl->gate, btn = ctl->button;
-    uint32_t ph1 = s->ph1, ph2 = s->ph2, d11 = s->kt18 > KT_VD;
+    uint32_t ph1 = s->ph1, ph2 = s->ph2, d11 = s->kt18 > KT_VD, d14 = !s->mg_up;
     /* C17's step a sample (see KT_VSAT): it sees R85 to IC13 and R84 + R83 to IC18, so e^(-1 / (fs C17 (R85 || 11 M))) */
     const float kt_e = ms_exp2(-1.442695f / (MS_FS * KT_C17 * (KT_R85 * (KT_R84 + KT_R83) / (KT_R85 + KT_R84 + KT_R83))));
 
-    ms20_nets(&nets, pt, btn, wheel_v, d11);
+    ms20_nets(&nets, pt, btn, wheel_v, d11, d14);
     kbd = (float)n * (1.f / 900.f);                 /* the knobs glide to their places in some 20 ms (a detent is a step otherwise) */
     if (kbd > 1.f)
         kbd = 1.f;
@@ -883,17 +972,16 @@ static void ms20_render(ms20_t *s, const ms20_patch_t *pt, const ms20_ctl_t *ctl
         k_vcf = 1.f / (1.f + EG_R161 * g);
     }
 
-    /* The modulation generator: an integrator (C22 0.1 uF) and a Schmitt trigger (R149 20 k / R150 100 k: it turns at
-     * +-2.7 V, 5.4 V peak to peak). FREQUENCY (VR25, 10 k B, between R147 2.2 k and R148 48) takes a part of the
-     * trigger's +-13.5 V; WAVE FORM (VR26, 1 M B, wiper fed through R154 8.2 k) is the integrator's resistor, one
-     * half for the way up and the other for the way down: the sum is constant, so the rate does not move with the
-     * shape. 0.1 Hz .. 20 Hz. */
+    /* The modulation generator (see MG_C22): C22's current in each half, through FREQUENCY's divider (VR25 between
+     * R147 and R148, off IC15a's +-13.5 V), R154, the conducting FET (Q17 rising, Q18 falling) with its gate's current
+     * (R151 / R153), and its part of WAVE FORM (VR26). 0.092 .. 20.07 Hz at WAVE FORM 5. */
     {
+        const float rt = MG_R147 + MG_VR25 + MG_R148;
         float p = sm[P_MG_RATE], w = sm[P_MG_WAVE];
-        float lo = 48.f + p * 10e3f, hi = 2.2e3f + (1.f - p) * 10e3f;
-        float vth = 13.5f * lo / 12248.f, rth = lo * hi / 12248.f + 8.2e3f;
-        mg_su = vth / ((w * 1e6f + rth) * 0.1e-6f * MS_FS);          /* volts a sample, rising */
-        mg_sd = vth / (((1.f - w) * 1e6f + rth) * 0.1e-6f * MS_FS);
+        float lo = MG_R148 + p * MG_VR25, hi = MG_R147 + (1.f - p) * MG_VR25;
+        float vth = KT_VSAT * lo / rt, rs = MG_R154 + lo * hi / rt;
+        mg_su = ms20_mg_i(vth, rs, w * MG_VR26, 1u) * (1.f / (MG_C22 * MS_FS));          /* volts a sample, rising */
+        mg_sd = ms20_mg_i(vth, rs, (1.f - w) * MG_VR26, 0u) * (1.f / (MG_C22 * MS_FS));
     }
 
     be_hp = ms20_peak(sm[P_HP_PEAK]);
@@ -961,18 +1049,21 @@ static void ms20_render(ms20_t *s, const ms20_patch_t *pt, const ms20_ctl_t *ctl
     esp_adj = (1.f + 10.f * ms_taper(sm[P_ESP_CV])) * (1.f / 11.47f); /* CV ADJUST: VR4 10 k A over R38 1 k, R36 470 above */
 
     for (i = 0; i < 2u * n; i++) {
-        float mg_rect, v_tb, v_freq, cv, cv2, fm, o1, o2, sq1, x, y, g, e1v, vw, white, pink, f, u, vx, v;
+        float v_tb, v_freq, cv, cv2, fm, o1, o2, sq1, x, y, g, e1v, vw, white, pink, f, u, vx, v;
         uint32_t inc1, inc2, g1, g2;
 
         /* the modulation generator */
         if (s->mg_up) {
             s->mg += mg_su;
-            if (s->mg >= 2.7f) { s->mg = 2.7f - (s->mg - 2.7f) * (mg_sd / mg_su); s->mg_up = 0; }
+            if (s->mg >= MG_TH) { s->mg = MG_TH - (s->mg - MG_TH) * (mg_sd / mg_su); s->mg_up = 0; }
         } else {
             s->mg -= mg_sd;
-            if (s->mg <= -2.7f) { s->mg = -2.7f + (-2.7f - s->mg) * (mg_su / mg_sd); s->mg_up = 1; }
+            if (s->mg <= -MG_TH) { s->mg = -MG_TH + (-MG_TH - s->mg) * (mg_su / mg_sd); s->mg_up = 1; }
         }
-        mg_rect = s->mg_up ? 0.f : 5.2f;            /* the trigger's output through R145 4.3 k / R146 2.7 k, D14: high while the triangle falls */
+        if ((s->mg_up == 0u) != d14) {             /* IC15a turns: D14 with it, J7's resistance, every set it is in */
+            d14 = !d14;
+            ms20_nets(&nets, pt, btn, wheel_v, d11, d14);
+        }
 
         /* The noise generator (ms20_noise: TR3's junction through TR2 and IC4, 5 V p-p at W.NOISE). "Pink" is IC4's
          * output through R35 6.8 k into an integrator leaking through R28 220 k (C2 0.022 uF): 6 dB an octave from 33 Hz on, not 3. */
@@ -995,7 +1086,7 @@ static void ms20_render(ms20_t *s, const ms20_patch_t *pt, const ms20_ctl_t *ctl
             s->kt18 = v18 + ms_clamp(t - v18, -KT_SLEW, KT_SLEW);
             if ((s->kt18 > KT_VD) != d11) {         /* D11 turns: TRIG OUT's resistance changes, so does every set it is in */
                 d11 = !d11;
-                ms20_nets(&nets, pt, btn, wheel_v, d11);
+                ms20_nets(&nets, pt, btn, wheel_v, d11, d14);
             }
         }
         /* the triggers. TRIG IN's switch puts R80 (IC18) on its tip, EG1 TRIG IN's puts TRIG IN's tip on its own (so with
@@ -1082,7 +1173,7 @@ static void ms20_render(ms20_t *s, const ms20_patch_t *pt, const ms20_ctl_t *ctl
         s->sv[SRC_KBD_CV] = s->cv;
         s->sv[SRC_KBD_TRIG] = d11 ? (s->kt18 - KT_VD) * (KT_R81 / (KT_R82 + KT_R81)) : 0.f;   /* D11, R82, R81 */
         s->sv[SRC_MG_TRI] = s->mg;
-        s->sv[SRC_MG_RECT] = mg_rect;
+        s->sv[SRC_MG_RECT] = 0.f;                   /* (D14: solved with the sets, below) */
         s->sv[SRC_EG1] = e1v + 5.f;                 /* EG1 OUT (IC18b, R19 1 k, R18 2 k to +15 V) and the panel's legend: 0 V, up to +5 V */
         s->sv[SRC_EG1_REV] = -e1v;                  /* IC18a, R164 / R165: C38's half, +5 V at rest, down to 0 V */
         s->sv[SRC_EG2_REV] = -e2f;                  /* IC20a, R170: SUSTAIN at 0, 0 V down to -5.42 V */
@@ -1101,6 +1192,23 @@ static void ms20_render(ms20_t *s, const ms20_patch_t *pt, const ms20_ctl_t *ctl
                 for (q = 1; q <= nets.nout[k]; q++) v2 += nets.w[k][q] * s->sv[nets.out[k][q]];
                 nv[k] = v2;
             }
+            /* MG OUT's rectangle (J7, see MG_C22), IC15a high: 13.5 V through D14 and R145, R146 to ground, and the set J7
+             * is in (its voltage j0 without J7, J7's share w of its conductance): J = j0 + w k (13.5 - x), k = R146 /
+             * (R145 + R146), so D14 carries (13.5 - x - J) / R145 = (A - x) / r, r = R145 / (1 - w k), A = 13.5 -
+             * j0 / (1 - w k). Nothing in J7: w = 1, j0 = 0 (R145 + R146, 7 k: 1.84 mA, 0.594 V, 4.98 V). */
+            if (d14) {
+                uint32_t m = nets.onet[SRC_MG_RECT];
+                float w = 1.f, j0 = 0.f, r, a, x;
+                if (m != 255u) {
+                    for (q = 1; q <= nets.nout[m]; q++) if (nets.out[m][q] == SRC_MG_RECT) w = nets.w[m][q];
+                    j0 = nv[m];
+                }
+                r = MG_R145 / (1.f - w * MG_K146);
+                a = KT_VSAT - j0 * r * (1.f / MG_R145);
+                x = a > 0.f ? ms_d1555(a, r) : a;   /* (a <= 0: something holds J7 over it; D14 carries nothing) */
+                s->sv[SRC_MG_RECT] = (KT_VSAT - x) * MG_K146;
+                if (m != 255u) nv[m] += w * s->sv[SRC_MG_RECT];
+            }
             /* INITIAL GAIN (J22): D22 into node B, solved here as the set it is in sees it: the set's own voltage vn
              * behind its resistance rn, then the diode, then node B: R125 to EG2, R122 to ground and R124 to the base
              * (at Vbe), 83.3 k to vb0. A - x = (rn + 83.3 k) Is (exp(x / nVT) - 1), A = vn - vb0, x D22's volts:
@@ -1112,14 +1220,9 @@ static void ms20_render(ms20_t *s, const ms20_patch_t *pt, const ms20_ctl_t *ctl
                 float gs = nets.w[m][0];
                 if (gs > 0.f) {
                     const float rb = 1.f / (1.f / 100e3f + 1.f / 1e6f + 1.f / VCA_RB);   /* R125, R122, R124 */
-                    float r = 1.f / gs + rb, a = nv[m] - rb * (s->e2 * (1.f / 100e3f) + s->vca_vbe * (1.f / VCA_RB)), x, e;
+                    float r = 1.f / gs + rb, a = nv[m] - rb * (s->e2 * (1.f / 100e3f) + s->vca_vbe * (1.f / VCA_RB)), x;
                     if (a > 0.f) {
-                        uint32_t it;
-                        x = D22_NVT * 0.6931472f * ms_log2(1.f + a / (r * D22_IS));
-                        for (it = 0; it < 3u; it++) {
-                            e = D22_IS * ms_exp2(x * (1.442695f / D22_NVT));
-                            x -= (a - x - r * (e - D22_IS)) / (-1.f - r * e * (1.f / D22_NVT));
-                        }
+                        x = ms_d1555(a, r);
                         s->d22_i = (a - x) / r;
                         nv[m] -= s->d22_i / gs;
                     }
@@ -1205,11 +1308,11 @@ static void ms20_render(ms20_t *s, const ms20_patch_t *pt, const ms20_ctl_t *ctl
             s->sv[SRC_ESP_FV] = ms_clamp(s->esp_f2, -13.5f, 13.5f) * esp_adj;
         }
 
-        /* The VCOs. TOTAL (wired to the MG's triangle) goes through a buffer with 10 k / 100 k in front of it (0.909)
-         * to the three MG / T.EXT knobs; FREQ (wired to EG1) to EG1 / EXT. VCO 1 + 2 CV IN is wired to the keyboard,
+        /* The VCOs. TOTAL (J4: R72 100 k to ground, R71 10 k into IC6, a follower: x 1; with nothing in it, J3's tip,
+         * the MG's triangle behind R144, 0.990 of it: ms20_nets) to the three MG / T.EXT knobs; FREQ (wired to EG1) to EG1 / EXT. VCO 1 + 2 CV IN is wired to the keyboard,
          * VCO 2 CV IN to VCO 1 + 2 CV IN: a plug there gives VCO 2 a voltage of its own. Below its offset (ms20_voff:
          * about 0 V) a VCO stops. */
-        v_tb = MS_IN(DST_TOTAL, s->mg) * 0.909f;
+        v_tb = MS_IN(DST_TOTAL, s->mg * (MG_R72 / (MG_R72 + MG_R144)));
         v_freq = MS_IN(DST_FREQ, e1v * k_freq);
         cv = MS_IN(DST_VCO_CV, s->cv);
         cv2 = MS_IN(DST_VCO2_CV, cv);
@@ -1371,9 +1474,9 @@ static void ms20_render(ms20_t *s, const ms20_patch_t *pt, const ms20_ctl_t *ctl
             }
         }
     }
-    /* the panel's lamps (ms20_link.h): the MG's, the keyboard trigger's (LED2, lit by IC18 low: see KT_VSAT), the ESP's
-     * TRIG and PEAK */
-    s->lamp = (uint8_t)((s->mg_up ? 0u : 1u) | (s->kt18 < 0.f ? 2u : 0u) | (esp_on && s->esp_gate ? 4u : 0u) | (esp_on && s->esp_pk ? 8u : 0u));
+    /* the panel's lamps (ms20_link.h): the MG's (LED1, lit by IC15b high: the triangle rising; see MG_C22), the
+     * keyboard trigger's (LED2, lit by IC18 low: see KT_VSAT), the ESP's TRIG and PEAK */
+    s->lamp = (uint8_t)((s->mg_up ? 1u : 0u) | (s->kt18 < 0.f ? 2u : 0u) | (esp_on && s->esp_gate ? 4u : 0u) | (esp_on && s->esp_pk ? 8u : 0u));
     if (!(s->out_lp - s->out_lp == 0.f)) {         /* not a number, whatever made it: the signal path starts again */
         ms20_k35_t z = {0.f, 0.f, 0.f, 0.f, 0.f};
         s->hp = s->lp = z;

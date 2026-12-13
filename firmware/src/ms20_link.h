@@ -13,7 +13,7 @@
  *   TYPE 2, LIVE    gate note wheel_hi wheel_lo button lamps
  *                   gate: key active (or held); note: 0..127 active note (127 with gate=0 means none);
  *                   wheel: (wheel + 127) as 14-bit value (-127..127 = -5..+5 V);
- *                   button: momentary switch; lamps: bit 0 = MG, bit 1 = KBD trig (LED2: IC18), bit 2 = ESP trig, bit 3 = ESP peak.
+ *                   button: momentary switch; lamps: bit 0 = MG (LED1: lit while the triangle rises), bit 1 = KBD trig (LED2: IC18), bit 2 = ESP trig, bit 3 = ESP peak.
  *   TYPE 4, VIEW    page cable flags
  *                   what the screen shows: page 0..NPAGE-1 (flat20.c PAGE; the last is the patch panel), the patch page's
  *                   chosen cable 0..NCABLE-1, flags bit 0 = SEL held on a knob page (the readings to the sixteenth).
