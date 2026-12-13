@@ -15,7 +15,13 @@ All internal signals in the engine are represented in real MS-20 voltages. Most 
 
 | Circuit block | Source | Model in `ms20.h` |
 | --- | --- | --- |
-| Keyboard resistor ladder (1% resistors, read from top end) | D (1) | High-note priority; single trigger held while any key is down |
+| Keyboard resistor ladder (1% resistors, 403 Ω / 427 Ω a step, 61.9 kΩ to ground at each tap, 6.8 kΩ at the foot; a key puts +15 V on its tap, read from the top end; VR4 100 kΩ B + R33 68 kΩ, R34 2.94 kΩ / R35 4.27 kΩ into IC4) | D (1) | High-note priority (the highest closed tap holds the top): `flat20.c`'s held-key list. The ladder's top is 0 V with no key, `KBD CV × (R34 + R35) / R35` = 1.69 V (lowest C) to 13.5 V with one |
+| Key detector: IC13 (½ 4558) compares the ladder's top (via R141 100 kΩ, pin 2) with R88 33 kΩ / R87 1 kΩ off +15 V (pin 3) = 0.441 V; no hysteresis, no RC | D (1) | Output +13.5 V with no key, −13.5 V with any (every key is over 0.441 V; FLAT-20's notes below the lowest C are taken as keys the same). A legato change moves the ladder from one key's voltage to another's, never below 0.441 V: IC13 does not move, so **no retrigger** |
+| Trigger delay: IC13 → R85 (1 MΩ) → C17 (0.01 µF) → R84 (1 MΩ) → IC18 (½ 4558) pin 5, pin 6 on ground, R83 (10 MΩ) pin 7 → pin 5 (hysteresis) | D (1); NJM4558 data sheet (slew 1 V/µs typ.) | C17 sees R85 to IC13 and R84 + R83 to IC18: τ = C17 (R85 ∥ 11 MΩ) = 9.17 ms toward (11·V13 + V18)/12; IC18 turns at C17 = −V18/10 (∓1.35 V). From rest: τ ln((24.75)/(9.9)) = τ ln 2.5 = **8.40 ms** after the key, and the same 8.40 ms after it is let go (symmetric; the op-amps' swing cancels out of it, so only R83, R84, R85 and C17 set it). Both op-amps slew at 1 V/µs (+0.03 ms to the edges). A key shorter than 8.4 ms gives no trigger; a gap shorter than 8.4 ms between keys does not end the trigger; after a short gap C17 has not recovered, so the next delay is shorter (7.96 ms after a 30 ms gap). Output swing ±13.5 V (**A**: NJM4558 ±13 V typ. into 2 kΩ, ±14 V into 10 kΩ, at ±15 V; it does not enter the delay) |
+| `KBD TRIG OUT` (J32): IC18 → D11 → R82 (4.3 kΩ) / R81 (2.7 kΩ) | D (1) ("+5V / 0" drawn at J32) | (13.5 − 0.65) × 2.7 / 7.0 = **4.96 V** behind 1.66 kΩ while D11 conducts; with a key D11 is off: 0 V behind R81 (2.7 kΩ) alone. The jack's resistance follows D11 (`ms20_rout`). D11's drop 0.65 V (**A**: silicon junction) |
+| EGs' normal: IC18 → R80 (100 kΩ) → `EXT TRIG IN` (J27)'s switch → its tip, and through `EG1 TRIG IN` (J20)'s switch to EG1's input | D (1) | Each EG input (R193 / R158 220 kΩ, D31 / D24, D27 / D23, R187 / R157 100 kΩ, R186 / R156 33 kΩ) turns at 2.62 V on the jack (see the trigger inputs' row), where its diode sinks (15 − 2.62 − 0.65)/220 kΩ − 0.65 V/33 kΩ = 33.6 µA into R80: the EGs are on while IC18 is below **−4.10 V** (both inputs on the node) or −0.74 V (a plug in `EG1 TRIG IN`): about 0.01–0.02 ms after `TRIG OUT` |
+| LED2: R89 (4.7 kΩ) from IC18 to LED2 to +15 V | D (1) | The TRIG lamp (`ms20_link.h` lamps bit 1): lit while IC18 is low, the keyboard's trigger, 8.4 ms after the key; not EG2's trigger (a plug in `TRIG IN` or `HOLD` does not light it). At rest IC18's +13.5 V leaves 1.5 V across LED2 and R89, under a LED's drop |
+| Pitch hold: IC13 → R86 (47 kΩ) → diode → Q13 (2SC1685) base, R133 (100 kΩ) base–emitter, emitter at R134 (4.7 kΩ) to ground / R132 (6.8 kΩ) to −15 V; Q13's collector to Q23's gate (R31 10 MΩ, C7 100 pF) | D (1) (the diode carries no designator on the scan; R134's lower end is drawn as a plain bar, read as ground: **A**) | Q13 turns on (C6 holds) once IC13's output is above −6.13 + 0.65 + 0.65 + 47 kΩ × 0.65 V / 100 kΩ = −4.52 V: C6 follows within a sample of the key and holds within a sample of its release. The pitch settles 8.4 ms before the EGs start |
 | `KBD CV OUT` (0 to +8 V, exponential; C3 is half of C4) | D spec, adjustment | 1 V at lowest C, 8 V at highest: `volts = 2^((note - 48) / 12)` |
 | Reference C for 1 V | R: GAK "Flat Beat" video (58.3 Hz on lowest Bb at 32') | Lowest C is C3 at 8' (130.81 Hz/V), MIDI note 48 |
 | VCO core: CV via `SCALE` resistors (8 × 100 kΩ, 0.1%) into transistor pair; C2 = 6200 pF, C11 = 3000 pF | D (1) | `freq = (volts + offset) * Hz_per_volt(scale)`; stops below the offset |
@@ -27,7 +33,7 @@ All internal signals in the engine are represented in real MS-20 voltages. Most 
 | `VCO 2 PITCH`: VR2 (±15 V) through R55 (75 kΩ) into R47 (100 Ω) | D (1) | ±1.115 oct (spec sheet claims ±1 oct); FLAT-20 uses 20 cents a step (−12.8 to +12.6 semitones) so whole steps land on intervals |
 | `TOTAL`: buffer IC6 behind R71 (10 kΩ) / R72 (100 kΩ), normalled to MG triangle | D (1) | Gain × 0.909, routed to all three `MG / T.EXT` knobs |
 | `FREQ`: normalled to EG1 through R1 (1 kΩ) / R2 (2 kΩ) to ground | D (2) | -5 V at rest, 0 V at peak (raising `EG1 / EXT` makes notes climb into pitch) |
-| `PORTAMENTO`: VR10 (2 MΩ A) + R30 (680 Ω) into C6 (0.22 µF), gated by FET Q23 (on while key held) | D (1) | RC slew on linear Hz/V CV (up to 0.44 s); freezes when key is released |
+| `PORTAMENTO`: VR10 (2 MΩ A) + R30 (680 Ω) into C6 (0.22 µF), gated by FET Q23 (on while Q13 is off: IC13 low, a key down) | D (1) | RC slew on linear Hz/V CV (up to 0.44 s); freezes when key is released |
 | Power-on: no key down puts the ladder at 0 V; C6 starts discharged | D (1) | `KBD CV OUT` is 0 V until the first key: the VCOs stand at 8' and creep on the trickle elsewhere (VCO 1 at 32': 0.13 Hz) |
 | Modulation intensity pots: 100 kΩ A, wiper loaded by 100 kΩ | D (1) | Loaded taper: `a / (1 + a * (1 - a))` |
 
@@ -66,7 +72,7 @@ All internal signals in the engine are represented in real MS-20 voltages. Most 
 
 | Circuit block | Source | Model in `ms20.h` |
 | --- | --- | --- |
-| Trigger inputs: R193 (220 kΩ pull-up), D31, D27, R187 (100 kΩ) / R186 (33 kΩ) into Q22 | D (1) | Active when input < 2.2 V; unplugged = off. `TRIG OUT` is +5 V idle, 0 V while key held |
+| Trigger inputs: R193 (220 kΩ pull-up), D31, D27, R187 (100 kΩ) / R186 (33 kΩ) into Q22 (EG1: R158, D24, D23, R157, R156, Q20). `EG1 TRIG IN` (J20)'s switch puts EG1's input on `EXT TRIG IN` (J27)'s tip | D (1) | Active when input < **2.62 V** = Vbe (R187 + R186) / R186 with Vbe 0.65 V (**A**; D31's and D27's drops cancel). (Was 2.2 V, with no source given: that is Vbe = 0.55 V.) With nothing in `EG1 TRIG IN`, a plug in `TRIG IN` works both EGs and its net sees both pull-ups (R193 ∥ R158: 15 V via 110 kΩ); a plug in `EG1 TRIG IN` leaves R193 alone (220 kΩ). Unplugged = off. Normalled to the keyboard through R80 (see Pitch & Keyboard): on 8.40 ms after a key, off 8.40 ms after it. `TRIG OUT` is +4.96 V idle, 0 V while key held |
 | EG1: C38 (3.3 µF), +10 V at rest (R159 = 1 kΩ / R160 = 2 kΩ), `ATTACK` VR28 and `RELEASE` VR29 (2 MΩ A), CD4007 switches | D (1) | Simple RC charge/discharge up to 6.6 s; 400 Ω switch on-resistance (**A**) |
 | EG1 outputs: VCO normal (-5 to 0 V), `OUT` via R19 (1 kΩ) / R18 (2 kΩ) to +15 V (0 to +5 V), `REV OUT` (+5 to 0 V), mod VCA normal (0 to +5 V) | D (2), panel silkscreen (**R**: MS-20 mini video; spec sheet erroneously lists `OUT` as -5 to 0 V) | Follows schematic and panel silkscreen |
 | `DELAY`: VR27 (2 MΩ A), C39 (6.8 µF) into CMOS threshold | D (1) | `0.69 * RC`, up to 9.4 s at knob 10 |
@@ -116,12 +122,12 @@ Because the network is solved directly from these impedances, no special cases a
 | Output jack | Output impedance | Input jack | Tip sees (when plugged) |
 | --- | --- | --- | --- |
 | `KBD CV OUT` | 100 Ω (R46) | `TOTAL` | 100 kΩ to ground (R72) |
-| `KBD TRIG OUT` | 880 Ω (R82 = 1.3 kΩ, R81 = 2.7 kΩ) | `FREQ` | the top of `EG1 / EXT` (100 kΩ A), its wiper loaded by 100 kΩ: 100 kΩ · ((1 − a) + a / (a + 1)), 100 kΩ at 0 to 50 kΩ at 10 |
+| `KBD TRIG OUT` | 1.66 kΩ idle (R82 = 4.3 kΩ ∥ R81 = 2.7 kΩ through D11), 2.7 kΩ with a key (D11 off: R81) | `FREQ` | the top of `EG1 / EXT` (100 kΩ A), its wiper loaded by 100 kΩ: 100 kΩ · ((1 − a) + a / (a + 1)), 100 kΩ at 0 to 50 kΩ at 10 |
 | `MG OUT` (triangle) | 1 kΩ (R144) | `VCO 1+2 CV IN`, `VCO 2 CV IN` | SCALE ladder (~400 kΩ to ground) + R207 (22 MΩ to +15 V): 0.27 V via 393 kΩ |
 | `MG OUT` (rectangle) | 1.66 kΩ (R145 = 4.3 kΩ, R146 = 2.7 kΩ) | `EXT SIGNAL IN` | 50 kΩ (R90 = 100 kΩ to ground, R75 = 100 kΩ to mixer) |
 | `EG 1 OUT` | 667 Ω (R19 = 1 kΩ, R18 = 2 kΩ) | `CUTOFF FREQ` (HP & LP) | the top of `EG2 / EXT` (100 kΩ A), its wiper loaded by 108.1 kΩ: 100 kΩ at 0 to 52 kΩ at 10 |
 | `EG 1 REV OUT` | 1.35 kΩ (R164, R165) | `INITIAL GAIN` | 1 MΩ to ground (R122) |
-| `EG 2 REV OUT` | 1 kΩ (R170) | `TRIG IN`, `EG 1 TRIG IN` | 220 kΩ to +15 V (R193, R158): off |
+| `EG 2 REV OUT` | 1 kΩ (R170) | `TRIG IN`, `EG 1 TRIG IN` | 220 kΩ to +15 V (R193, R158): off. `TRIG IN` with nothing in `EG 1 TRIG IN`: 110 kΩ (both: EG1's input hangs on its tip) |
 | `S&H OUT` | 1 kΩ (R7) | `S&H IN` | 100 kΩ to ground (R10) |
 | `MOD VCA OUT` | 470 Ω (R23) | `S&H CLOCK` | 220 kΩ up, 100 kΩ down (R38, R13): 4.7 V via 69 kΩ |
 | `WHITE`, `PINK` | 1 kΩ (R37, R30) | `VCA IN` | 100 kΩ (R17) |
@@ -153,6 +159,6 @@ Per the schematic, the audio path has two inversions before `SIGNAL OUT` (mixer 
 - Oscillator/filter thermal drift and warm-up
 - Component tolerances (both VCOs track identically)
 - Mains hum and realistic noise floor (only a tiny noise floor is injected so filters can self-oscillate)
-- 7 ms mechanical key-contact trigger delay
-- Op-amp slew rate and finite bandwidth
+- The key-change pulse on the pitch hold: Q16 (2SC1685; C21 .001 µF + R142 68 kΩ from the ladder's top into its base, R143 3.3 MΩ / C20 22 pF collector to base, R140 6.8 kΩ collector load) amplifies any step of the ladder's voltage; C19 (.022 µF, R139 100 kΩ to ground) passes it to the A564A pair Q15 / Q14 (R137 / R135 100 kΩ from +15 V, R138 / R136 47 kΩ collectors to −15 V, Q14's base on ground), whose collectors, through D12 / D13, turn Q13 on: C6 holds for a moment at every key, key change and release, whichever way the step goes. It does not reach IC13, C17 or IC18: the trigger does not see it (no retrigger). Not modelled because the element between Q15's and Q14's emitters cannot be read on the scan (a small symbol on the line joining them; R137's lower end runs to it), and the pulse's length depends on it: from the pair's 0.29 mA tail, joined emitters would hold C6 from a ±28 mV step at Q15's base, some 0.2 ms after a semitone step and a few ms after a large one. The model holds C6 only while IC13 says no key, so a key change glides (or steps) at once instead of a moment later. (The earlier "7 ms mechanical key-contact trigger delay" was this circuit's R85 / C17 / IC18 delay, now modelled: 8.40 ms.)
+- Op-amp slew rate and finite bandwidth (modelled only for IC13 / IC18, the keyboard's trigger)
 - Later KLM-307 (LM13600) filter board

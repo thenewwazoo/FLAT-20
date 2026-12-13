@@ -5,7 +5,7 @@
  * Key architectural notes:
  *   - Pitch is Hz/V: 1 V at lowest C, 8 V at highest. VCO current is linear with CV via the SCALE resistors.
  *     Only modulation (FM knobs, MASTER TUNE, VCO 2 PITCH) is exponential (18 mV/oct).
- *   - Triggers are switch triggers (S-trig): +5 V idle, 0 V active (threshold ~2.2 V).
+ *   - Triggers are switch triggers (S-trig): +5 V idle, 0 V active (threshold 2.62 V: MS_VTRIG).
  *   - Dual KORG35 filters: Sallen-Key pair (3300 pF / 1000 pF) with transistor-resistors into a 58x amp
  *     with antiparallel feedback diodes. Diodes sit in the forward signal path, clipping both signal and
  *     resonance. High-pass injects at the 1000 pF ground end (6 dB/oct). Input signal voltage modulates
@@ -101,6 +101,7 @@ typedef struct {
     float e1, e2, e1_t, e2_t;                       /* EG1 0..1; EG2 in volts; EG1's delay and EG2's hold (samples left) */
     uint8_t e1_st, e2_st, gate1, gate2, key2, mg_up, esp_gate, esp_pos, esp_pk, ok, lamp;   /* esp_pk: PEAK (TR5) on */
     float mg, sh, pk, wheel, mvca;
+    float kt13, kt17, kt18;                         /* the keyboard's trigger (KLM-127): IC13's output, C17, IC18's output (volts) */
     float nz_g, nz_gp, nz_g8, nz_g6, nz_gk, nz_z[3]; /* the noise generator (ms20_noise_init): its level, its three poles' k / (1 + k), their states; the pink filter's */
     ms20_k35_t hp, lp;
     float hp_dc, lp_dc, vca_i, vca_c, vca_u, out_lp, out_dc, line_dc;   /* out_dc: C33's charge; line_dc: LINE OUT's coupling capacitor */
@@ -391,6 +392,59 @@ static inline float ms20_noise(ms20_t *s)
     return y - x;
 }
 
+/* ---- The keyboard's trigger (KLM-127). The key contacts put +15 V on a tap of the ladder (403 / 427 / 61.9 k, 6.8 k at
+ * its foot; the highest key closed wins, since it holds its tap at +15 V); the ladder's top (VR4 100 k B + R33 68 k to
+ * ground, R34 2.94 k / R35 4.27 k into IC4, the KBD CV's follower) is at 0 V with no key and at KBD CV x (R34 + R35) /
+ * R35 = 1.69 V (the lowest C) .. 13.5 V (the highest) with one.
+ *  - IC13 (1/2 4558) compares it (through R141 100 k, pin 2) with R88 33 k / R87 1 k off +15 V (pin 3): 0.441 V. No
+ *    key: its output is high; any key: low. There is no hysteresis and no RC before it: it follows the contacts. A
+ *    second key while one is held moves the ladder from one key's voltage to another's, never under 0.441 V, so IC13
+ *    does not move: the MS-20 does not trigger again on legato.
+ *  - IC13's output, through R85 1 M, charges C17 0.01 uF, which IC18 (the other 1/2 4558, pin 6 on ground) reads through
+ *    R84 1 M with R83 10 M from its output (pin 7) to pin 5: a comparator with hysteresis. Pin 5 is C17 x 10 / 11 +
+ *    IC18's output x 1 / 11, so it turns at C17 = -IC18 / 10: -1.35 V on the way down, +1.35 V on the way back.
+ *    C17 sees R85 to IC13 and R84 + R83 (11 M) to IC18: tau = C17 (R85 || 11 M) = 9.17 ms, toward (11 IC13 + IC18) / 12.
+ *    From rest (+13.5 V) after a key: toward -11.25 V, across -1.35 V after tau ln(24.75 / 9.9) = tau ln 2.5 = 8.40 ms;
+ *    the same after the key is let go (the circuit is symmetric). The output swing cancels out of that (any +-V gives
+ *    ln 2.5): R85, R83, R84 and C17 alone set it. A key shorter than that never triggers; a gap shorter than that
+ *    between two keys does not end the trigger (no retrigger).
+ *  - IC18's output: through D11 and R82 4.3 k / R81 2.7 k to TRIG OUT (J32): (13.5 - 0.65) x 2.7 / 7.0 = 4.96 V behind
+ *    1.66 k idle; with a key D11 is off and J32 is R81 2.7 k to ground, 0 V. Through R80 100 k to EXT TRIG IN's (J27)
+ *    switch, so with nothing in J27 its tip, and EG1 TRIG IN's (J20) with nothing in that, is R80's end: each EG's
+ *    input (R193 / R158 220 k from +15 V, D31 / D24 to the jack, D27 / D23, R187 / R157 100 k, R186 / R156 33 k into
+ *    Q22 / Q20) turns at 2.62 V on the jack (MS_VTRIG), where its diode carries (15 - 2.62 - 0.65) / 220 k
+ *    - 0.65 / 33 k = 33.6 uA into R80: the EGs are triggered while IC18 is under 2.62 - n x 100 k x 33.6 uA, n the
+ *    EG inputs on the node: -4.10 V with both, -0.74 V with a plug in EG1 TRIG IN.
+ *  - IC18 also lights LED2 (R89 4.7 k from +15 V, LED2 to IC18): the panel's TRIG lamp, lit while IC18 is low (at
+ *    rest IC18's +13.5 V leaves 1.5 V across LED2 and R89, under a LED's drop: dark).
+ *  - The pitch: IC13's output, through R86 47 k and a diode into Q13's base (R133 100 k to its emitter, which R134 4.7 k
+ *    to ground and R132 6.8 k to -15 V hold at -6.13 V), turns Q13 on while it is high; Q13's collector takes the gate
+ *    of Q23 (K30A) down and C6 holds. Q13 turns on with IC13's output above -6.13 + 0.65 + 0.65 + 47 k x 0.65 / 100 k
+ *    = -4.52 V. So C6 follows the keys at once and holds at once; the trigger comes 8.4 ms after, when the pitch has
+ *    settled. (Q16, C21, C19, Q15 / Q14, D12 / D13 also turn Q13 on, briefly, at any step of the ladder's voltage:
+ *    not modelled, see docs/MS20-CIRCUIT.md.)
+ * The 4558's swing: +-13.5 V (A: NJM4558, +-13 V typ. into 2 k, +-14 V into 10 k, at +-15 V); its slew: 1 V/us typ. */
+#define KT_VSAT 13.5f
+#define KT_SLEW (1e6f / MS_FS)                      /* 1 V/us: 11.3 V a sample */
+#define KT_LADDER ((2.94e3f + 4.27e3f) / 4.27e3f)   /* R34, R35: the ladder's volts a KBD CV volt */
+#define KT_VREF (15.f * 1e3f / (33e3f + 1e3f))      /* R88 33 k, R87 1 k: IC13 pin 3, 0.441 V */
+#define KT_R85 1e6f
+#define KT_R84 1e6f
+#define KT_R83 10e6f
+#define KT_C17 0.01e-6f
+#define KT_VD 0.65f                                 /* a silicon diode's drop (D11, D31 / D24, D27 / D23), a Vbe (Q22, Q20; A) */
+/* A trigger input (EG2: R193 220 k from +15 V, D31 to the jack, D27, R187 100 k, R186 33 k into Q22's base; EG1: R158,
+ * D24, D23, R157, R156, Q20): with the jack low D31 takes R193's current and Q22 is off (the EG is triggered); Q22
+ * comes on as its base reaches Vbe, i.e. with D27's cathode at Vbe (R187 + R186) / R186 and the jack a diode lower
+ * than D31's anode, which is a diode over that: D31's and D27's drops cancel. 0.65 x 133 / 33 = 2.62 V */
+#define MS_VTRIG (KT_VD * (100e3f + 33e3f) / 33e3f)
+#define KT_R82 4.3e3f
+#define KT_R81 2.7e3f
+#define KT_Q13 (-15.f * 4.7e3f / (6.8e3f + 4.7e3f) + 2.f * KT_VD + 47e3f * KT_VD / 100e3f)   /* R134, R132, R86, R133 */
+#define KT_IEG ((15.f - MS_VTRIG - KT_VD) / 220e3f - KT_VD / 33e3f)   /* R193, R186 (EG1: R158, R156): D31's current at the turn */
+#define KT_TH2 (MS_VTRIG - 2.f * 100e3f * KT_IEG)   /* R80: both EGs on the node */
+#define KT_TH1 (MS_VTRIG - 100e3f * KT_IEG)         /* R80: EG2 alone (a plug in EG1 TRIG IN) */
+
 static void ms20_init(ms20_t *s)
 {
     uint32_t i;
@@ -400,6 +454,7 @@ static void ms20_init(ms20_t *s)
     ms20_noise_init(s);
     s->rng = 0x2F6E2B1u;
     s->cv = 0.f;                                    /* C6, the keyboard's hold capacitor, discharged: no key yet */
+    s->kt13 = s->kt17 = s->kt18 = KT_VSAT;          /* no key: IC13 high, C17 charged to it, IC18 high (TRIG OUT +5 V) */
     s->mg_up = 1;
     s->fm_y = 1.f;
     s->hp_t = s->lp_t = 0.01f;
@@ -412,7 +467,7 @@ static void ms20_init(ms20_t *s)
  * Component values from the service manual (see docs/MS20-CIRCUIT.md). */
 static const float MS_ROUT[MS_NSRC] = {             /* ohms */
     [SRC_KBD_CV] = 100.f,                           /* R46 */
-    [SRC_KBD_TRIG] = 880.f,                         /* R82 1.3 k, R81 2.7 k */
+    [SRC_KBD_TRIG] = 1660.f,                        /* (ms20_rout: with D11; R82 4.3 k, R81 2.7 k) */
     [SRC_MG_TRI] = 1000.f,                          /* R144 */
     [SRC_MG_RECT] = 1660.f,                         /* R145 4.3 k, R146 2.7 k */
     [SRC_EG1] = 667.f,                              /* R19 1 k, R18 2 k */
@@ -460,7 +515,7 @@ static const float MS_TERM[MS_NDST][2] = {          /* volts, ohms */
     [DST_EXT_IN] = {0.f, 50e3f},                    /* R90 100 k, R75 100 k to IC8's virtual ground */
     [DST_HP_CUT] = {0.f, 100e3f}, [DST_LP_CUT] = {0.f, 100e3f},   /* EG2 / EXT, 100 k A (ms20_rterm: with its knob) */
     [DST_GAIN] = {0.f, 1e6f},                       /* R122 */
-    [DST_TRIG] = {15.f, 220e3f},                    /* R193, up */
+    [DST_TRIG] = {15.f, 220e3f},                    /* R193, up (ms20_rterm: with R158 too, EG1 TRIG IN empty) */
     [DST_EG1_TRIG] = {15.f, 220e3f},                /* R158, up */
     [DST_SH_IN] = {0.f, 100e3f},                    /* R10 */
     [DST_SH_CLOCK] = {4.69f, 68.75e3f},             /* R38 220 k up, R13 100 k down */
@@ -471,13 +526,16 @@ static const float MS_TERM[MS_NDST][2] = {          /* volts, ohms */
 };
 
 static inline float ms20_knob01(const ms20_patch_t *pt, uint32_t k) { return (float)ms20_knob(pt, k) * (1.f / (float)MS_KNOB_MAX); }
-/* An output's resistance where a knob or the wheel sets it (MS_ROUT has the rest). SIGNAL OUT: see MS_PH_R.
+/* An output's resistance where a knob, the wheel or a diode sets it (MS_ROUT has the rest). SIGNAL OUT: see MS_PH_R.
+ * KBD TRIG OUT: d11, IC18's output above D11's drop (1.66 k), or not (D11 off: R81 2.7 k alone; see KT_VSAT).
  * F-V CV OUT: R36 470 from IC3 to CV ADJUST's top, VR4 10 k A, R38 1 k under it; the wiper sees both sides: 451 ohms
  * at 10, 913 at 0, 2.9 k between. WHEEL: a 10 k B pot from +15 V to -15 V with its middle tap on ground (the
  * KLM-128's CONTROL WHEEL); the wiper is on one half, u = |V| / 15 of the way from the tap: 5 k u (1 - u), so 0 at
  * rest (the tap itself: taken as a contact, 1 ohm, as the momentary switch is) and 1.11 k at +-5 V */
-static float ms20_rout(uint32_t i, const ms20_patch_t *pt, float wheel_v)
+static float ms20_rout(uint32_t i, const ms20_patch_t *pt, float wheel_v, uint32_t d11)
 {
+    if (i == SRC_KBD_TRIG)                          /* TRIG OUT: R82 4.3 k || R81 2.7 k through D11, or R81 alone with D11 off */
+        return d11 ? KT_R82 * KT_R81 / (KT_R82 + KT_R81) : KT_R81;
     if (i == SRC_ESP_FV) {
         float x = 10e3f * ms_taper(ms20_knob01(pt, P_ESP_CV));
         return (470.f + 10e3f - x) * (1e3f + x) * (1.f / 11470.f);
@@ -499,6 +557,13 @@ static float ms20_rout(uint32_t i, const ms20_patch_t *pt, float wheel_v)
 static float ms20_rterm(uint32_t d, const ms20_patch_t *pt)
 {
     float a, l;
+    if (d == DST_TRIG) {                            /* EG1 TRIG IN's switch hangs EG1's input (R158 220 k up) on TRIG IN's tip */
+        uint32_t i, j = MS_JACK_IN(DST_EG1_TRIG);
+        for (i = 0; i < MS_NCABLE; i++)
+            if (pt->cable[i][0] == j || pt->cable[i][1] == j)
+                return MS_TERM[d][1];               /* a plug in EG1 TRIG IN: R193 alone */
+        return MS_TERM[d][1] * 0.5f;                /* R193 || R158: 110 k */
+    }
     if (d == DST_ESP_IN) return ms20_esp_rin(ms20_knob01(pt, P_ESP_LEVEL));
     if (d == DST_FREQ) a = ms_taper(ms20_knob01(pt, P_FM_EG)), l = 1.f;
     else if (d == DST_HP_CUT) a = ms_taper(ms20_knob01(pt, P_HP_EG)), l = 1.081f;
@@ -516,7 +581,7 @@ typedef struct {
     float c[MS_NCABLE * 2 + 1], w[MS_NCABLE * 2 + 1][MS_NCABLE * 2];
 } ms20_nets_t;
 
-static void ms20_nets(ms20_nets_t *nt, const ms20_patch_t *pt, uint32_t btn, float wheel_v)
+static void ms20_nets(ms20_nets_t *nt, const ms20_patch_t *pt, uint32_t btn, float wheel_v, uint32_t d11)
 {
     uint8_t root[MS_NJACK], used[MS_NJACK], id[MS_NJACK];
     uint32_t i, j;
@@ -561,7 +626,7 @@ static void ms20_nets(ms20_nets_t *nt, const ms20_patch_t *pt, uint32_t btn, flo
                 if (btn) nt->w[k][0] += 1.f;           /* (1 ohm to 0 V: c gains nothing) */
             } else if (nt->nout[k] < MS_NCABLE * 2 - 1u) {
                 nt->onet[i] = (uint8_t)k;
-                g = 1.f / ms20_rout(i, pt, wheel_v);
+                g = 1.f / ms20_rout(i, pt, wheel_v, d11);
                 nt->out[k][1u + nt->nout[k]] = (uint8_t)i;
                 nt->w[k][1u + nt->nout[k]] = g;
                 nt->nout[k]++;
@@ -585,8 +650,8 @@ static void ms20_nets(ms20_nets_t *nt, const ms20_patch_t *pt, uint32_t btn, flo
 
 /* an input's voltage: what its cable's jacks settle at, or `normal` (what the jack's switch connects) with no plug in it */
 #define MS_IN(d, normal) (nets.plug[d] ? s->jv[d] : (normal))
-/* a trigger input: on while its voltage is under 2.2 V (D31 / R187 100 k / R186 33 k into Q22's base) */
-#define MS_TRIG(d, normal) (nets.plug[d] ? s->jv[d] < 2.2f : (normal))
+/* a trigger input: on while its voltage is under MS_VTRIG, 2.62 V (D31, D27, R187 100 k / R186 33 k into Q22's base) */
+#define MS_TRIG(d, normal) (nets.plug[d] ? s->jv[d] < MS_VTRIG : (normal))
 
 /* What a VCO does with no control voltage. R203 220 k / R201 1 k off +15 V into R202 10 M (VCO 2: R205, R204, R206)
  * put 6.79 nA into the integrator whatever the keyboard says. The adjustment procedure (7-2) trims each VCO at 8' with
@@ -613,9 +678,11 @@ static void ms20_render(ms20_t *s, const ms20_patch_t *pt, const ms20_ctl_t *ctl
     float c1, c2, e2f, hp_base, lp_base, a_fm_mg, a_fm_eg, a_hp_mg, a_hp_eg, a_lp_mg, a_lp_eg, lv1, lv2, rs1, rs2, sc = 0.f, sc2 = 0.f, voff1, voff2;
     float esp_g, esp_k17, esp_klo, esp_khi, esp_kfv, esp_thr, esp_adj, wheel_v = (float)ctl->wheel * (5.f / 127.f);
     uint32_t i, w1 = pt->p[P_V1WAVE] >> 5, w2 = pt->p[P_V2WAVE] >> 5, pw, esp_on, kgate = ctl->gate, btn = ctl->button;
-    uint32_t ph1 = s->ph1, ph2 = s->ph2;
+    uint32_t ph1 = s->ph1, ph2 = s->ph2, d11 = s->kt18 > KT_VD;
+    /* C17's step a sample (see KT_VSAT): it sees R85 to IC13 and R84 + R83 to IC18, so e^(-1 / (fs C17 (R85 || 11 M))) */
+    const float kt_e = ms_exp2(-1.442695f / (MS_FS * KT_C17 * (KT_R85 * (KT_R84 + KT_R83) / (KT_R85 + KT_R84 + KT_R83))));
 
-    ms20_nets(&nets, pt, btn, wheel_v);
+    ms20_nets(&nets, pt, btn, wheel_v, d11);
     kbd = (float)n * (1.f / 900.f);                 /* the knobs glide to their places in some 20 ms (a detent is a step otherwise) */
     if (kbd > 1.f)
         kbd = 1.f;
@@ -746,8 +813,25 @@ static void ms20_render(ms20_t *s, const ms20_patch_t *pt, const ms20_ctl_t *ctl
         s->pk = pink + u;
         pink = ms_clamp(-pink, -13.5f, 13.5f);
 
-        /* the triggers. TRIG IN is wired to the keyboard's, EG1 TRIG IN to TRIG IN's jack */
-        g2 = MS_TRIG(DST_TRIG, kgate);
+        /* The keyboard's trigger (see KT_VSAT): a key on the ladder (the lowest is 1.69 V, over IC13's 0.441 V: every
+         * key is a key; FLAT-20's notes under the keyboard's lowest C are taken as keys the same) swings IC13, whose
+         * output charges C17 through R85; IC18 reads C17 through R84 with R83's hysteresis. Both outputs slew. */
+        {
+            float v18 = s->kt18, t;
+            t = (kgate ? KT_LADDER : 0.f) > KT_VREF ? -KT_VSAT : KT_VSAT;
+            s->kt13 += ms_clamp(t - s->kt13, -KT_SLEW, KT_SLEW);
+            t = (s->kt13 * (KT_R84 + KT_R83) + v18 * KT_R85) * (1.f / (KT_R85 + KT_R84 + KT_R83));
+            s->kt17 = t + (s->kt17 - t) * kt_e;
+            t = s->kt17 * KT_R83 + v18 * KT_R84 > 0.f ? KT_VSAT : -KT_VSAT;   /* pin 5 (times R83 + R84) against pin 6, 0 V */
+            s->kt18 = v18 + ms_clamp(t - v18, -KT_SLEW, KT_SLEW);
+            if ((s->kt18 > KT_VD) != d11) {         /* D11 turns: TRIG OUT's resistance changes, so does every set it is in */
+                d11 = !d11;
+                ms20_nets(&nets, pt, btn, wheel_v, d11);
+            }
+        }
+        /* the triggers. TRIG IN's switch puts R80 (IC18) on its tip, EG1 TRIG IN's puts TRIG IN's tip on its own (so with
+         * EG1 TRIG IN empty, EG1 reads TRIG IN's net, and that net carries EG1's input: ms20_rterm) */
+        g2 = nets.plug[DST_TRIG] ? s->jv[DST_TRIG] < MS_VTRIG : s->kt18 < (nets.plug[DST_EG1_TRIG] ? KT_TH1 : KT_TH2);
         g1 = MS_TRIG(DST_EG1_TRIG, g2);
         if (g1 && !s->gate1) { s->e1_st = 1; s->e1_t = e1_delay; }
         if (!g1 && s->gate1) s->e1_st = 3;
@@ -785,14 +869,15 @@ static void ms20_render(ms20_t *s, const ms20_patch_t *pt, const ms20_ctl_t *ctl
          * SUSTAIN up, CUTOFF is where the filter sits while a key is held; before and after, it is below. */
         e2f = s->e2 - sus;
 
-        /* The keyboard's voltage reaches C6 through PORTAMENTO and a FET that conducts only while a key is down:
-         * a glide stops where it is when the key is let go, and the pitch is held there. */
-        if (kgate)
+        /* The keyboard's voltage reaches C6 through PORTAMENTO and a FET (Q23) that conducts while Q13 is off, which is
+         * while IC13's output is low (KT_Q13: a key is down): a glide stops where it is when the key is let go, and
+         * the pitch is held there. */
+        if (s->kt13 < KT_Q13)
             s->cv += (kbd - s->cv) * porta;
 
         /* the panel's voltages */
         s->sv[SRC_KBD_CV] = s->cv;
-        s->sv[SRC_KBD_TRIG] = kgate ? 0.f : 5.2f;
+        s->sv[SRC_KBD_TRIG] = d11 ? (s->kt18 - KT_VD) * (KT_R81 / (KT_R82 + KT_R81)) : 0.f;   /* D11, R82, R81 */
         s->sv[SRC_MG_TRI] = s->mg;
         s->sv[SRC_MG_RECT] = mg_rect;
         s->sv[SRC_EG1] = e1v + 5.f;                 /* EG1 OUT (R19 1 k, R18 2 k to +15 V) and the panel's legend: 0 V, up to +5 V */
@@ -1032,8 +1117,9 @@ static void ms20_render(ms20_t *s, const ms20_patch_t *pt, const ms20_ctl_t *ctl
             }
         }
     }
-    /* the panel's lamps (ms20_link.h): the MG's, the trigger's, the ESP's TRIG and PEAK */
-    s->lamp = (uint8_t)((s->mg_up ? 0u : 1u) | (s->gate2 ? 2u : 0u) | (esp_on && s->esp_gate ? 4u : 0u) | (esp_on && s->esp_pk ? 8u : 0u));
+    /* the panel's lamps (ms20_link.h): the MG's, the keyboard trigger's (LED2, lit by IC18 low: see KT_VSAT), the ESP's
+     * TRIG and PEAK */
+    s->lamp = (uint8_t)((s->mg_up ? 0u : 1u) | (s->kt18 < 0.f ? 2u : 0u) | (esp_on && s->esp_gate ? 4u : 0u) | (esp_on && s->esp_pk ? 8u : 0u));
     if (!(s->out_lp - s->out_lp == 0.f)) {         /* not a number, whatever made it: the signal path starts again */
         ms20_k35_t z = {0.f, 0.f, 0.f, 0.f, 0.f};
         s->hp = s->lp = z;

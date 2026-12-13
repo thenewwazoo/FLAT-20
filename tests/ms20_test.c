@@ -36,6 +36,10 @@ static double loaded(double v, double rs, int dst) { return loaded_to(v, rs, MS_
 static double wheel_r(double v) { double u = fabs(v) / 15; return 5000 * u * (1 - u); }
 /* the photocoupler's cell (Hamamatsu P873-G35-201B, data sheet figure 5): log10 of its resistance in k at i mA */
 static double p873_log10r(double i) { double l = log10(i); return 1.284 - 1.0252 * l + 0.1473 * l * l; }
+/* the keyboard's trigger reaches the EGs C17 (R85 || (R84 + R83)) ln 2.5 after the key, and leaves them as long after
+ * it is let go (KLM-127: IC13, R85 1 M, C17 0.01 uF, R84 1 M, R83 10 M, IC18; test_kbd_trigger): every EG time counted
+ * from the key has it in */
+#define KT_DELAY (0.01e-6 * (1e6 * 11e6 / 12e6) * log(2.5))
 static void fresh(void) { ms20_init(&syn); memset(&ctl, 0, sizeof ctl); ctl.note = 60 * 256; tap_src = 0; blk = 32; }
 static void render(const ms20_patch_t *p, uint32_t n)   /* into buf (SIGNAL OUT, volts) and tap (a jack's volts) */
 {
@@ -310,14 +314,14 @@ static void test_envelopes(void)
     run(&p, 0.1); CHECK(fabs(tap[N(0.09)]) < 0.01, "EG1 OUT at rest: %.2f V", tap[N(0.09)]);
     ctl.gate = 1; run(&p, 3.0); CHECK(fabs(tap[N(2.9)] - 5.0) < 0.05, "EG1 OUT, key held: %.2f V", tap[N(2.9)]);
     for (i = 0; i < N(3.0) && tap[i] < 5.0 * (1 - exp(-1.0)); i++) ;
-    t = i / MS_OUT_FS;                               /* ATTACK at 3: 2 M x taper x 3.3 uF */
+    t = i / MS_OUT_FS - KT_DELAY;                    /* ATTACK at 3: 2 M x taper x 3.3 uF, from the trigger */
     CHECK(fabs(t / (ms_taper(K(3) / 127.f) * 6.6 + 400 * 3.3e-6) - 1) < 0.05, "EG1 ATTACK at 3: %.3f s to 63 %%", t);
     fresh(); tap_src = SRC_EG1_REV;
     run(&p, 0.1); CHECK(fabs(tap[N(0.09)] - 5.0) < 0.01, "EG1 REV OUT at rest: %.2f V", tap[N(0.09)]);
     /* DELAY: nothing for 0.69 x 2 M x taper x 6.8 uF, then the attack */
     p.p[P_E1_DELAY] = K(4); p.p[P_E1_ATK] = 0; fresh(); tap_src = SRC_EG1; ctl.gate = 1; run(&p, 3.0);
     for (i = 0; i < N(3.0) && tap[i] < 2.5; i++) ;
-    t = ms_taper(K(4) / 127.f) * 2e6 * 6.8e-6 * 0.6931;
+    t = ms_taper(K(4) / 127.f) * 2e6 * 6.8e-6 * 0.6931 + KT_DELAY;
     CHECK(fabs(i / MS_OUT_FS / t - 1) < 0.03, "EG1 DELAY at 4: %.3f s (%.3f)", i / MS_OUT_FS, t);
 
     p = init_patch(); p.p[P_E2_ATK] = K(4); p.p[P_E2_DEC] = K(4); p.p[P_E2_SUS] = 0; p.p[P_E2_REL] = K(3);
@@ -325,7 +329,7 @@ static void test_envelopes(void)
     for (i = 1, t = 0; i < N(6.0); i++) if (tap[i] < t) t = tap[i];
     CHECK(fabs(t + 5.07) < 0.03, "EG2 REV OUT goes down to %.2f V", t);
     for (i = 0; i < N(6.0) && tap[i] > -5.0; i++) ;   /* the attack is an RC toward 8.87 V, cut off at 5.07: 0.83 RC to 5 V */
-    t = (ms_taper(K(4) / 127.f) * 2e6 + 678) * 6.8e-6 * log(8.87 / (8.87 - 5.0));
+    t = (ms_taper(K(4) / 127.f) * 2e6 + 678) * 6.8e-6 * log(8.87 / (8.87 - 5.0)) + KT_DELAY;
     CHECK(fabs(i / MS_OUT_FS / t - 1) < 0.03, "EG2 ATTACK at 4: %.3f s (%.3f)", i / MS_OUT_FS, t);
     /* SUSTAIN is what the filters' EG2 is measured from: REV OUT sits at +SUSTAIN at rest, at 0 V while a key is held */
     p.p[P_E2_ATK] = 0; p.p[P_E2_DEC] = K(1); p.p[P_E2_SUS] = 127;
@@ -345,7 +349,7 @@ static void test_envelopes(void)
     p = init_patch(); p.p[P_E2_HOLD] = K(3); p.p[P_E2_REL] = 0;
     fresh(); tap_src = SRC_EG2_REV; ctl.gate = 1; run(&p, 0.2); ctl.gate = 0; run(&p, 3.0);
     for (i = 0; i < N(3.0) && fabs(tap[i]) < 1.0; i++) ;               /* (REV OUT: 0 V while held, +4.96 V after) */
-    t = ms_taper(K(3) / 127.f) * 2e6 * 10e-6 * 0.6931;
+    t = ms_taper(K(3) / 127.f) * 2e6 * 10e-6 * 0.6931 + KT_DELAY;   /* (HOLD starts when the trigger ends) */
     CHECK(fabs(i / MS_OUT_FS / t - 1) < 0.03, "HOLD at 3: %.3f s (%.3f)", i / MS_OUT_FS, t);
 }
 
@@ -404,6 +408,144 @@ static void test_triggers(void)
     p = init_patch(); cable(&p, 0, SRC_BUTTON, DST_EG1_TRIG);
     fresh(); tap_src = SRC_EG1; ctl.gate = 1; run(&p, 0.3);
     CHECK(tap[N(0.29)] < 0.1 && rms(buf + N(0.1), N(0.2)) > 0.1, "a plug in EG1 TRIG IN: EG1 waits (%.2f V), EG2 plays", tap[N(0.29)]);
+}
+
+/* The keyboard's trigger (KLM-127): IC13 -> R85 1 M -> C17 0.01 uF -> R84 1 M -> IC18 with R83 10 M. Frame by frame
+ * (22.7 us): kt[] KBD TRIG OUT's volts, eg[] EG2's trigger, cv[] the KBD CV */
+static float kt[4096], cvv[4096];
+static uint8_t eg[4096];
+static void frames(const ms20_patch_t *p, uint32_t n)
+{
+    uint32_t i;
+    for (i = 0; i < n; i++) {
+        ms20_render(&syn, p, &ctl, buf, 1);
+        kt[i] = syn.sv[SRC_KBD_TRIG]; eg[i] = syn.gate2; cvv[i] = syn.sv[SRC_KBD_CV];
+    }
+}
+static double first_kt(uint32_t n, int low)      /* ms to KBD TRIG OUT's first frame under (low) or over 2.5 V */
+{
+    uint32_t i;
+    for (i = 0; i < n && (low ? kt[i] >= 2.5f : kt[i] <= 2.5f); i++) ;
+    return i * 1e3 / MS_OUT_FS;
+}
+static double first_eg(uint32_t n, int on)
+{
+    uint32_t i;
+    for (i = 0; i < n && eg[i] != on; i++) ;
+    return i * 1e3 / MS_OUT_FS;
+}
+static void test_kbd_trigger(void)
+{
+    ms20_patch_t p = init_patch();
+    /* tau = C17 (R85 || (R84 + R83)); IC18 turns at C17 = -/+ 1/10 of its swing, from +/- 11/12 of IC13's plus 1/12 of
+     * its own: tau ln 2.5, the swing cancels out. Both ways the same. */
+    const double t_on = KT_DELAY * 1e3;
+    const double vout = (13.5 - 0.65) * 2.7 / 7.0;   /* D11, R82 4.3 k, R81 2.7 k */
+    double a, b;
+    uint32_t i, n;
+    p.p[P_E2_SUS] = 127; p.p[P_PORTA] = 0;
+    CHECK(fabs(t_on - 8.40) < 0.01, "the trigger's delay from the parts: %.3f ms", t_on);
+    /* at rest: +4.96 V behind 1.66 k; with a key: 0 V behind R81 2.7 k alone (D11 off) */
+    fresh(); frames(&p, 64);
+    CHECK(fabs(kt[63] - vout) < 0.005, "KBD TRIG OUT at rest: %.3f V (%.3f)", kt[63], vout);
+    /* key down: TRIG OUT and the EGs 8.40 ms later (plus the 4558s' slew, 1 V/us: some 0.03 ms) */
+    ctl.gate = 1; ctl.note = 60 * 256; n = (uint32_t)(0.03 * MS_OUT_FS); frames(&p, n);
+    a = first_kt(n, 1); b = first_eg(n, 1);
+    CHECK(fabs(a - t_on) < 0.08, "KBD TRIG OUT falls %.3f ms after the key (%.3f)", a, t_on);
+    CHECK(b >= a && b - a < 0.05, "EG2 is triggered %.3f ms after the key, with TRIG OUT", b);
+    CHECK(fabs(cvv[(uint32_t)(0.001 * MS_OUT_FS)] - 2.f) < 0.01, "the pitch does not wait for the trigger: KBD CV %.3f V 1 ms after the key", cvv[(uint32_t)(0.001 * MS_OUT_FS)]);
+    /* legato: a higher key, then back, the first held all along: the ladder never goes under IC13's 0.441 V, no new trigger */
+    ctl.note = 67 * 256; frames(&p, n);
+    for (i = 0, a = 1; i < n; i++) if (!eg[i] || kt[i] > 0.1f) a = 0;
+    CHECK(a == 1 && syn.e2_st == 2, "legato up: the trigger holds (EG2 stage %u)", syn.e2_st);
+    CHECK(fabs(cvv[n - 1] - pow(2, 19 / 12.)) < 0.01, "legato up: the pitch moves (%.3f V)", cvv[n - 1]);
+    ctl.note = 60 * 256; frames(&p, n);
+    for (i = 0, a = 1; i < n; i++) if (!eg[i] || kt[i] > 0.1f) a = 0;
+    CHECK(a == 1 && syn.e2_st == 2, "legato down: the trigger holds (EG2 stage %u)", syn.e2_st);
+    /* key up: the same 8.40 ms the other way; the pitch held at once */
+    ctl.gate = 0; frames(&p, n);
+    a = first_kt(n, 0); b = first_eg(n, 0);
+    CHECK(fabs(a - t_on) < 0.08, "KBD TRIG OUT rises %.3f ms after the key is let go (%.3f)", a, t_on);
+    CHECK(fabs(b - a) < 0.05, "EG2's trigger ends %.3f ms after the key", b);
+    CHECK(fabs(kt[n - 1] - vout) < 0.005, "KBD TRIG OUT back to %.3f V", kt[n - 1]);
+    /* a key shorter than the delay never triggers; a gap shorter than it between two keys is no new trigger; a longer one is */
+    fresh(); ctl.note = 60 * 256; ctl.gate = 1; frames(&p, (uint32_t)(0.005 * MS_OUT_FS)); ctl.gate = 0; frames(&p, n);
+    for (i = 0, a = 0; i < n; i++) a += eg[i] || kt[i] < 2.5f;
+    CHECK(a == 0 && syn.e2_st == 0, "a 5 ms key: no trigger at all (EG2 stage %u)", syn.e2_st);
+    fresh(); ctl.gate = 1; frames(&p, n); ctl.gate = 0; frames(&p, (uint32_t)(0.006 * MS_OUT_FS)); ctl.gate = 1; ctl.note = 62 * 256; frames(&p, n);
+    for (i = 0, a = 1; i < n; i++) if (!eg[i] || kt[i] > 2.5f) a = 0;
+    CHECK(a == 1 && syn.e2_st == 2, "a 6 ms gap between two keys: one trigger (EG2 stage %u)", syn.e2_st);
+    /* (30 ms is 3.3 tau: C17 has not come all the way back, so the next delay is shorter; after 100 ms it is the full one) */
+    ctl.gate = 0; frames(&p, n); ctl.gate = 1; frames(&p, n);
+    a = first_kt(n, 1);
+    CHECK(syn.e2_st >= 1 && a > 7.5 && a < t_on - 0.2, "a 30 ms gap: a new trigger, %.3f ms after the key", a);
+    ctl.gate = 0; frames(&p, 4096); ctl.gate = 1; frames(&p, n);
+    a = first_kt(n, 1);
+    CHECK(syn.e2_st >= 1 && fabs(a - t_on) < 0.08, "a 93 ms gap: a new trigger, %.3f ms after the key", a);
+    /* TRIG OUT's resistance follows D11: into TRIG IN (R193 and, EG1 TRIG IN empty, R158: 110 k to +15 V) it reads
+     * 4.96 V behind 1.66 k at rest, R81 2.7 k against 110 k with a key */
+    p = init_patch(); cable(&p, 0, SRC_KBD_TRIG, DST_TRIG);
+    fresh(); frames(&p, 64);
+    a = loaded_to(vout, 4.3e3 * 2.7e3 / 7e3, 15, 110e3);
+    CHECK(fabs(syn.jv[DST_TRIG] - a) < 0.005, "TRIG OUT into TRIG IN at rest: %.3f V (%.3f)", syn.jv[DST_TRIG], a);
+    ctl.gate = 1; frames(&p, n);
+    a = loaded_to(0, 2.7e3, 15, 110e3);
+    CHECK(fabs(syn.jv[DST_TRIG] - a) < 0.005 && syn.gate2, "TRIG OUT into TRIG IN, key down: %.3f V (%.3f), EG2 triggered", syn.jv[DST_TRIG], a);
+    /* the TRIG lamp is LED2, lit by IC18: the keyboard's trigger, 8.4 ms after the key, whatever EG2 does (here a plug
+     * in TRIG IN keeps the keyboard off EG2; then HOLD keeps EG2 on after the key) */
+    p = init_patch(); cable(&p, 0, SRC_BUTTON, DST_TRIG);
+    fresh(); ctl.gate = 1; frames(&p, n);
+    CHECK((syn.lamp & 2) && !syn.gate2, "TRIG lamp with a key, the switch open in TRIG IN: lit (EG2 not triggered)");
+    p = init_patch(); p.p[P_E2_HOLD] = K(5);
+    fresh(); frames(&p, 64); a = syn.lamp & 2;
+    ctl.gate = 1; frames(&p, (uint32_t)(0.008 * MS_OUT_FS)); b = syn.lamp & 2;
+    frames(&p, (uint32_t)(0.001 * MS_OUT_FS));
+    CHECK(!a && !b && (syn.lamp & 2), "TRIG lamp: dark at rest, dark 8 ms after the key, lit at 9 ms");
+    ctl.gate = 0; frames(&p, n);
+    CHECK(!(syn.lamp & 2) && syn.gate2, "TRIG lamp dark 30 ms after the key, while HOLD keeps EG2 on");
+}
+
+/* TRIG IN and EG1 TRIG IN (KLM-127): each EG's input is R193 / R158 220 k from +15 V, D31 / D24 to the jack, D27 / D23,
+ * R187 / R157 100 k into Q22 / Q20 with R186 / R156 33 k: it turns where the base reaches Vbe (0.65 V), the jack at
+ * 0.65 x 133 / 33 = 2.62 V. EG1 TRIG IN's switch puts EG1's input on TRIG IN's tip: one plug in TRIG IN works both,
+ * and the net sees both pull-ups */
+static void test_trig_inputs(void)
+{
+    ms20_patch_t p = init_patch();
+    const double vt = 0.65 * 133 / 33, rr = 4.3e3 * 2.7e3 / 7e3;   /* MG RECT: R145 4.3 k / R146 2.7 k */
+    double lo = loaded_to(0, rr, 15, 110e3), hi = loaded_to(5.2, rr, 15, 110e3), v, pv = 15;
+    int sawlo = 0, sawhi = 0, both = 1;
+    uint32_t i;
+    CHECK(fabs(MS_VTRIG - vt) < 1e-4, "a trigger input turns at %.3f V", (double)MS_VTRIG);
+    /* the MG's rectangle into TRIG IN, nothing in EG1 TRIG IN: the net settles against 110 k, and both EGs fire */
+    p.p[P_MG_RATE] = K(3); cable(&p, 0, SRC_MG_RECT, DST_TRIG);
+    fresh(); blk = 1;
+    for (i = 0; i < (uint32_t)(0.5 * MS_OUT_FS); i++) {
+        ms20_render(&syn, &p, &ctl, buf, 1);
+        v = syn.jv[DST_TRIG];
+        if (fabs(v - lo) < 0.002) sawlo = 1;
+        if (fabs(v - hi) < 0.002) sawhi = 1;
+        /* (an EG reads its jack as it stood the sample before: at an edge it may be a frame behind) */
+        if (syn.gate1 != syn.gate2 || (syn.gate2 != (v < vt) && syn.gate2 != (pv < vt))) both = 0;
+        pv = v;
+    }
+    CHECK(sawlo && sawhi, "MG RECT into TRIG IN: %.3f V / %.3f V (R193 || R158, 110 k)", lo, hi);
+    CHECK(both, "... and EG1 and EG2 both triggered while it is low");
+    /* a plug in EG1 TRIG IN takes R158 off TRIG IN's tip: R193 alone */
+    join(&p, 1, MS_JACK_IN(DST_EG1_TRIG), 0);
+    fresh(); ctl.gate = 0;
+    for (i = 0, sawhi = 0; i < (uint32_t)(0.5 * MS_OUT_FS); i++) {
+        ms20_render(&syn, &p, &ctl, buf, 1);
+        if (fabs(syn.jv[DST_TRIG] - loaded_to(5.2, rr, 15, 220e3)) < 0.002) sawhi = 1;
+        if (syn.gate1) sawhi = -1000;
+    }
+    CHECK(sawhi == 1, "a dummy plug in EG1 TRIG IN: TRIG IN against R193 alone, EG1 never fires");
+    /* the switching point: the wheel (a contact on the tap at rest, ~0.7 k at 2.4 V) into TRIG IN */
+    p = init_patch(); cable(&p, 0, SRC_WHEEL, DST_TRIG);
+    fresh(); ctl.wheel = 61; run(&p, 0.2);
+    CHECK(syn.jv[DST_TRIG] < vt && syn.gate2, "2.48 V in TRIG IN: triggered (%.3f V, under %.2f)", syn.jv[DST_TRIG], vt);
+    ctl.wheel = 71; run(&p, 0.2);
+    CHECK(syn.jv[DST_TRIG] > vt && !syn.gate2, "2.87 V in TRIG IN: not (%.3f V)", syn.jv[DST_TRIG]);
 }
 
 static void test_panel(void)
@@ -782,6 +924,8 @@ int main(void)
     test_envelopes();
     test_vca();
     test_triggers();
+    test_kbd_trigger();
+    test_trig_inputs();
     test_panel();
     test_wiring();
     test_line_out();
