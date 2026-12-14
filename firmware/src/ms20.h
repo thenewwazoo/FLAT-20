@@ -5,7 +5,7 @@
  * Key architectural notes:
  *   - Pitch is Hz/V: 1 V at lowest C, 8 V at highest. VCO current is linear with CV via the SCALE resistors.
  *     Only modulation (FM knobs, MASTER TUNE, VCO 2 PITCH) is exponential (18 mV/oct).
- *   - Triggers are switch triggers (S-trig): +5 V idle, 0 V active (threshold 2.62 V: MS_VTRIG).
+ *   - Triggers are switch triggers (S-trig): +5 V idle, 0 V active (threshold 2.594 V: MS_VTRIG).
  *   - Dual KORG35 filters: Sallen-Key pair (3300 pF / 1000 pF) with transistor-resistors into a 58x amp
  *     with antiparallel feedback diodes. Diodes sit in the forward signal path, clipping both signal and
  *     resonance. High-pass injects at the 1000 pF ground end (6 dB/oct). Input signal voltage modulates
@@ -187,6 +187,17 @@ static inline float ms20_peak(float v)
     return bot / (top + bot + 1e-3f) * (220.f / 5820.f);
 }
 
+/* ---- the signal diodes. Every one in the MS-20 is a 1S1555 (the parts list, service manual p. 7: "1S-1555 x 33"; the
+ * power supply's are 1S-1885). Toshiba's 1S1553-1S1555 data sheet, IF-VF at 25 C, read at 0.12 .. 3 mA: Is 3.1 nA,
+ * n 1.74 (within 2 mV of the curve there). Most of them carry a few uA to a few hundred uA, under the curve's 0.1 mA:
+ * the same law, taken on down (A: the sheet draws nothing lower). Used by D9 / D10, D20 / D21 (the KORG35s), D22, D14,
+ * D1, D4 (the ESP), D11, D25, D28, D30, D27 / D31, D23 / D24, D2 / D3 (VCO 1's triangle) and the pitch-hold diode
+ * before Q13. */
+#define D1555_IS 3.11e-9f
+#define D1555_NVT (1.739f * 0.02569f)               /* n VT at 25 C: 44.67 mV */
+/* (a drop at a fixed current, nVT ln(1 + i / Is), is written out as a number where it is used: EG_VD28, KT_VD27 ..;
+ * tests/ms20_test.c works each one out again from the curve) */
+
 /* ---- the KORG35 filter.
  *
  *            R1            R2
@@ -202,7 +213,11 @@ static inline float ms20_peak(float v)
  * the wave than the other (Stinchcombe 2006, section 4).
  * Solved before the sample (trapezoidal, zero delay) for the diodes' voltage x = vd / nVT:
  *   vB = Rg (vd / Rf + 2 Is sinh x),   y = vB + vd,   and the network gives  (a - beta) vB - beta vd = c.
- * P1 = T / (2 R1 C1), P2 = T / (2 R2 C1); the self-oscillation is at tan(pi f / fs) = sqrt(P1 * 3.3 P2). */
+ * P1 = T / (2 R1 C1), P2 = T / (2 R2 C1); the self-oscillation is at tan(pi f / fs) = sqrt(P1 * 3.3 P2).
+ * It is solved for vB's step from where C2's state puts it (s2, the low-pass; s2 + in, the high-pass), not for vB:
+ * c holds s2 (1 + P1 + P2) / 3.3 P2, some 7 V at CUTOFF 0 against a step of nanovolts, and in floats that rounding
+ * froze the filter (vB exactly on s2, so va on vB, every state fixed: a low-pass singing at 13 Hz stopped dead within
+ * seconds, with either diode). The same equations, with the large terms taken out before they are formed. */
 #ifndef MS20_K35_R
 #define MS20_K35_R 1.5f                             /* R2 / R1. Not on the diagram (the chip's inside): docs/MS20-CIRCUIT.md */
 #define MS20_K35_P 0.6742f                          /* sqrt(MS20_K35_R / 3.3): P1 = tan(pi f / fs) * this */
@@ -224,16 +239,18 @@ static inline float ms20_peak(float v)
  * the same pitch at 8' (1 V for 130.81 Hz), the target the trimmer's range brackets (VR2 about 60 k). Two pulses a cycle,
  * 15 V each, through R36 / VR4 / R38 (11 k of 11.47 k): 2 * 15 * width * 11 / 11.47 = 1 / 130.81 V a hertz: 0.266 ms */
 #define MS20_FV_W ((11.47f / 11.f) / (2.f * 15.f * 130.81f) * MS_FS)
-#define K35_NVT 0.04529f                            /* 1S1555 as a 1N4148: n 1.752, at 300 K */
-#define K35_A 7.8837e-4f                            /* Rg / Rf * nVT:  4.7 k / 270 k */
-#define K35_B 1.1844e-5f                            /* Is * Rg:        2.52 nA * 4.7 k */
+/* the diodes across the 270 k (HP: D9 / D10; LP: D20 / D21) are 1S1555s: D1555_IS, D1555_NVT (Toshiba's curve). Small
+ * signal they are 7.18 M across the 270 k (nVT / 2 Is): the amplifier's gain at rest is 1 + 260.2 k / 4.7 k, 56.4 */
+#define K35_NVT D1555_NVT
+#define K35_A (4.7e3f / 270e3f * D1555_NVT)         /* Rg / Rf * nVT:  4.7 k / 270 k, 7.777e-4 */
+#define K35_B (D1555_IS * 4.7e3f)                   /* Is * Rg:        3.11 nA * 4.7 k, 1.4617e-5 */
 #define K35_GAIN 58.447f                            /* 1 + 270 k / 4.7 k */
 
 static inline float ms20_k35(ms20_k35_t *f, float in, float P1, float P2, float beta, int hp)
 {
     float z1 = (hp ? f->va : in + f->va) * (-0.5f * MS20_K35_ASYM / 0.02585f);
     float z2 = (f->va + f->vb) * (-0.5f * MS20_K35_ASYM / 0.02585f);
-    float p1, p2, q2, iq, k, a, c, al, ga, x = f->x, vb, y, va, w;
+    float p1, p2, q2, iq, k, m, c, al, ga, x = f->x, s2p, dv, vb, y, va, w;
     int i;
     z1 = ms_clamp(z1, -1.f, 1.f);
     z2 = ms_clamp(z2, -1.f, 1.f);
@@ -242,24 +259,26 @@ static inline float ms20_k35(ms20_k35_t *f, float in, float P1, float P2, float 
     q2 = 3.3f * p2;                                 /* T / (2 R2 C2) */
     iq = 1.f / q2;
     k = 1.f + p1 + p2;
-    a = k * iq + 1.f + p1;
-    c = hp ? f->s1 + (f->s2 + in) * k * iq : f->s1 + p1 * in + f->s2 * k * iq;
-    al = a - beta;
+    m = 1.f + p1 - beta;
+    al = k * iq + m;                                /* a - beta */
+    s2p = hp ? f->s2 + in : f->s2;                  /* (vB with no current in C2) */
+    c = hp ? f->s1 - s2p * m : f->s1 + p1 * in - s2p * m;   /* c - al s2p */
     ga = beta * K35_NVT;
     for (i = 0; i < MS20_K35_ITER; i++) {           /* Newton, from the last sample's answer */
         float e = ms_exp2(x * 1.442695f), ie = 1.f / e, d;
-        float F = al * (K35_A * x + K35_B * (e - ie)) - ga * x - c;
+        float F = al * (K35_A * x + K35_B * (e - ie) - s2p) - ga * x - c;
         float D = al * (K35_A + K35_B * (e + ie)) - ga;
         d = F / (D > 1e-9f ? D : 1e-9f);
         x -= ms_clamp(d, -4.f, 4.f);
     }
     x = ms_clamp(x, -22.f, 22.f);
-    vb = (c + ga * x) / al;                         /* (the network's equation holds exactly, whatever x's last digit) */
+    dv = (c + ga * x) / al;                         /* (the network's equation holds exactly, whatever x's last digit) */
+    vb = s2p + dv;
     y = vb + K35_NVT * x;
-    va = hp ? (vb * (1.f + q2) - f->s2 - in) * iq : (vb * (1.f + q2) - f->s2) * iq;
+    va = vb + dv * iq;                              /* (vB (1 + q2) - s2p) / q2 */
     w = va - beta * y;
     f->s1 = w + w - f->s1;
-    f->s2 = (hp ? vb - in : vb) * 2.f - f->s2;
+    f->s2 += dv + dv;                               /* 2 (vB - s2p) + s2 */
     f->va = va;
     f->vb = vb;
     f->x = x;
@@ -297,14 +316,15 @@ static inline float ms_noise(uint32_t *s)           /* white, -1..1 */
 }
 
 /* VCO 1 triangle: full-wave rectified sawtooth with diodes D2/D3 in series, flattening one peak around 0 V.
- * Table maps |saw| (0..3.84 V, 64 steps) to voltage after diode drop into 100 k. */
+ * Table maps |saw| (0..3.84 V, 64 steps) to voltage after diode drop into 100 k: v + nVT ln(1 + v / (100 k Is)) = |saw|,
+ * D2 / D3 1S1555s (D1555_IS, D1555_NVT; it was a 1N4148's law, Is 2.52 nA, n 1.752: 3.409 V at the top, now 3.424) */
 static const float MS20_TRI[66] = {
-    0.0000f, 0.0007f, 0.0031f, 0.0104f, 0.0273f, 0.0555f, 0.0924f, 0.1353f, 0.1819f, 0.2310f, 0.2820f, 0.3343f, 0.3876f,
-    0.4417f, 0.4964f, 0.5516f, 0.6073f, 0.6633f, 0.7196f, 0.7762f, 0.8330f, 0.8900f, 0.9472f, 1.0045f, 1.0620f, 1.1196f,
-    1.1773f, 1.2352f, 1.2931f, 1.3511f, 1.4092f, 1.4674f, 1.5256f, 1.5839f, 1.6423f, 1.7007f, 1.7591f, 1.8177f, 1.8762f,
-    1.9348f, 1.9935f, 2.0522f, 2.1109f, 2.1696f, 2.2284f, 2.2873f, 2.3461f, 2.4050f, 2.4639f, 2.5228f, 2.5818f, 2.6407f,
-    2.6997f, 2.7588f, 2.8178f, 2.8769f, 2.9359f, 2.9950f, 3.0542f, 3.1133f, 3.1724f, 3.2316f, 3.2908f, 3.3500f, 3.4092f,
-    3.4092f};
+    0.0000f, 0.0009f, 0.0039f, 0.0128f, 0.0322f, 0.0627f, 0.1013f, 0.1453f, 0.1927f, 0.2425f, 0.2939f, 0.3465f, 0.4001f,
+    0.4544f, 0.5093f, 0.5647f, 0.6205f, 0.6766f, 0.7331f, 0.7897f, 0.8466f, 0.9037f, 0.9610f, 1.0184f, 1.0759f, 1.1336f,
+    1.1914f, 1.2493f, 1.3072f, 1.3653f, 1.4234f, 1.4816f, 1.5399f, 1.5983f, 1.6567f, 1.7151f, 1.7736f, 1.8322f, 1.8908f,
+    1.9494f, 2.0081f, 2.0668f, 2.1255f, 2.1843f, 2.2431f, 2.3020f, 2.3608f, 2.4197f, 2.4787f, 2.5376f, 2.5966f, 2.6556f,
+    2.7146f, 2.7736f, 2.8327f, 2.8918f, 2.9509f, 3.0100f, 3.0691f, 3.1283f, 3.1874f, 3.2466f, 3.3058f, 3.3650f, 3.4242f,
+    3.4242f};
 /* The VCA's transistor (Q19, 2SC945, "C945 SELECTED", KLM-127). Its base resistor goes with its hFE rank: the table on
  * the schematic's page puts R124 1 M in for a Green or Blue Q19, R126 680 k for an Orange or Yellow one (the other is
  * not fitted). The colours read as the 2SC945's O / Y / GR / BL hFE classes, 70-140, 120-240, 200-400, 350-700 at 6 V,
@@ -325,23 +345,18 @@ static const float MS20_TRI[66] = {
 #define VCA_RS (6200.f * 220.f / 6420.f)            /* R123 || R121, the collector's source */
 #define VCA_R120 100e3f                             /* R120, Q19's emitter to ground */
 #define VCA_LN1BF 0.0035273f                          /* ln(1 + 1 / bF): the rest point, -VT of it */
-/* D22 (1S1555: the parts list's diodes): Toshiba's 1S1553-1S1555 data sheet, IF-VF at 25 C, read at 0.12 .. 3 mA:
- * Is 3.1 nA, n 1.74 (within 2 mV of the curve there; D22 carries a few uA to 160 uA, mostly under the curve's 0.1 mA:
- * the same law) */
-#define D22_IS 3.11e-9f
-#define D22_NVT (1.739f * 0.02569f)
 /* a 1S1555 in series with r, a volts across the two (a > 0): the diode's volts x, a - x = r Is (e^(x / nVT) - 1). Newton
  * from x's upper bound, nVT ln(1 + a / (r Is)) or a, the smaller (the right side is concave and falling: Newton comes
  * down to the root monotonically); four steps: the current within 0.01 % from 0.1 V to 25 V across 1 k .. 7 k (three,
- * from the log bound alone, gave a negative current at 0.2 .. 0.35 V, where the bound is past a) (D22, D14, D1, D4) */
+ * from the log bound alone, gave a negative current at 0.2 .. 0.35 V, where the bound is past a) (D22, D14, D1, D4, D11) */
 static inline float ms_d1555(float a, float r)
 {
-    float x = D22_NVT * 0.6931472f * ms_log2(1.f + a / (r * D22_IS)), e;
+    float x = D1555_NVT * 0.6931472f * ms_log2(1.f + a / (r * D1555_IS)), e;
     uint32_t it;
     if (x > a) x = a;                               /* (the diode can have no more than all of a: under ~0.5 V the bound is past it) */
     for (it = 0; it < 4u; it++) {
-        e = D22_IS * ms_exp2(x * (1.442695f / D22_NVT));
-        x -= (a - x - r * (e - D22_IS)) / (-1.f - r * e * (1.f / D22_NVT));
+        e = D1555_IS * ms_exp2(x * (1.442695f / D1555_NVT));
+        x -= (a - x - r * (e - D1555_IS)) / (-1.f - r * e * (1.f / D1555_NVT));
     }
     return x;
 }
@@ -464,19 +479,21 @@ static inline float ms20_noise(ms20_t *s)
  *    the same after the key is let go (the circuit is symmetric). The output swing cancels out of that (any +-V gives
  *    ln 2.5): R85, R83, R84 and C17 alone set it. A key shorter than that never triggers; a gap shorter than that
  *    between two keys does not end the trigger (no retrigger).
- *  - IC18's output: through D11 and R82 4.3 k / R81 2.7 k to TRIG OUT (J32): (13.5 - 0.65) x 2.7 / 7.0 = 4.96 V behind
- *    1.66 k idle; with a key D11 is off and J32 is R81 2.7 k to ground, 0 V. Through R80 100 k to EXT TRIG IN's (J27)
- *    switch, so with nothing in J27 its tip, and EG1 TRIG IN's (J20) with nothing in that, is R80's end: each EG's
- *    input (R193 / R158 220 k from +15 V, D31 / D24 to the jack, D27 / D23, R187 / R157 100 k, R186 / R156 33 k into
- *    Q22 / Q20) turns at 2.62 V on the jack (MS_VTRIG), where its diode carries (15 - 2.62 - 0.65) / 220 k
- *    - 0.65 / 33 k = 33.6 uA into R80: the EGs are triggered while IC18 is under 2.62 - n x 100 k x 33.6 uA, n the
- *    EG inputs on the node: -4.10 V with both, -0.74 V with a plug in EG1 TRIG IN.
+ *  - IC18's output: through D11 (1S1555) and R82 4.3 k / R81 2.7 k to TRIG OUT (J32): 13.5 V less D11's drop at the
+ *    current it carries (1.84 mA open: 0.594 V), x 2.7 / 7.0 = 4.98 V behind 1.66 k idle, solved with whatever is
+ *    patched (ms20_dout, as D14 and D1); with a key D11 is off and J32 is R81 2.7 k to ground, 0 V. Through R80 100 k to
+ *    EXT TRIG IN's (J27) switch, so with nothing in J27 its tip, and EG1 TRIG IN's (J20) with nothing in that, is R80's
+ *    end: each EG's input (R193 / R158 220 k from +15 V, D31 / D24 to the jack, D27 / D23, R187 / R157 100 k, R186 /
+ *    R156 33 k into Q22 / Q20) turns at 2.594 V on the jack (MS_VTRIG), where its diode carries 34.8 uA into R80
+ *    (KT_IEG): the EGs are triggered while IC18 is under 2.594 - n x 100 k x 34.8 uA, n the EG inputs on the node:
+ *    -4.37 V with both, -0.89 V with a plug in EG1 TRIG IN.
  *  - IC18 also lights LED2 (R89 4.7 k from +15 V, LED2 to IC18): the panel's TRIG lamp, lit while IC18 is low (at
  *    rest IC18's +13.5 V leaves 1.5 V across LED2 and R89, under a LED's drop: dark).
  *  - The pitch: IC13's output, through R86 47 k and a diode into Q13's base (R133 100 k to its emitter, which R134 4.7 k
  *    to ground and R132 6.8 k to -15 V hold at -6.13 V), turns Q13 on while it is high; Q13's collector takes the gate
- *    of Q23 (K30A) down and C6 holds. Q13 turns on with IC13's output above -6.13 + 0.65 + 0.65 + 47 k x 0.65 / 100 k
- *    = -4.52 V. So C6 follows the keys at once and holds at once; the trigger comes 8.4 ms after, when the pitch has
+ *    of Q23 (K30A) down and C6 holds. Q13 turns on (Vbe 0.65 V, A) with IC13's output above -6.13 + 0.65 + the diode
+ *    + 47 k x 0.65 / 100 k; the diode then carries R133's 6.5 uA: 0.342 V (a 1S1555: the scan gives it no designator, and
+ *    every signal diode on the parts list is one): -4.83 V (KT_Q13). So C6 follows the keys at once and holds at once; the trigger comes 8.4 ms after, when the pitch has
  *    settled. (Q16, C21, C19, Q15 / Q14, D12 / D13 also turn Q13 on, briefly, at any step of the ladder's voltage:
  *    not modelled, see docs/MS20-CIRCUIT.md.)
  * The 4558's swing: +-13.5 V (A: NJM4558, +-13 V typ. into 2 k, +-14 V into 10 k, at +-15 V); its slew: 1 V/us typ. */
@@ -488,16 +505,24 @@ static inline float ms20_noise(ms20_t *s)
 #define KT_R84 1e6f
 #define KT_R83 10e6f
 #define KT_C17 0.01e-6f
-#define KT_VD 0.65f                                 /* a silicon diode's drop (D11, D31 / D24, D27 / D23), a Vbe (Q22, Q20; A) */
+#define KT_VBE 0.65f                                /* a 2SC1685's Vbe where it comes on (Q22, Q20, Q13, the ESP's TR5; A: the
+                                                       Matsushita sheet has no VBE figure or curve) */
 /* A trigger input (EG2: R193 220 k from +15 V, D31 to the jack, D27, R187 100 k, R186 33 k into Q22's base; EG1: R158,
  * D24, D23, R157, R156, Q20): with the jack low D31 takes R193's current and Q22 is off (the EG is triggered); Q22
- * comes on as its base reaches Vbe, i.e. with D27's cathode at Vbe (R187 + R186) / R186 and the jack a diode lower
- * than D31's anode, which is a diode over that: D31's and D27's drops cancel. 0.65 x 133 / 33 = 2.62 V */
-#define MS_VTRIG (KT_VD * (100e3f + 33e3f) / 33e3f)
+ * comes on as its base reaches Vbe, i.e. with D27's cathode at Vbe (R187 + R186) / R186 = 2.620 V and R186's 19.7 uA
+ * through D27 (0.391 V: D27's anode, D31's, at 3.011 V); R193 brings (15 - 3.011) / 220 k = 54.5 uA, so D31 carries
+ * the other 34.8 uA (KT_IEG) and drops 0.416 V: the jack at 3.011 - 0.416 = 2.594 V. D27 and D31 are 1S1555s at those
+ * currents (Toshiba's curve, D1555_IS / D1555_NVT): their drops differ by 25 mV and do not cancel. */
+#define KT_VD27 0.3911f                             /* D27 (D23) at Vbe / R186, 19.7 uA */
+#define KT_VD31 0.4165f                             /* D31 (D24) at KT_IEG, 34.8 uA */
+#define KT_VB27 (KT_VBE * (100e3f + 33e3f) / 33e3f + KT_VD27)   /* D27's anode at the turn: 3.011 V */
+#define MS_VTRIG (KT_VB27 - KT_VD31)                /* 2.594 V */
 #define KT_R82 4.3e3f
 #define KT_R81 2.7e3f
-#define KT_Q13 (-15.f * 4.7e3f / (6.8e3f + 4.7e3f) + 2.f * KT_VD + 47e3f * KT_VD / 100e3f)   /* R134, R132, R86, R133 */
-#define KT_IEG ((15.f - MS_VTRIG - KT_VD) / 220e3f - KT_VD / 33e3f)   /* R193, R186 (EG1: R158, R156): D31's current at the turn */
+#define KT_K81 (KT_R81 / (KT_R82 + KT_R81))
+#define KT_VDQ13 0.3416f                            /* the pitch-hold diode (a 1S1555, unlabelled) at R133's 6.5 uA */
+#define KT_Q13 (-15.f * 4.7e3f / (6.8e3f + 4.7e3f) + KT_VBE + KT_VDQ13 + 47e3f * KT_VBE / 100e3f)   /* R134, R132, R86, R133: -4.83 V */
+#define KT_IEG ((15.f - KT_VB27) / 220e3f - KT_VBE / 33e3f)   /* R193, R186 (EG1: R158, R156): D31's current at the turn, 34.8 uA */
 #define KT_TH2 (MS_VTRIG - 2.f * 100e3f * KT_IEG)   /* R80: both EGs on the node */
 #define KT_TH1 (MS_VTRIG - 100e3f * KT_IEG)         /* R80: EG2 alone (a plug in EG1 TRIG IN) */
 
@@ -516,7 +541,7 @@ static inline float ms20_noise(ms20_t *s)
  * source below the supply (IC19 pin 11 at 10 V, IC22 pin 11 at 8.87 V) with its substrate on +15 V: the body effect
  * raises its threshold and its resistance some; the data sheet does not give it (A: not modelled).
  * The thresholds. A CD4007 / CD4069 inverter turns at half its supply, 7.5 V (A: the typical transfer curves are
- * centred there; the table bounds it to 2.5 .. 12.5 V). The diodes are 1S1555s (D22's law). */
+ * centred there; the table bounds it to 2.5 .. 12.5 V). The diodes are 1S1555s (D1555_IS, D1555_NVT). */
 #define EG_VTH 7.5f
 static inline float eg_ron(float vgs)
 {
@@ -531,11 +556,11 @@ static inline float eg_diode(float g, float i0, float u, uint32_t warm)
     float e, top = i0 / g;
     uint32_t it, n = warm ? 1u : 3u;
     if (i0 <= 0.f) return top;                      /* (reverse: the diode carries nothing) */
-    if (!warm) { u = D22_NVT * 0.6931472f * ms_log2(1.f + i0 * (1.f / D22_IS)); }
+    if (!warm) { u = D1555_NVT * 0.6931472f * ms_log2(1.f + i0 * (1.f / D1555_IS)); }
     if (u > top) u = top;
     for (it = 0; it < n; it++) {
-        e = D22_IS * ms_exp2(u * (1.442695f / D22_NVT));
-        u -= (g * u + e - D22_IS - i0) / (g + e * (1.f / D22_NVT));
+        e = D1555_IS * ms_exp2(u * (1.442695f / D1555_NVT));
+        u -= (g * u + e - D1555_IS - i0) / (g + e * (1.f / D1555_NVT));
     }
     return u;
 }
@@ -547,9 +572,10 @@ static inline float eg_diode(float g, float i0, float u, uint32_t warm)
  *    D25, and through VR27). Triggered, Q20 lets go: C39 charges through R155 + VR27 + R194, and Y stands above it by
  *    R194's share: (15 - C39) x 3.3 k / (5.5 k + VR27); at C39 = 0 that is 9.0 V with VR27 at 0, over 8.25 V, so DELAY
  *    at 0 is no delay. Y's last 11 M (R167 + R166, to the output, low until it turns) is in it. At 10 (2 M) the attack
- *    starts 12.1 s after the trigger. Q20 saturates: its base gets (15 - Vbe - D23) through R158 + R157 less R156's
- *    0.65 V / 33 k, 29.3 uA; at hFE 365 (2SC1685S: 290 .. 460) that is 10.7 mA against R155's 6.8 mA plus C39's
- *    3.7 mA at most (at the lowest hFE it lets go for the first ms of emptying a full C39: not modelled).
+ *    starts 12.1 s after the trigger. Q20 at rest: its base gets (15 - Vbe - D23) through R158 + R157 (D23 a 1S1555 at
+ *    43.5 uA: 0.427 V), 43.5 uA, less R156's 0.65 V / 33 k: 23.8 uA; at hFE 365 (2SC1685S: 290 .. 460) that is 8.7 mA,
+ *    over R155's 6.8 mA (saturated at any hFE once C39 is empty) but under R155's plus C39's 3.7 mA at most: emptying a
+ *    full C39, Q20 comes out of saturation until C39's current is under 1.9 mA, some 15 ms (not modelled).
  *  - IC19's output is the gate of the third pair (pin 10): high, the N-channel (pin 9, VR28 ATTACK 2 M A to ground)
  *    takes C38 3.3 uF down to 0 V; low, the P-channel (pin 11, VR29 RELEASE 2 M A from R159 1 k / R160 2 k: 10 V behind
  *    667 ohms) takes it back to 10 V.
@@ -905,12 +931,12 @@ static inline float ms20_esp_env(float *st, float a)
  * output slews (KT_SLEW). The TRIG lamp (the LED and R8 4.7 k from +15 V to pin 7) is lit while pin 7 is low; with pin
  * 7 high it has 1.5 V across it and R8, under the LED's knee: no current.
  * PEAK: TR5 (2SC1685) with its base on R5 100 k from IC1a's output and R6 150 k to -15 V, R7 2.7 k and the LED in its
- * collector: the base is 0.6 env - 6 V (60 k), and TR5 conducts from Vbe 0.65 V (KT_VD), 11.08 V of envelope. */
+ * collector: the base is 0.6 env - 6 V (60 k), and TR5 conducts from Vbe 0.65 V (KT_VBE), 11.08 V of envelope. */
 #define ESP_R9 4.3e3f
 #define ESP_R34 2.7e3f
 #define ESP_K34 (ESP_R34 / (ESP_R9 + ESP_R34))
 #define ESP_R19 100e3f
-#define ESP_PEAK ((KT_VD + 15.f * 100e3f / 250e3f) * 250e3f / 150e3f)   /* R5, R6: 11.08 V */
+#define ESP_PEAK ((KT_VBE + 15.f * 100e3f / 250e3f) * 250e3f / 150e3f)   /* R5, R6: 11.08 V */
 /* THRESHOLD at w (0 .. 1): IC1b's pin 5 is *vw + *kw x pin 7 */
 static void ms20_esp_thr(float w, float *vw, float *kw)
 {
@@ -941,7 +967,7 @@ static const float MS_TERM[MS_NDST][2] = {          /* volts, ohms */
 
 static inline float ms20_knob01(const ms20_patch_t *pt, uint32_t k) { return (float)ms20_knob(pt, k) * (1.f / (float)MS_KNOB_MAX); }
 /* An output's resistance where a knob, the wheel or a diode sets it (MS_ROUT has the rest). SIGNAL OUT: see MS_PH_R.
- * KBD TRIG OUT: d11, IC18's output above D11's drop (1.66 k), or not (D11 off: R81 2.7 k alone; see KT_VSAT).
+ * KBD TRIG OUT: d11, IC18 high, D11 conducting (R82 || R81, 1.66 k), or not (D11 off: R81 2.7 k alone; see KT_VSAT).
  * MG OUT (rectangle): d14, IC15a high, D14 conducting (R145 || R146, 1.66 k), or not (R146 2.7 k alone; see MG_C22).
  * ESP TRIG OUT: d1, IC1b high, D1 conducting (R9 || R34, 1.66 k), or not (R34 2.7 k alone; see ESP_R9).
  * F-V CV OUT: R36 470 from IC3 to CV ADJUST's top, VR4 10 k A, R38 1 k under it; the wiper sees both sides: 451 ohms
@@ -1079,7 +1105,7 @@ static void ms20_nets(ms20_nets_t *nt, const ms20_patch_t *pt, uint32_t btn, flo
 
 /* an input's voltage: what its cable's jacks settle at, or `normal` (what the jack's switch connects) with no plug in it */
 #define MS_IN(d, normal) (nets.plug[d] ? s->jv[d] : (normal))
-/* a trigger input: on while its voltage is under MS_VTRIG, 2.62 V (D31, D27, R187 100 k / R186 33 k into Q22's base) */
+/* a trigger input: on while its voltage is under MS_VTRIG, 2.594 V (D31, D27, R187 100 k / R186 33 k into Q22's base) */
 #define MS_TRIG(d, normal) (nets.plug[d] ? s->jv[d] < MS_VTRIG : (normal))
 
 /* What a VCO does with no control voltage. R203 220 k / R201 1 k off +15 V into R202 10 M (VCO 2: R205, R204, R206)
@@ -1096,7 +1122,8 @@ static inline float ms20_voff(uint32_t n, uint32_t n8)
     return r * i0 - d * (1.f + r * 1e-7f);
 }
 
-/* A diode output (MG OUT's rectangle: IC15a, D14, R145, R146; ESP TRIG OUT: IC1b, D1, R9, R34): an op-amp's vo through
+/* A diode output (KBD TRIG OUT: IC18, D11, R82, R81; MG OUT's rectangle: IC15a, D14, R145, R146; ESP TRIG OUT: IC1b,
+ * D1, R9, R34): an op-amp's vo through
  * a 1S1555 and rd, over rg to ground (k = rg / (rd + rg)), the jack on their node, solved with the set it is in (its
  * voltage j0 without the jack, the jack's share w of its conductance): J = j0 + w k (vo - x), so the diode carries
  * (vo - x - J) / rd = (A - x) / r, r = rd / (1 - w k), A = vo - j0 / (1 - w k). Sets the output's volts and the set's */
@@ -1138,7 +1165,7 @@ static void ms20_render(ms20_t *s, const ms20_patch_t *pt, const ms20_ctl_t *ctl
     ms20_espf_t espf;
     float esp_g, esp_k17, esp_vw, esp_kw, esp_adj, wheel_v = (float)ctl->wheel * (5.f / 127.f);
     uint32_t i, w1 = pt->p[P_V1WAVE] >> 5, w2 = pt->p[P_V2WAVE] >> 5, pw, esp_on, kgate = ctl->gate, btn = ctl->button;
-    uint32_t ph1 = s->ph1, ph2 = s->ph2, d11 = s->kt18 > KT_VD, d14 = !s->mg_up, d1 = s->esp_ic1 > 0.f;
+    uint32_t ph1 = s->ph1, ph2 = s->ph2, d11 = s->kt18 > 0.f, d14 = !s->mg_up, d1 = s->esp_ic1 > 0.f;
     /* C17's step a sample (see KT_VSAT): it sees R85 to IC13 and R84 + R83 to IC18, so e^(-1 / (fs C17 (R85 || 11 M))) */
     const float kt_e = ms_exp2(-1.442695f / (MS_FS * KT_C17 * (KT_R85 * (KT_R84 + KT_R83) / (KT_R85 + KT_R84 + KT_R83))));
 
@@ -1302,7 +1329,7 @@ static void ms20_render(ms20_t *s, const ms20_patch_t *pt, const ms20_ctl_t *ctl
             s->kt17 = t + (s->kt17 - t) * kt_e;
             t = s->kt17 * KT_R83 + v18 * KT_R84 > 0.f ? KT_VSAT : -KT_VSAT;   /* pin 5 (times R83 + R84) against pin 6, 0 V */
             s->kt18 = v18 + ms_clamp(t - v18, -KT_SLEW, KT_SLEW);
-            if ((s->kt18 > KT_VD) != d11) {         /* D11 turns: TRIG OUT's resistance changes, so does every set it is in */
+            if ((s->kt18 > 0.f) != d11) {           /* D11 turns: TRIG OUT's resistance changes, so does every set it is in */
                 d11 = !d11;
                 ms20_nets(&nets, pt, btn, wheel_v, d11, d14, d1);
             }
@@ -1389,7 +1416,7 @@ static void ms20_render(ms20_t *s, const ms20_patch_t *pt, const ms20_ctl_t *ctl
 
         /* the panel's voltages */
         s->sv[SRC_KBD_CV] = s->cv;
-        s->sv[SRC_KBD_TRIG] = d11 ? (s->kt18 - KT_VD) * (KT_R81 / (KT_R82 + KT_R81)) : 0.f;   /* D11, R82, R81 */
+        s->sv[SRC_KBD_TRIG] = 0.f;                  /* (D11: solved with the sets, below) */
         s->sv[SRC_MG_TRI] = s->mg;
         s->sv[SRC_MG_RECT] = 0.f;                   /* (D14: solved with the sets, below) */
         s->sv[SRC_ESP_TRIG] = 0.f;                  /* (D1: the same) */
@@ -1414,6 +1441,7 @@ static void ms20_render(ms20_t *s, const ms20_patch_t *pt, const ms20_ctl_t *ctl
             /* MG OUT's rectangle (J7, see MG_C22), IC15a high: 13.5 V through D14 and R145, R146 to ground (ms20_dout;
              * nothing in J7: 7 k, 1.84 mA, 0.594 V, 4.98 V). ESP TRIG OUT (J30, see ESP_R9), IC1b's output through D1
              * and R9, R34 */
+            if (d11) ms20_dout(s, &nets, nv, SRC_KBD_TRIG, s->kt18, KT_R82, KT_K81);   /* KBD TRIG OUT: IC18, D11, R82, R81 */
             if (d14) ms20_dout(s, &nets, nv, SRC_MG_RECT, KT_VSAT, MG_R145, MG_K146);
             if (d1) ms20_dout(s, &nets, nv, SRC_ESP_TRIG, s->esp_ic1, ESP_R9, ESP_K34);
             /* INITIAL GAIN (J22): D22 into node B, solved here as the set it is in sees it: the set's own voltage vn

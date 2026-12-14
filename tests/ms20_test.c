@@ -210,6 +210,21 @@ static void test_levels(void)
     p.p[P_V1WAVE] = W(0); fresh(); ctl.note = 57 * 256; ctl.gate = 1; run(&p, 1.5);
     a = dB(level_at(buf + N(0.5), N(1.0), 660) / level_at(buf + N(0.5), N(1.0), 220));
     CHECK(a < -14 && a > -30, "the triangle's third harmonic: %.1f dB", a);
+    /* its table: D2 / D3 (1S1555s) into 100 k, v + nVT ln(1 + v / (100 k Is)) = |saw| (Toshiba's curve) */
+    {
+        double worst = 0;
+        int k;
+        for (k = 0; k <= 64; k++) {
+            double lo = 0, hi = k * 3.84 / 64, v = 0;
+            int j;
+            for (j = 0; j < 60; j++) {
+                v = 0.5 * (lo + hi);
+                if (v + 1.739 * 0.02569 * log(1 + v / (1e5 * 3.11e-9)) > k * 3.84 / 64) hi = v; else lo = v;
+            }
+            if (fabs(MS20_TRI[k] - v) > worst) worst = fabs(MS20_TRI[k] - v);
+        }
+        CHECK(worst < 2e-4, "VCO 1's triangle table is the 1S1555's: within %.5f V", worst);
+    }
     /* PW: half the cycle at 0, a sliver at 10 (the fundamental falls by more than 12 dB) */
     p.p[P_V1WAVE] = W(2); p.p[P_V1PW] = 0; fresh(); ctl.note = 57 * 256; ctl.gate = 1; run(&p, 1.0); a = level_at(buf + N(0.5), N(0.5), 220);
     b = dB(level_at(buf + N(0.5), N(0.5), 440) / a);
@@ -234,6 +249,9 @@ static void test_filters(void)
     p = init_patch(); p.p[P_MIX1] = 0; p.p[P_LP_PEAK] = 127; p.p[P_LP_CUT] = 0;
     fresh(); ctl.gate = 1; run(&p, 4.0); f = pitch(buf + N(2.0), N(2.0));
     CHECK(f > 10 && f < 16, "CUTOFF at 0: %.1f Hz", f);
+    /* ... and goes on singing (solved in floats for vB's step, not vB: the filter froze within seconds) */
+    run(&p, 4.0); a = rms(buf + N(2.0), N(2.0));
+    CHECK(a > 0.05, "CUTOFF at 0, 6 .. 8 s on: still singing, %.3f V", a);
     p.p[P_LP_CUT] = 127; fresh(); ctl.gate = 1; run(&p, 1.0); f = pitch(buf + N(0.5), N(0.5));
     CHECK(f > 13500 && f < 17000, "CUTOFF at 10: %.0f Hz", f);
     /* where PEAK starts it: not at 8 (the Da Funk patch has both at 8 and no whistle), by 9 */
@@ -710,12 +728,14 @@ static void test_kbd_trigger(void)
     /* tau = C17 (R85 || (R84 + R83)); IC18 turns at C17 = -/+ 1/10 of its swing, from +/- 11/12 of IC13's plus 1/12 of
      * its own: tau ln 2.5, the swing cancels out. Both ways the same. */
     const double t_on = KT_DELAY * 1e3;
-    const double vout = (13.5 - 0.65) * 2.7 / 7.0;   /* D11, R82 4.3 k, R81 2.7 k */
+    /* D11 (1S1555), R82 4.3 k, R81 2.7 k from IC18's 13.5 V: J7's parts (mg_rect_hi), D11's drop at its current: 4.978 V
+     * (a fixed 0.65 V gave 4.956) */
+    const double vout = mg_rect_hi(0, 0);
     double a, b;
     uint32_t i, n;
     p.p[P_E2_SUS] = 127; p.p[P_PORTA] = 0;
     CHECK(fabs(t_on - 8.40) < 0.01, "the trigger's delay from the parts: %.3f ms", t_on);
-    /* at rest: +4.96 V behind 1.66 k; with a key: 0 V behind R81 2.7 k alone (D11 off) */
+    /* at rest: +4.98 V behind 1.66 k; with a key: 0 V behind R81 2.7 k alone (D11 off) */
     fresh(); frames(&p, 64);
     CHECK(fabs(kt[63] - vout) < 0.005, "KBD TRIG OUT at rest: %.3f V (%.3f)", kt[63], vout);
     /* key down: TRIG OUT and the EGs 8.40 ms later (plus the 4558s' slew, 1 V/us: some 0.03 ms) */
@@ -753,10 +773,10 @@ static void test_kbd_trigger(void)
     a = first_kt(n, 1);
     CHECK(syn.e2_st >= 1 && fabs(a - t_on) < 0.08, "a 93 ms gap: a new trigger, %.3f ms after the key", a);
     /* TRIG OUT's resistance follows D11: into TRIG IN (R193 and, EG1 TRIG IN empty, R158: 110 k to +15 V) it reads
-     * 4.96 V behind 1.66 k at rest, R81 2.7 k against 110 k with a key */
+     * D11 solved with the load (5.127 V; 5.106 with a fixed 0.65 V) at rest, R81 2.7 k against 110 k with a key */
     p = init_patch(); cable(&p, 0, SRC_KBD_TRIG, DST_TRIG);
     fresh(); frames(&p, 64);
-    a = loaded_to(vout, 4.3e3 * 2.7e3 / 7e3, 15, 110e3);
+    a = mg_rect_hi(15, 110e3);
     CHECK(fabs(syn.jv[DST_TRIG] - a) < 0.005, "TRIG OUT into TRIG IN at rest: %.3f V (%.3f)", syn.jv[DST_TRIG], a);
     ctl.gate = 1; frames(&p, n);
     a = loaded_to(0, 2.7e3, 15, 110e3);
@@ -775,20 +795,33 @@ static void test_kbd_trigger(void)
     CHECK(!(syn.lamp & 2) && syn.e2g, "TRIG lamp dark 30 ms after the key, while HOLD keeps EG2's gate on");
 }
 
+/* a 1S1555 at i amperes (Toshiba's IF-VF curve: Is 3.11 nA, n 1.739, 25 C) */
+static double d1555(double i) { return 1.739 * 0.02569 * log(1 + i / 3.11e-9); }
 /* TRIG IN and EG1 TRIG IN (KLM-127): each EG's input is R193 / R158 220 k from +15 V, D31 / D24 to the jack, D27 / D23,
- * R187 / R157 100 k into Q22 / Q20 with R186 / R156 33 k: it turns where the base reaches Vbe (0.65 V), the jack at
- * 0.65 x 133 / 33 = 2.62 V. EG1 TRIG IN's switch puts EG1's input on TRIG IN's tip: one plug in TRIG IN works both,
+ * R187 / R157 100 k into Q22 / Q20 with R186 / R156 33 k: it turns where the base reaches Vbe (0.65 V, A), D27's
+ * cathode at 0.65 x 133 / 33 = 2.620 V, its anode a 1S1555 at 19.7 uA over that, the jack a 1S1555 at what R193 leaves
+ * for D31 under it: 2.594 V (with the two drops taken as equal, 2.620). EG1 TRIG IN's switch puts EG1's input on TRIG IN's tip: one plug in TRIG IN works both,
  * and the net sees both pull-ups */
 static void test_trig_inputs(void)
 {
     ms20_patch_t p = init_patch();
-    const double vt = 0.65 * 133 / 33;
+    const double vb27 = 0.65 * 133 / 33 + d1555(0.65 / 33e3), i31 = (15 - vb27) / 220e3 - 0.65 / 33e3, vt = vb27 - d1555(i31);
     /* MG RECT: low, D14 off and R146 2.7 k alone (with 1.66 k for both, as before: 0.223 V); high, D14 at what it carries
      * (mg_rect_hi: 5.127 V; a fixed 5.2 V behind 1.66 k gave 5.346) */
     double lo = loaded_to(0, 2.7e3, 15, 110e3), hi = mg_rect_hi(15, 110e3), v, pv = 15;
     int sawlo = 0, sawhi = 0, both = 1;
     uint32_t i;
-    CHECK(fabs(MS_VTRIG - vt) < 1e-4, "a trigger input turns at %.3f V", (double)MS_VTRIG);
+    CHECK(fabs(MS_VTRIG - vt) < 1e-4, "a trigger input turns at %.4f V (%.4f: D27 %.4f V at 19.7 uA, D31 %.4f V at %.1f uA)",
+          (double)MS_VTRIG, vt, d1555(0.65 / 33e3), d1555(i31), i31 * 1e6);
+    /* R80 from IC18: the EGs are triggered with IC18 under the jack's turn less D31's current through R80, once for
+     * each EG input on the node (2.594 - 3.48 / 6.96 V: -0.886 / -4.366; with the drops equal, -0.743 / -4.105) */
+    CHECK(fabs(KT_IEG - i31) < 1e-9 && fabs(KT_TH1 - (vt - 100e3 * i31)) < 2e-4 && fabs(KT_TH2 - (vt - 200e3 * i31)) < 2e-4,
+          "the keyboard triggers EG2 alone under %.3f V, both under %.3f V (D31 at %.2f uA)", (double)KT_TH1, (double)KT_TH2, KT_IEG * 1e6);
+    /* the pitch hold: Q13 on (Vbe 0.65 V, A) with its diode (a 1S1555: no designator on the scan) at R133's 6.5 uA */
+    CHECK(fabs(KT_Q13 - (-15 * 4.7 / 11.5 + 0.65 + d1555(6.5e-6) + 47e3 * 6.5e-6)) < 1e-4,
+          "Q13 holds the pitch with IC13 over %.3f V (the diode %.4f V)", (double)KT_Q13, d1555(6.5e-6));
+    /* D28 (EG2's edge pulse) at the 7.5 uA where IC23 pin 13 turns */
+    CHECK(fabs(EG_VD28 - d1555(7.5e-6)) < 1e-4, "D28 at 7.5 uA: %.4f V (%.4f)", (double)EG_VD28, d1555(7.5e-6));
     /* the MG's rectangle into TRIG IN, nothing in EG1 TRIG IN: the net settles against 110 k, and both EGs fire */
     p.p[P_MG_RATE] = K(3); cable(&p, 0, SRC_MG_RECT, DST_TRIG);
     fresh(); blk = 1;
