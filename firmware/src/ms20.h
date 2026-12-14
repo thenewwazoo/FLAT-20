@@ -176,6 +176,8 @@ typedef struct {
     ms20_espf_t espf;
     ms20_bk_t bk;                                   /* (the block's, from sm and the sets: bk_ok while they stand) */
     uint8_t bk_ok;
+    uint16_t kraw[MS_NPARAM], kn;                   /* each knob in the patch when sm was last worked out, and the render's n then */
+    uint32_t kmv[2];                                /* the knobs whose sm moved then (bit k of kmv[k / 32]) */
     float dec[64];                                  /* the decimator's history (two copies of 32) */
     uint32_t dec_i;
     ms20_nets_t nets;                               /* the jacks' sets as they are (ms20_nets_mk, _sel) */
@@ -190,6 +192,8 @@ typedef struct {
     uint32_t scope_wrap[8], scope_inc;
     uint16_t scope_div, scope_n;
     uint8_t scope_src[2], scope_trig;
+    uint8_t v2q, v2w;                               /* VCO 2 not worked out (ms20_render: v2q), and its wave form then; v2i: */
+    uint32_t v2i[3];                                /* ... the last sample's phase steps and VCO 1's pulse width */
 } ms20_t;
 
 /* ---- arithmetic without libm */
@@ -1595,30 +1599,36 @@ static void ms20_esp_rest(ms20_t *s)
     s->esp_gate = s->esp_pk = s->esp_pos = 0;
 }
 
-/* the block's constants from the knobs (sm, smoothed) and the sets, into s->bk (ms20_render: kept while neither moves) */
-static void ms20_bk(ms20_t *s, const ms20_patch_t *pt, uint32_t w1, uint32_t w2)
+/* the block's constants from the knobs (sm, smoothed) and the sets, into s->bk (ms20_render: kept while neither moves).
+ * km: the knobs that have moved (bit k of km[k / 32]: its smoothed value or the patch's), nt: the sets made again, all:
+ * everything. Each constant is worked out again only when what it is made from has moved (the same, bit for bit, as
+ * working them all out) */
+#define MS_KM(k) (all || (km[(k) >> 5] >> ((k) & 31u) & 1u))
+static void ms20_bk(ms20_t *s, const ms20_patch_t *pt, uint32_t w1, uint32_t w2, const uint32_t *km, uint32_t nt, uint32_t all)
 {
     ms20_nets_t *const nets = &s->nets;
     const float *sm = s->sm;
     ms20_bk_t *const bk = &s->bk;
     float e1_g, e2_gd, e2_rd, sus_r, rs1, rs2, pw_v;
-    bk->porta = ms_rc(sm[P_PORTA], 2e6f, 680.f, 0.22e-6f); /* VR10 2 M A + R30 680 into C6 0.22 uF: up to 0.44 s */
+    if (MS_KM(P_PORTA)) bk->porta = ms_rc(sm[P_PORTA], 2e6f, 680.f, 0.22e-6f); /* VR10 2 M A + R30 680 into C6 0.22 uF: up to 0.44 s */
 
     /* The envelope generators (see EG_VTH), their pots and switches for the block. EG1: ATTACK VR28 and the N-channel
      * (gate +15 V, source near ground); RELEASE VR29, R159 / R160's 667 ohms and the P-channel (its source at 10 V). */
-    bk->r_e1a = ms_rc(sm[P_E1_ATK], 2e6f, eg_ron(15.f), EG_C38);
-    bk->r_e1r = ms_rc(sm[P_E1_REL], 2e6f, 1e3f * 2e3f / 3e3f + eg_ron(10.f), EG_C38);
+    if (MS_KM(P_E1_ATK)) bk->r_e1a = ms_rc(sm[P_E1_ATK], 2e6f, eg_ron(15.f), EG_C38);
+    if (MS_KM(P_E1_REL)) bk->r_e1r = ms_rc(sm[P_E1_REL], 2e6f, 1e3f * 2e3f / 3e3f + eg_ron(10.f), EG_C38);
+    if (MS_KM(P_E1_DELAY)) {
     bk->e1_ga = 1.f / (EG_R155 + ms_taper(sm[P_E1_DELAY]) * 2e6f); /* R155 + VR27: C39's way up (a conductance) */
     bk->e1_rp = 1.f / (bk->e1_ga + 1.f / EG_R194 + 1.f / EG_R11M);  /* ... and Y's resistance then */
     e1_g = 1.f / EG_R194 + 1.f / (ms_taper(sm[P_E1_DELAY]) * 2e6f + 1.f) + 1.f / EG_R11M;   /* Y's conductance with X down (+1 ohm: a guard, Q20's Vce is a few) */
     bk->e1_dl = eg_dlin(e1_g);
+    }
     /* EG2: ATTACK VR33 from 8.87 V behind 278 ohms and the P-channel (source at 8.87 V); RELEASE VR30 and an
      * N-channel. SUSTAIN's wiper (VR31 10 k B, s of the track below it) behind what is above it (R169 4.3 k from +15 V,
      * R168 2.7 k, the track over it) and below it, loaded by R171 + R172: sus volts behind sus_r. DECAY: VR32, R178 1 k,
      * two N-channels (sources near sus) and the wiper's own sus_r. */
-    bk->r_e2a = ms_rc(sm[P_E2_ATK], 2e6f, EG_RA + eg_ron(EG_VA), EG_C40);
-    bk->r_e2r = ms_rc(sm[P_E2_REL], 1e6f, eg_ron(15.f), EG_C40);
-    {
+    if (MS_KM(P_E2_ATK)) bk->r_e2a = ms_rc(sm[P_E2_ATK], 2e6f, EG_RA + eg_ron(EG_VA), EG_C40);
+    if (MS_KM(P_E2_REL)) bk->r_e2r = ms_rc(sm[P_E2_REL], 1e6f, eg_ron(15.f), EG_C40);
+    if (MS_KM(P_E2_SUS) || MS_KM(P_E2_DEC)) {
         const float r1 = 4.3e3f * 2.7e3f / 7e3f, v1 = 15.f * 2.7e3f / 7e3f;   /* R169, R168 */
         float lo = sm[P_E2_SUS] * 10e3f, vt = v1 * lo / (r1 + 10e3f), rt = (r1 + 10e3f - lo) * lo / (r1 + 10e3f);
         bk->sus = vt * 200e3f / (200e3f + rt);
@@ -1627,17 +1637,21 @@ static void ms20_bk(ms20_t *s, const ms20_patch_t *pt, uint32_t w1, uint32_t w2)
         bk->r_e2d = 1.f / (1.f + (e2_rd + sus_r) * EG_C40 * MS_FS);
         bk->e2_kw = sus_r / (sus_r + e2_rd);        /* (the decay current's share across sus_r) */
     }
+    if (MS_KM(P_E2_HOLD)) {
     e2_gd = ms_taper(sm[P_E2_HOLD]) * 2e6f + 1.f;        /* VR34 (+1 ohm: a guard, with D30 across it at 0) */
     bk->e2_go = 1.f / eg_ron(15.f);                      /* IC23's output channel (pin 2), a conductance */
     bk->e2_gc = 1.f / (e2_gd + 1.f / bk->e2_go);         /* C42's way up: VR34 and the channel */
     e2_gd = 1.f / e2_gd + bk->e2_go;                     /* ... and down, the node between VR34 || D30 and the channel */
     bk->e2_dl = eg_dlin(e2_gd);
+    }
     /* The EGs' normals as their inputs load them: EG1 to FREQ (R1 / R2, 667 ohms, into the top of EG1 / EXT), EG1 to
      * CONTROL INPUT (R20 / R21, 6.67 k), EG2 TO VCF (R161 1 k into the EG2 / EXT pots of the filters whose jacks are empty) */
+    if (nt || MS_KM(P_FM_EG)) {
     bk->k_freq = ms20_rterm(DST_FREQ, pt);
     bk->k_freq = bk->k_freq / (bk->k_freq + EG_R1VCO);
+    }
     bk->k_mvca = MS_TERM[DST_MVCA_CTL][1] / (MS_TERM[DST_MVCA_CTL][1] + EG_RMVCA);
-    {
+    if (nt || MS_KM(P_HP_EG) || MS_KM(P_LP_EG)) {
         float g = (nets->plug[DST_HP_CUT] ? 0.f : 1.f / ms20_rterm(DST_HP_CUT, pt)) + (nets->plug[DST_LP_CUT] ? 0.f : 1.f / ms20_rterm(DST_LP_CUT, pt));
         bk->k_vcf = 1.f / (1.f + EG_R161 * g);
     }
@@ -1656,13 +1670,13 @@ static void ms20_bk(ms20_t *s, const ms20_patch_t *pt, uint32_t w1, uint32_t w2)
         s->blk_v[1] = ms20_mg_i(vth, rs, (1.f - w) * MG_VR26, 0u) * (1.f / (MG_C22 * MS_FS));
     }
 
-    bk->be_hp = ms20_peak(sm[P_HP_PEAK]);
-    bk->be_lp = ms20_peak(sm[P_LP_PEAK]);
+    if (MS_KM(P_HP_PEAK)) bk->be_hp = ms20_peak(sm[P_HP_PEAK]);
+    if (MS_KM(P_LP_PEAK)) bk->be_lp = ms20_peak(sm[P_LP_PEAK]);
     /* PW: the comparator's threshold, from 0 V to the top of VR9 (1 M B under R10 300 k from +15 V, R11 100 k across):
      * 3.49 V of the sawtooth's 3.75. Half the cycle down to a sliver of 3.5 % */
     pw_v = 0.5f + sm[P_V1PW] * (3.49f / 7.5f);
-    bk->pw = (uint32_t)(pw_v * 4294967040.f);
-    {                                               /* VOLUME (MS_PH_R): C33's far side to the open wiper; C33 through R119 and the track above */
+    if (MS_KM(P_V1PW)) bk->pw = (uint32_t)(pw_v * 4294967040.f);
+    if (MS_KM(P_VOLUME)) {                          /* VOLUME (MS_PH_R): C33's far side to the open wiper; C33 through R119 and the track above */
         float a = ms20_vol_rs(sm[P_VOLUME]), b = ms20_vol_rp(sm[P_VOLUME]);
         bk->vol = b / (a + b);
         bk->vol_k = 1.f / (a * 1e-6f * MS_FS);
@@ -1674,38 +1688,40 @@ static void ms20_bk(ms20_t *s, const ms20_patch_t *pt, uint32_t w1, uint32_t w2)
      * pair's base, +-0.177 octave. PITCH: +-15 V through R55 75 k onto R47 100: +-20 mV, +-1.115 octave, 21.07 cents a
  * step of 127; here 20 cents exactly (127 / 60 octaves end to end: -12.8 .. +12.6 semitones, 5 % short of the circuit),
  * so that five steps are a semitone and the FM-1's knob can land on intervals (flat20.c: turn). */
-    bk->c1 = ms_exp2(22.6029f + ((float)(pt->p[P_V1SCALE] >> 5) - 2.f) + (sm[P_TUNE] - 0.5039f) * 0.3536f);
-    bk->c2 = ms_exp2(22.6029f + ((float)(pt->p[P_V2SCALE] >> 5) - 1.f) + (sm[P_TUNE] - 0.5039f) * 0.3536f
-               + (sm[P_V2PITCH] - 64.f / 127.f) * (127.f / 60.f));
-    bk->voff1 = ms20_voff((pt->p[P_V1SCALE] >> 5) & 3u, 2u);
-    bk->voff2 = ms20_voff((pt->p[P_V2SCALE] >> 5) & 3u, 1u);
+    if (MS_KM(P_V1SCALE) || MS_KM(P_TUNE))
+        bk->c1 = ms_exp2(22.6029f + ((float)(pt->p[P_V1SCALE] >> 5) - 2.f) + (sm[P_TUNE] - 0.5039f) * 0.3536f);
+    if (MS_KM(P_V2SCALE) || MS_KM(P_TUNE) || MS_KM(P_V2PITCH))
+        bk->c2 = ms_exp2(22.6029f + ((float)(pt->p[P_V2SCALE] >> 5) - 1.f) + (sm[P_TUNE] - 0.5039f) * 0.3536f
+                   + (sm[P_V2PITCH] - 64.f / 127.f) * (127.f / 60.f));
+    if (MS_KM(P_V1SCALE)) bk->voff1 = ms20_voff((pt->p[P_V1SCALE] >> 5) & 3u, 2u);
+    if (MS_KM(P_V2SCALE)) bk->voff2 = ms20_voff((pt->p[P_V2SCALE] >> 5) & 3u, 1u);
     /* FM: 1 V on a knob at 10 is 1.1 * 100 / 5210 = 21.1 mV on the base: 1.178 octaves (17.92 mV an octave at 300 K) */
-    bk->a_fm_mg = ms_amount(sm[P_FM_MG], 1.f) * 1.178f;
-    bk->a_fm_eg = ms_amount(sm[P_FM_EG], 1.f) * 1.178f;
+    if (MS_KM(P_FM_MG)) bk->a_fm_mg = ms_amount(sm[P_FM_MG], 1.f) * 1.178f;
+    if (MS_KM(P_FM_EG)) bk->a_fm_eg = ms_amount(sm[P_FM_EG], 1.f) * 1.178f;
     /* The cutoffs. CUTOFF's +-15 V through 470 k, the two intensity pots through 100 k each, summed on 10 k (R95),
      * times 22.3 (R94 100 k, R97 4.7 k) into the KORG35's control pin. The chip turns that into octaves; how many a
      * volt depends on the chip (0.91 here: a vintage MS-20's low-pass sings from 13 Hz at 0, and the adjustment
      * procedure puts 5 at 500 Hz). So CUTOFF spans +-5.27 octaves around 500 Hz, and 1 V on EG2 / EXT at 10 is
      * 1.65 octaves (Korg's sheet: "2 oct / V"). CUTOFF's wiper is loaded by its 470 k: a little bow in the scale. */
-    bk->hp_base = MS20_CUT_SPAN * (2.f * sm[P_HP_CUT] - 1.f) / (1.f + 0.2128f * sm[P_HP_CUT] * (1.f - sm[P_HP_CUT]));
-    bk->lp_base = MS20_CUT_SPAN * (2.f * sm[P_LP_CUT] - 1.f) / (1.f + 0.2128f * sm[P_LP_CUT] * (1.f - sm[P_LP_CUT]));
-    bk->a_hp_mg = ms_amount(sm[P_HP_MG], 1.081f) * MS20_CUT_OCTV;
-    bk->a_hp_eg = ms_amount(sm[P_HP_EG], 1.081f) * MS20_CUT_OCTV;
-    bk->a_lp_mg = ms_amount(sm[P_LP_MG], 1.081f) * MS20_CUT_OCTV;
-    bk->a_lp_eg = ms_amount(sm[P_LP_EG], 1.081f) * MS20_CUT_OCTV;
+    if (MS_KM(P_HP_CUT)) bk->hp_base = MS20_CUT_SPAN * (2.f * sm[P_HP_CUT] - 1.f) / (1.f + 0.2128f * sm[P_HP_CUT] * (1.f - sm[P_HP_CUT]));
+    if (MS_KM(P_LP_CUT)) bk->lp_base = MS20_CUT_SPAN * (2.f * sm[P_LP_CUT] - 1.f) / (1.f + 0.2128f * sm[P_LP_CUT] * (1.f - sm[P_LP_CUT]));
+    if (MS_KM(P_HP_MG)) bk->a_hp_mg = ms_amount(sm[P_HP_MG], 1.081f) * MS20_CUT_OCTV;
+    if (MS_KM(P_HP_EG)) bk->a_hp_eg = ms_amount(sm[P_HP_EG], 1.081f) * MS20_CUT_OCTV;
+    if (MS_KM(P_LP_MG)) bk->a_lp_mg = ms_amount(sm[P_LP_MG], 1.081f) * MS20_CUT_OCTV;
+    if (MS_KM(P_LP_EG)) bk->a_lp_eg = ms_amount(sm[P_LP_EG], 1.081f) * MS20_CUT_OCTV;
     /* The mixer: each VCO's level pot (100 k A) is fed from its waveform's source resistance and loaded by the
      * mixer's 100 k. The sawtooths come through 100 k (R4), the others from dividers of a few k */
     rs1 = w1 == 0 ? 0.0909f : w1 == 1 ? 1.f : w1 == 2 ? 0.0637f : 0.01f;
     rs2 = w2 == 0 ? 1.f : w2 == 3 ? 0.041f : 0.0637f;
-    bk->lv1 = ms_level(sm[P_MIX1], rs1);
-    bk->lv2 = ms_level(sm[P_MIX2], rs2);
+    if (MS_KM(P_MIX1) || MS_KM(P_V1WAVE)) bk->lv1 = ms_level(sm[P_MIX1], rs1);
+    if (MS_KM(P_MIX2) || MS_KM(P_V2WAVE)) bk->lv2 = ms_level(sm[P_MIX2], rs2);
 
     /* The external signal processor (KLM-129). The first amplifier (ms20_esp_rin, _rf: SIGNAL LEVEL) and C17 across its
      * feedback (3.2 kHz at 10, higher below), then C15 / C16, then x22 (R50 10 k, R49 220 k), each clipping at its
      * rails. LOW CUT and HIGH CUT: ms20_esp_lc, _hc (see ESP_R55); the frequency-to-voltage converter's smoothing
      * (0.056 uF, 10 k + VR6's other gangs) follows LOW CUT. It runs while anything is plugged into it, in or out (with
      * nothing in SIGNAL IN, IC7's input is open: the ESP at rest, TRIG OUT high); with nothing, it is set at rest. */
-    {
+    if (MS_KM(P_ESP_LEVEL)) {
         float rf = ms20_esp_rf(sm[P_ESP_LEVEL]);
         bk->esp_g = rf / ms20_esp_rin(sm[P_ESP_LEVEL]);
         bk->esp_k17 = 1.f / (1.f + rf * 100e-12f * MS_FS);
@@ -1715,11 +1731,12 @@ static void ms20_bk(ms20_t *s, const ms20_patch_t *pt, uint32_t w1, uint32_t w2)
         s->blk_k[3] = sm[P_ESP_HIGH];
         ms20_esp_filters(&s->espf, sm[P_ESP_LOW], sm[P_ESP_HIGH]);
     }
-    ms20_esp_thr(sm[P_ESP_THR], &bk->esp_vw, &bk->esp_kw);
-    bk->esp_d4 = ms_d1555_r(ESP_RD4);
-    bk->esp_adj = (1.f + 10.f * ms_taper(sm[P_ESP_CV])) * (1.f / 11.47f); /* CV ADJUST: VR4 10 k A over R38 1 k, R36 470 above */
+    if (MS_KM(P_ESP_THR)) ms20_esp_thr(sm[P_ESP_THR], &bk->esp_vw, &bk->esp_kw);
+    if (all) bk->esp_d4 = ms_d1555_r(ESP_RD4);
+    if (MS_KM(P_ESP_CV)) bk->esp_adj = (1.f + 10.f * ms_taper(sm[P_ESP_CV])) * (1.f / 11.47f); /* CV ADJUST: VR4 10 k A over R38 1 k, R36 470 above */
     s->bk_ok = 1;
 }
+#undef MS_KM
 
 /* n mono samples at 44.1 kHz into out: what reaches the mixer, LINE OUT (SIGNAL OUT unless a plug is in it), / MS_VFS */
 static void ms20_render(ms20_t *s, const ms20_patch_t *pt, const ms20_ctl_t *ctl, float *out, uint32_t n)
@@ -1737,9 +1754,11 @@ static void ms20_render(ms20_t *s, const ms20_patch_t *pt, const ms20_ctl_t *ctl
     float vo1s = 0.f, esp_g, esp_k17, esp_vw, esp_kw, esp_adj, wheel_v = (float)ctl->wheel * (5.f / 127.f);
     uint32_t i, w1 = pt->p[P_V1WAVE] >> 5, w2 = pt->p[P_V2WAVE] >> 5, pw, esp_on, kgate = ctl->gate, btn = ctl->button;
     uint32_t ph1 = s->ph1, ph2 = s->ph2, d11 = s->kt18 > 0.f, d14 = !s->mg_up, d1 = s->esp_ic1 > 0.f, dpm, d1s = 0, wlo, chg, egs, egp, shs;
+    uint32_t sca, scb, sct, scd, scn, scw, scwn, scz, v2q, v2i1 = 0, v2i2 = 0, km[2] = {0u, 0u}, kmv[2] = {0u, 0u}, kall;
     uint8_t eg1k, eg2l, eg2g;
     /* C17's step a sample (see KT_VSAT): it sees R85 to IC13 and R84 + R83 to IC18, so e^(-1 / (fs C17 (R85 || 11 M))) */
     const float kt_e = ms_exp2(-1.442695f / (MS_FS * KT_C17 * (KT_R85 * (KT_R84 + KT_R83) / (KT_R85 + KT_R84 + KT_R83))));
+    const float kt13t = (kgate ? KT_LADDER : 0.f) > KT_VREF ? -KT_VSAT : KT_VSAT;   /* where the keys take IC13 */
     if (s->kt_sg != (kgate != 0u)) s->kt_still = 0;   /* (the keys have moved: the trigger with them) */
 
     chg = ms20_nets_mk(s, pt, btn, wheel_v, d11 | d14 << 1 | d1 << 2);   /* (the sets: made again only if the patch has changed) */
@@ -1749,21 +1768,31 @@ static void ms20_render(ms20_t *s, const ms20_patch_t *pt, const ms20_ctl_t *ctl
     kbd = (float)n * (1.f / 900.f);                 /* the knobs glide to their places in some 20 ms (a detent is a step otherwise) */
     if (kbd > 1.f)
         kbd = 1.f;
+    kall = !s->ok || !s->bk_ok || s->kn != n;      /* (a knob that stood still last time, where it was in the patch, stands
+                                                       still again with the same step: not worked out) */
+    s->kn = (uint16_t)n;
     for (i = 0; i < MS_NPARAM; i++) {
         union { float f; uint32_t u; } a, b;
-        float want = (float)ms20_knob(pt, i) * (1.f / (float)MS_KNOB_MAX);   /* (f 0: exactly p / 127, as ever) */
+        uint32_t raw = ms20_knob(pt, i), bit = 1u << (i & 31u);
+        float want;
+        if (!kall && raw == s->kraw[i] && !(s->kmv[i >> 5] & bit)) continue;
+        want = (float)raw * (1.f / (float)MS_KNOB_MAX);   /* (f 0: exactly p / 127, as ever) */
         a.f = sm[i];
         b.f = s->ok ? sm[i] + (want - sm[i]) * kbd : want;
-        chg |= a.u != b.u;                          /* (a knob moving: the block's constants with it, ms20_bk) */
+        if (a.u != b.u) kmv[i >> 5] |= bit;         /* (a knob moving: the block's constants with it, ms20_bk) */
+        if (a.u != b.u || raw != s->kraw[i]) km[i >> 5] |= bit;
         sm[i] = b.f;
+        s->kraw[i] = (uint16_t)raw;
     }
+    s->kmv[0] = kmv[0];
+    s->kmv[1] = kmv[1];
 
     /* The keyboard: a ladder of 1 % resistors, a semitone a step, so its voltage is proportional to the frequency.
      * 1 V at the lowest C (C3 at 8'), 8 V at the highest (the specifications; the adjustment procedure halves it an
      * octave down). MIDI note 48 is that lowest C. */
     kbd = ms_exp2(((float)ctl->note * (1.f / 256.f) - 48.f) * (1.f / 12.f));
     s->ok = 1;
-    if (chg || !s->bk_ok) ms20_bk(s, pt, w1, w2);  /* (the knobs or the sets have moved) */
+    if (chg || km[0] || km[1] || kall) ms20_bk(s, pt, w1, w2, km, chg, kall);   /* (the knobs or the sets have moved) */
     {
         const ms20_bk_t *const b = &s->bk;
         porta = b->porta; r_e1a = b->r_e1a; r_e1r = b->r_e1r; r_e2a = b->r_e2a; r_e2d = b->r_e2d; r_e2r = b->r_e2r;
@@ -1810,6 +1839,31 @@ static void ms20_render(ms20_t *s, const ms20_patch_t *pt, const ms20_ctl_t *ctl
     esp_on = nets->plug[DST_ESP_IN] || nets->onet[SRC_ESP_AMP] != 255u || nets->onet[SRC_ESP_BPF] != 255u
           || nets->onet[SRC_ESP_FV] != 255u || nets->onet[SRC_ESP_ENV] != 255u || nets->onet[SRC_ESP_TRIG] != 255u;
     if (!esp_on) ms20_esp_rest(s);
+    /* the scope's settings as the main loop left them (it runs between renders, not in one), its place in the record
+     * kept here and put back at the end; the empty diode outputs' volts worked out for it only if it shows one */
+    sca = s->scope_src[0];
+    scb = s->scope_src[1];
+    sct = s->scope_trig;
+    scd = s->scope_div;
+    scn = s->scope_n;
+    scw = s->scope_w;
+    scwn = s->scope_wn;
+    scz = dpm != 7u && (sca == SRC_KBD_TRIG || sca == SRC_MG_RECT || sca == SRC_ESP_TRIG || scb == SRC_KBD_TRIG
+                        || scb == SRC_MG_RECT || scb == SRC_ESP_TRIG);
+    /* VCO 2 heard nowhere (its level at 0, its jack empty, not on the scope): its phase turns, its wave is not worked
+     * out. When it is heard again, its output as it was at the last sample (a cable reads that: a sample late) first,
+     * from that sample's phases, steps and settings */
+    v2q = n && lv2 == 0.f && nets->onet[SRC_VCO2] == 255u && sca != SRC_VCO2 && scb != SRC_VCO2;
+    if (!v2q && s->v2q) {
+        uint32_t qw = s->v2w, q1 = s->ph1, q2 = s->ph2, qi1 = s->v2i[0], qi2 = s->v2i[1];
+        float q;
+        if (qw == 0u) q = ms_saw(q2, qi2) * 3.75f;
+        else if (qw == 1u) q = ms_pulse(q2, qi2, 0x80000000u) * 0.86f;
+        else if (qw == 2u) q = ms_pulse(q2, qi2, 0xDC560000u) * 0.86f;
+        else q = 0.0385f - 0.6535f * ms_pulse(q1, qi1, s->v2i[2]) * ms_pulse(q2, qi2, 0x80000000u);
+        s->sv[SRC_VCO2] = q;
+    }
+    if (n) s->v2q = (uint8_t)v2q;
 
     for (i = 0; i < 2u * n; i++) {
         float v_tb, v_freq, cv, cv2, fm, o1, o2, sq1, x, y, g, e1v, vw, white, pink, f, u, vx, v, wv;
@@ -1839,13 +1893,30 @@ static void ms20_render(ms20_t *s, const ms20_patch_t *pt, const ms20_ctl_t *ctl
         /* The keyboard's trigger (see KT_VSAT): a key on the ladder (the lowest is 1.69 V, over IC13's 0.441 V: every
          * key is a key; FLAT-20's notes under the keyboard's lowest C are taken as keys the same) swings IC13, whose
          * output charges C17 through R85; IC18 reads C17 through R84 with R83's hysteresis. Both outputs slew. */
-        if (!s->kt_still) {
+        if (!s->kt_still && s->kt13 == kt13t) {    /* (IC13 where the keys put it: C17 alone moving, IC18 perhaps) */
+            union { float f; uint32_t u; } a17, b17;
+            float v18 = s->kt18, t;
+            a17.f = s->kt17;
+            t = (s->kt13 * (KT_R84 + KT_R83) + v18 * KT_R85) * (1.f / (KT_R85 + KT_R84 + KT_R83));
+            s->kt17 = t + (s->kt17 - t) * kt_e;
+            t = s->kt17 * KT_R83 + v18 * KT_R84 > 0.f ? KT_VSAT : -KT_VSAT;
+            if (t != v18) {
+                s->kt18 = v18 + ms_clamp(t - v18, -KT_SLEW, KT_SLEW);
+                if ((s->kt18 > 0.f) != d11) {
+                    d11 = !d11;
+                    ms20_nets_sel(s, d11 | d14 << 1 | d1 << 2);
+                }
+            } else {
+                b17.f = s->kt17;
+                if (a17.u == b17.u) { s->kt_still = 1; s->kt_sg = (uint8_t)(kgate != 0u); }
+            }
+        } else if (!s->kt_still) {
             union { float f; uint32_t u; } a13, a17, a18, b13, b17, b18;
             float v18 = s->kt18, t;
             a13.f = s->kt13;
             a17.f = s->kt17;
             a18.f = v18;
-            t = (kgate ? KT_LADDER : 0.f) > KT_VREF ? -KT_VSAT : KT_VSAT;
+            t = kt13t;
             s->kt13 += ms_clamp(t - s->kt13, -KT_SLEW, KT_SLEW);
             t = (s->kt13 * (KT_R84 + KT_R83) + v18 * KT_R85) * (1.f / (KT_R85 + KT_R84 + KT_R83));
             s->kt17 = t + (s->kt17 - t) * kt_e;
@@ -2081,14 +2152,14 @@ static void ms20_render(ms20_t *s, const ms20_patch_t *pt, const ms20_ctl_t *ctl
         inc2 = (uint32_t)ms_clamp(f, 256.f, 2.0e9f);
         ph1 += inc1;
         ph2 += inc2;
-        if (s->scope_trig && (s->scope_trig == 1u ? ph1 < inc1 : ph2 < inc2)) {   /* the scope's trigger */
-            s->scope_wrap[s->scope_wn & 7u] = s->scope_w;
-            s->scope_wn++;
-            s->scope_inc = s->scope_trig == 1u ? inc1 : inc2;
+        if (sct && (sct == 1u ? ph1 < inc1 : ph2 < inc2)) {   /* the scope's trigger */
+            s->scope_wrap[scwn & 7u] = scw;
+            scwn++;
+            s->scope_inc = sct == 1u ? inc1 : inc2;
         }
         /* VCO 1. The sawtooth is 7.5 V peak to peak (the block diagram's check point 10). The pulse is a comparator
          * on it (+-13.5 V through R2 100 k / R1 6.8 k: +-0.86 V); it also feeds the ring modulator whatever WAVE FORM says */
-        sq1 = w1 == 2 || w2 == 3 ? ms_pulse(ph1, inc1, pw) : 0.f;   /* (only those two use it) */
+        sq1 = w1 == 2 || (w2 == 3 && !v2q) ? ms_pulse(ph1, inc1, pw) : 0.f;   /* (only those two use it) */
         if (w1 == 0) {                              /* the triangle: the rectifier, then R6 10 k / R7 100 k to +15 V */
             float a = (float)(int32_t)(ph1 - 0x80000000u) * (3.75f / 2147483648.f), q;
             uint32_t k;
@@ -2107,12 +2178,15 @@ static void ms20_render(ms20_t *s, const ms20_patch_t *pt, const ms20_ctl_t *ctl
         /* VCO 2: sawtooth; square and a pulse of 14 % from one comparator (its threshold 0 V, or 2.7 V from R70 100 k /
          * R69 22 k); RING: a 4011 as an exclusive-or of VCO 1's pulse and VCO 2's square, 0 / 15 V through R65 47 k
          * onto R67 4.7 k with R68 100 k to -15 V: +0.69 / -0.62 V */
-        if (w2 == 0) o2 = ms_saw(ph2, inc2) * 3.75f;
-        else if (w2 == 1) o2 = ms_pulse(ph2, inc2, 0x80000000u) * 0.86f;
-        else if (w2 == 2) o2 = ms_pulse(ph2, inc2, 0xDC560000u) * 0.86f;
-        else o2 = 0.0385f - 0.6535f * sq1 * ms_pulse(ph2, inc2, 0x80000000u);
+        if (v2q) { o2 = 0.f; v2i1 = inc1; v2i2 = inc2; }   /* (VCO 2 heard nowhere: see v2q) */
+        else {
+            if (w2 == 0) o2 = ms_saw(ph2, inc2) * 3.75f;
+            else if (w2 == 1) o2 = ms_pulse(ph2, inc2, 0x80000000u) * 0.86f;
+            else if (w2 == 2) o2 = ms_pulse(ph2, inc2, 0xDC560000u) * 0.86f;
+            else o2 = 0.0385f - 0.6535f * sq1 * ms_pulse(ph2, inc2, 0x80000000u);
+            s->sv[SRC_VCO2] = o2;
+        }
         s->sv[SRC_VCO1] = o1;
-        s->sv[SRC_VCO2] = o2;
 
         /* The mixer (IC8, inverting, 100 k all round; EXT SIGNAL IN is its third input), then R100 20 k / R104 47 down
          * to millivolts into the high-pass; its output through R108 2.2 k / R109 47 into the low-pass. The 33 uF after
@@ -2140,20 +2214,20 @@ static void ms20_render(ms20_t *s, const ms20_patch_t *pt, const ms20_ctl_t *ctl
         y = ms20_k35(&s->hp, x * (47.f / 20047.f), s->hp_t, s->hp_t * (1.f / MS20_K35_R), be_hp, 1, i == 0);
         s->hp_dc += (y - s->hp_dc) * 0.00019f;
         y -= s->hp_dc;
-        if (s->scope_src[0] == MS_SCOPE_HP) sc = y;
-        if (s->scope_src[1] == MS_SCOPE_HP) sc2 = y;
+        if (sca == MS_SCOPE_HP) sc = y;
+        if (scb == MS_SCOPE_HP) sc2 = y;
         y = ms20_k35(&s->lp, y * (47.f / 2247.f), s->lp_t, s->lp_t * (1.f / MS20_K35_R), be_lp, 0, i == 0);
         s->lp_dc += (y - s->lp_dc) * 0.0001f;
         y -= s->lp_dc;
-        if (s->scope_src[0] && ++s->scope_n >= s->scope_div) {   /* the screen's scope */
-            if (dpm != 7u) ms20_dlazy(s, d11 | d14 << 1 | d1s << 2, vo1s);
-            uint32_t a = s->scope_src[0], b = s->scope_src[1], w = s->scope_w & (MS_SCOPE_N - 1u);
-            sc = a == MS_SCOPE_LP ? y : a == MS_SCOPE_MIX ? x : a < MS_NSRC ? s->sv[a] : sc;
-            sc2 = b == MS_SCOPE_LP ? y : b == MS_SCOPE_MIX ? x : b && b < MS_NSRC ? s->sv[b] : sc2;
+        if (sca && (uint16_t)++scn >= scd) {     /* the screen's scope */
+            uint32_t w = scw & (MS_SCOPE_N - 1u);
+            if (scz) ms20_dlazy(s, d11 | d14 << 1 | d1s << 2, vo1s);
+            sc = sca == MS_SCOPE_LP ? y : sca == MS_SCOPE_MIX ? x : sca < MS_NSRC ? s->sv[sca] : sc;
+            sc2 = scb == MS_SCOPE_LP ? y : scb == MS_SCOPE_MIX ? x : scb && scb < MS_NSRC ? s->sv[scb] : sc2;
             s->scope[0][w] = (int16_t)ms_clamp(sc * 1000.f, -32000.f, 32000.f);
             s->scope[1][w] = (int16_t)ms_clamp(sc2 * 1000.f, -32000.f, 32000.f);
-            s->scope_w++;
-            s->scope_n = 0;
+            scw++;
+            scn = 0;
         }
 
         /* The VCA (KLM-127): R123 6.2 k / R121 220 put 3.4 % of the low-pass's output, behind 212 ohms, on Q19's collector
@@ -2271,8 +2345,13 @@ static void ms20_render(ms20_t *s, const ms20_patch_t *pt, const ms20_ctl_t *ctl
         ms20_esp_rest(s);
         for (i = 0; i < MS_NSRC; i++) s->sv[i] = 0.f;
         for (i = 0; i < 64u; i++) s->dec[i] = 0.f;
+        s->v2q = v2q = 0;                           /* (VCO 2's output as the rest: 0 V) */
     }
     s->ph1 = ph1;
     s->ph2 = ph2;
+    if (v2q) { s->v2i[0] = v2i1; s->v2i[1] = v2i2; s->v2i[2] = pw; s->v2w = (uint8_t)w2; }
+    s->scope_n = (uint16_t)scn;
+    s->scope_w = scw;
+    s->scope_wn = scwn;
 }
 #endif
