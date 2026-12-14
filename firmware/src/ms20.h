@@ -92,13 +92,15 @@ typedef struct {                                    /* what the player does (the
     volatile uint32_t button;                       /* the momentary switch (closes to ground) */
 } ms20_ctl_t;
 
-typedef struct { float s1, s2, x, va, vb; } ms20_k35_t;
+typedef struct { float s1, s2, x, va, vb, e; } ms20_k35_t;   /* (ms20_k35; e: exp x, 1 at rest) */
+typedef struct { float lg, lr, lql, lqs, le, lie, lig, lir, hr, hk, fk, fir1, fr2, fql, fqs; } ms20_espf_t;   /* ms20_esp_filters */
 
 /* the jacks joined, as the render uses them: for each set with an input on it, its constant part and its outputs' shares
  * (ms20_nets) */
 typedef struct {
     uint8_t plug[MS_NDST];                          /* a plug is in this input */
     uint8_t net[MS_NDST];                           /* which set it is in */
+    uint8_t npl, pl[MS_NDST];                       /* the inputs with a plug in them (their jv, a sample) */
     uint8_t onet[MS_NSRC];                          /* which set an output is in (255: none) */
     uint8_t nnet, nout[MS_NCABLE * 2 + 1], out[MS_NCABLE * 2 + 1][MS_NCABLE * 2];
     float c[MS_NCABLE * 2 + 1], w[MS_NCABLE * 2 + 1][MS_NCABLE * 2];
@@ -144,9 +146,16 @@ typedef struct {
     ms20_k35_t hp, lp;
     float hp_dc, lp_dc, vca_i, vca_c, vca_ib, vca_vbe, vca_w, d22_i, out_lp, out_dc, line_dc;   /* vca_i: the current into IC11 (C35's); vca_c: Q19's emitter (C35's charge); vca_ib, vca_vbe: its base's current and Vbe; vca_w: its Vce over the rest point; d22_i: D22's current (INITIAL GAIN); out_dc: C33's charge; line_dc: LINE OUT's coupling capacitor */
     float fm_x, fm_y, hp_t, lp_t;                   /* kept between samples: the FM's exponential, the filters' tan(pi f / fs) */
+    float hp_f, lp_f, vca_vx, mvca_c, mvca_g, d22_a, d22_g;   /* ... and what they were worked out from: the cutoffs' octaves,
+                                                       the VCA's base drive (vca_ib, vca_vbe), the modulation VCA's LED current
+                                                       (mvca_g, the cell's gain for it), D22's volts and its set's conductance
+                                                       (d22_i): the same input, the same answer, not worked out again */
     float sm[MS_NPARAM];                            /* the knobs, smoothed (0..1) */
-    float esp_v1, esp_c, esp_e[2], esp_fv[2], esp_t, esp_b;  /* esp_e: C1's volts and current (ms20_esp_env); esp_fv: the F-V low-pass's capacitors (ms20_esp_fv);  esp_v1: the first amplifier's output; esp_t: the F-V pulse (samples left); esp_b: last sample's band-passed signal */
+    float esp_v1, esp_c, esp_e[3], esp_fv[2], esp_t, esp_b;  /* esp_e: C1's volts and current, D4's volts (ms20_esp_env); esp_fv: the F-V low-pass's capacitors (ms20_esp_fv);  esp_v1: the first amplifier's output; esp_t: the F-V pulse (samples left); esp_b: last sample's band-passed signal */
     float esp_lc[4], esp_hc[4], esp_ic1;            /* LOW CUT's capacitors, volts and current each; HIGH CUT's one-poles (ms20_esp_lc, _hc); IC1b's output (TRIG) */
+    float blk_k[4], blk_v[2];                       /* the block's knobs some constants were last worked out for (MG FREQUENCY and
+                                                       WAVE FORM: the MG's steps, blk_v; the ESP's LOW CUT and HIGH CUT: espf) */
+    ms20_espf_t espf;
     float dec[64];                                  /* the decimator's history (two copies of 32) */
     uint32_t dec_i;
     ms20_nets_t nets;                               /* the jacks' sets as they are (ms20_nets_mk, _sel) */
@@ -166,7 +175,10 @@ typedef struct {
 /* ---- arithmetic without libm */
 static inline float ms_clamp(float x, float a, float b) { return x < a ? a : x > b ? b : x; }
 
-static inline float ms_exp2(float x)                /* 2^x, relative error below 1e-5 */
+/* 2^x, relative error below 2e-7 (single precision, from -60 to 60), and rising. 2^f on 0 .. 1 is a polynomial of degree
+ * 5 fitted for the least relative error there with 2^1 exact (so 2^x is continuous across the integers); it was the Taylor
+ * series to degree 7: 7.5e-7 (0.0012 cents short of the octave as f -> 1), and two products and sums longer */
+static inline float ms_exp2(float x)
 {
     union { float f; uint32_t u; } s;
     int32_t i;
@@ -177,8 +189,7 @@ static inline float ms_exp2(float x)                /* 2^x, relative error below
         i--;
     f = x - (float)i;
     s.u = (uint32_t)(i + 127) << 23;
-    return s.f * (1.f + f * (0.69314718f + f * (0.24022651f + f * (0.05550411f + f * (0.00961813f
-                 + f * (0.00133336f + f * (0.00015404f + f * 0.00001525f)))))));
+    return s.f * (1.f + f * (0.693151739f + f * (0.240159272f + f * (0.0558186755f + f * (0.00899099586f + f * 0.00187931827f)))));
 }
 
 static inline float ms_log2(float x)                /* x > 0: log2 x, absolute error below 2e-5 */
@@ -278,36 +289,60 @@ static inline float ms20_peak(float v)
 #define K35_B (D1555_IS * 4.7e3f)                   /* Is * Rg:        3.11 nA * 4.7 k, 1.4617e-5 */
 #define K35_GAIN 58.447f                            /* 1 + 270 k / 4.7 k */
 
-static inline float ms20_k35(ms20_k35_t *f, float in, float P1, float P2, float beta, int hp)
+/* Newton on F(x) = al (vB(x) - s2p) - ga x - c, al = k / q2 + m: F and F' times q2 e (e = exp x, both positive) are
+ * L (vB(x) e - s2p e) - q2 e (ga x + c) and L (A e + B (e^2 + 1)) - q2 ga e, L = k + m q2, sinh and cosh with no 1 / e
+ * and al with no 1 / q2: a division an iteration, the same steps. e is carried with x from step to step and from sample
+ * to sample: after a step d, e exp(-d), the exponential as a series while |d| <= 1/8 (within 6e-9; past that, or with x
+ * at its stop, 2^(x log2 e) again). So that the products' roundings do not wander (each within a last bit), the second
+ * step's is worked out afresh at the first sample of a block (fresh): over 64 samples it strays from exp x by 5e-7 on
+ * the average, 7e-6 at the most (the torture patches, the demo pieces: ms_exp2's own error is 7.5e-7), which moves y
+ * by a few of its last bits.
+ * (Inline in both places: a call costs the FM-1 its registers saved and restored, and hp is then a constant) */
+static inline __attribute__((always_inline)) float ms20_k35(ms20_k35_t *f, float in, float P1, float P2, float beta, int hp, int fresh)
 {
     float z1 = (hp ? f->va : in + f->va) * (-0.5f * MS20_K35_ASYM / 0.02585f);
     float z2 = (f->va + f->vb) * (-0.5f * MS20_K35_ASYM / 0.02585f);
-    float p1, p2, q2, iq, k, m, c, al, ga, x = f->x, s2p, dv, vb, y, va, w;
+    float p1, p2, q2, k, m, c, ga, L, la, lb, lc, lq, t, x = f->x, e = f->e, d = 0.f, s2p, dv, vb, y, va, w;
     int i;
     z1 = ms_clamp(z1, -1.f, 1.f);
     z2 = ms_clamp(z2, -1.f, 1.f);
     p1 = P1 * (1.f + z1 + 0.5f * z1 * z1);
     p2 = P2 * (1.f + z2 + 0.5f * z2 * z2);
     q2 = 3.3f * p2;                                 /* T / (2 R2 C2) */
-    iq = 1.f / q2;
     k = 1.f + p1 + p2;
     m = 1.f + p1 - beta;
-    al = k * iq + m;                                /* a - beta */
+    L = k + m * q2;                                 /* (a - beta) q2 */
     s2p = hp ? f->s2 + in : f->s2;                  /* (vB with no current in C2) */
     c = hp ? f->s1 - s2p * m : f->s1 + p1 * in - s2p * m;   /* c - al s2p */
     ga = beta * K35_NVT;
+    la = L * K35_A - q2 * ga;                       /* F = e (la x - lc) + lb (e^2 - 1), F' = e la + lb (e^2 + 1) */
+    lb = L * K35_B;
+    lc = L * s2p + q2 * c;
+    lq = 1e-9f * q2;                                /* (F' over 1e-9 at the least, as ever: it has been times q2 e) */
     for (i = 0; i < MS20_K35_ITER; i++) {           /* Newton, from the last sample's answer */
-        float e = ms_exp2(x * 1.442695f), ie = 1.f / e, d;
-        float F = al * (K35_A * x + K35_B * (e - ie) - s2p) - ga * x - c;
-        float D = al * (K35_A + K35_B * (e + ie)) - ga;
-        d = F / (D > 1e-9f ? D : 1e-9f);
-        x -= ms_clamp(d, -4.f, 4.f);
+        float be, F, D;
+        if (i) {                                    /* (the step's exponential from the last: see above) */
+            if (fresh || d > 0.125f || d < -0.125f) e = ms_exp2(x * 1.442695f);
+            else { float g = -d; e *= 1.f + g * (1.f + g * 0.5f * (1.f + g * (1.f / 3.f) * (1.f + g * 0.25f * (1.f + g * 0.2f)))); }
+        }
+        be = lb * (e * e);
+        F = e * (la * x - lc) + (be - lb);
+        D = e * la + (be + lb);
+        d = ms_clamp(F / (D > lq * e ? D : lq * e), -4.f, 4.f);
+        x -= d;
     }
-    x = ms_clamp(x, -22.f, 22.f);
-    dv = (c + ga * x) / al;                         /* (the network's equation holds exactly, whatever x's last digit) */
+    if (x > 22.f || x < -22.f || d > 0.125f || d < -0.125f) {
+        x = ms_clamp(x, -22.f, 22.f);
+        f->e = ms_exp2(x * 1.442695f);
+    } else {
+        d = -d;
+        f->e = e * (1.f + d * (1.f + d * 0.5f * (1.f + d * (1.f / 3.f) * (1.f + d * 0.25f * (1.f + d * 0.2f)))));
+    }
+    t = (c + ga * x) / L;                           /* (the network's equation holds exactly, whatever x's last digit) */
+    dv = q2 * t;                                    /* dv = (c + ga x) / al */
     vb = s2p + dv;
     y = vb + K35_NVT * x;
-    va = vb + dv * iq;                              /* (vB (1 + q2) - s2p) / q2 */
+    va = vb + t;                                    /* (vB (1 + q2) - s2p) / q2 */
     w = va - beta * y;
     f->s1 = w + w - f->s1;
     f->s2 += dv + dv;                               /* 2 (vB - s2p) + s2 */
@@ -391,6 +426,25 @@ static inline float ms_d1555(float a, float r)
         x -= (a - x - r * (e - D1555_IS)) / (-1.f - r * e * (1.f / D1555_NVT));
     }
     return x;
+}
+/* the same, from xp, the last sample's answer while the diode conducted (a warm start; xp 0: none): Newton from there,
+ * until a step is under 10 uV (the error after it is under its square over 2 nVT, 1.2 nV); from the bound as above when
+ * the first step goes up by more than 10 mV (the current up by over a quarter: from below Newton overshoots, and from far
+ * below to near a, where the exponential is steep and it comes down slowly) or six do not settle. The envelope
+ * follower's D4 moves under 1 mV a sample 97 % of the time it conducts with the ESP clipping: two or three steps */
+static inline float ms_d1555w(float a, float r, float xp)
+{
+    float x = xp, e, d;
+    uint32_t it;
+    if (xp > 0.f && xp < a)
+        for (it = 0; it < 6u; it++) {
+            e = D1555_IS * ms_exp2(x * (1.442695f / D1555_NVT));
+            d = (a - x - r * (e - D1555_IS)) / (-1.f - r * e * (1.f / D1555_NVT));
+            x -= d;
+            if (d > -1e-5f && d < 1e-5f) return x;
+            if (!it && d < -0.01f) break;
+        }
+    return ms_d1555(a, r);
 }
 static const float MS20_VCA[258] = {
     -40.000f, -25.980f, -23.469f, -21.184f, -18.941f, -16.706f, -14.475f, -12.253f, -10.065f, -8.011f, -6.310f,
@@ -582,12 +636,27 @@ static inline float eg_ron(float vgs)
 }
 /* a 1S1555 across a node fed I0 through conductance G: its volts u, G u + Is (e^(u / nVT) - 1) = I0. Newton down from an
  * upper bound (convex: it comes down monotonically): u's last value while the node only falls (a warm start, one step),
- * or, new, the smaller of I0 / G and the diode taking it all (three) */
-static inline float eg_diode(float g, float i0, float u, uint32_t warm)
+ * or, new, the smaller of I0 / G and the diode taking it all (three). eg_dlin(G) has what the block needs for it: 1 / G,
+ * and the diode as a conductance, Is / nVT, which it is while u is small: its curve departs from that line by
+ * Is (e^t - 1 - t) ~ Is t^2 / 2 (t = u / nVT), under half a float's last bit (2^-25) of I0 while u is under
+ * nVT 2^-24 (G + Is / nVT) / Is. Then u is I0 / (G + Is / nVT) to the last bit, with no exponential (a capacitor
+ * long empty, or a node held near 0 V by a small resistance: DELAY or HOLD at 0) */
+typedef struct { float ig, il, ul; } eg_dlin_t;
+static inline eg_dlin_t eg_dlin(float g)
 {
-    float e, top = i0 / g;
+    eg_dlin_t d;
+    float gl = g + D1555_IS / D1555_NVT;
+    d.ig = 1.f / g;
+    d.il = 1.f / gl;
+    d.ul = gl * (D1555_NVT * 5.9604645e-8f / D1555_IS);
+    return d;
+}
+static inline float eg_diode(float g, const eg_dlin_t *dl, float i0, float u, uint32_t warm)
+{
+    float e, top = i0 * dl->ig, ul = i0 * dl->il;
     uint32_t it, n = warm ? 1u : 3u;
     if (i0 <= 0.f) return top;                      /* (reverse: the diode carries nothing) */
+    if (ul <= dl->ul) return ul;                    /* (small: the diode a conductance, eg_dlin) */
     if (!warm) { u = D1555_NVT * 0.6931472f * ms_log2(1.f + i0 * (1.f / D1555_IS)); }
     if (u > top) u = top;
     for (it = 0; it < n; it++) {
@@ -681,6 +750,9 @@ static void ms20_init(ms20_t *s)
     s->mg_up = 1;
     s->fm_y = 1.f;
     s->hp_t = s->lp_t = 0.01f;
+    s->hp.e = s->lp.e = 1.f;                        /* (x 0) */
+    s->hp_f = s->lp_f = s->vca_vx = s->mvca_c = s->d22_a = -1e30f;   /* (none yet) */
+    for (i = 0; i < 4u; i++) s->blk_k[i] = -1e30f;
     s->esp_ic1 = KT_VSAT;                           /* the ESP at rest: IC1b high (TRIG OUT +5 V) */
 }
 
@@ -840,7 +912,6 @@ static inline float ms20_esp_g(float c, float w0) { return c * w0 / ms_tan(w0 * 
 /* the filters' constants for LOW CUT and HIGH CUT at lo, hi (0 .. 1): LOW CUT's resistance r (each side), its
  * capacitors' conductance g, ql, qs (ms20_esp_lc); HIGH CUT's r and its one-poles' k / (1 + k), k = tan(w0 / 2 fs);
  * the F-V low-pass's (ms20_esp_fv, on VR6's other gangs, so LOW CUT's knob) */
-typedef struct { float lg, lr, lql, lqs, le, lie, lig, lir, hr, hk, fk, fir1, fr2, fql, fqs; } ms20_espf_t;
 static void ms20_esp_filters(ms20_espf_t *f, float lo, float hi)
 {
     float r = ESP_R2K + ESP_VR * ms_taper(1.f - lo), g, a, e;
@@ -930,9 +1001,9 @@ static inline float ms20_esp_fv(float *st, float vin, const ms20_espf_t *f)
 /* The envelope follower (KLM-129): IC7's output through D4 (1S1555) and R48 1 k into C1 1 uF, R3 22 k across it; IC1a
  * (pins 1-3, R4 100 k / R2 100 k: x 2) reads it. C1 charges through D4 at the current it carries (ms_d1555) and
  * R48, and lets go through R3 alone (22 ms). A sample: C1 as a trapezoidal companion (2 C fs, h) in parallel with R3
- * is vt = h rt behind rt = 1 / (2 C fs + 1 / R3); D4 and R48 + rt across a - vt. st: C1's volts and current. Returns
- * C1's volts. A step of 10 V from rest: D4 at 9.4 mA, 0.67 V, at first, 0.41 mA, 0.53 V, settled at 9.06 V; 63 % of
- * that in 0.96 ms ((R48 || R3 + D4's dynamic resistance) C1, growing as the current falls). Let go, 22 ms. A 50 Hz
+ * is vt = h rt behind rt = 1 / (2 C fs + 1 / R3); D4 and R48 + rt across a - vt (ms_d1555w, from D4's last volts). st:
+ * C1's volts and current, D4's volts (0: off). Returns C1's volts. A step of 10 V from rest: D4 at 9.4 mA, 0.67 V, at
+ * first, 0.41 mA, 0.53 V, settled at 9.06 V; 63 % of that in 0.96 ms ((R48 || R3 + D4's dynamic resistance) C1, growing as the current falls). Let go, 22 ms. A 50 Hz
  * tone of 10 V: C1 tops up to 8.66 V at each peak and sags 4.36 V between (ENV OUT carries half of that ripple). The top: IC7 at 13.5 V
  * held, C1 at (13.5 - 0.54) x 22 / 23 = 12.4 V (D4 at 0.56 mA), IC1a at its rail from C1's 6.75 V: ENV OUT's top is
  * 6.75 V (the specification says 0 ~ +5 V) */
@@ -942,8 +1013,12 @@ static inline float ms20_esp_fv(float *st, float vin, const ms20_espf_t *f)
 static inline float ms20_esp_env(float *st, float a)
 {
     const float gc = 2.f * ESP_C1 * MS_FS, rt = 1.f / (gc + 1.f / ESP_R3), ir = 1.f / (ESP_R48 + rt);
-    float h = gc * st[0] + st[1], vt = h * rt, d = a - vt, i = 0.f, v;
-    if (d > 0.f) i = (d - ms_d1555(d, ESP_R48 + rt)) * ir;
+    float h = gc * st[0] + st[1], vt = h * rt, d = a - vt, i = 0.f, v, x = 0.f;
+    if (d > 0.f) {
+        x = ms_d1555w(d, ESP_R48 + rt, st[2]);      /* (D4's volts: st[2] the last, 0 while it was off) */
+        i = (d - x) * ir;
+    }
+    st[2] = x;
     v = vt + rt * i;
     st[1] = gc * v - h;
     st[0] = v;
@@ -1126,6 +1201,8 @@ static void ms20_nets(ms20_nets_t *nt, ms20_nsw_t *sw, const ms20_patch_t *pt, u
             nt->net[d] = (uint8_t)k;
         }
     }
+    nt->npl = 0;
+    for (i = 1; i < MS_NDST; i++) if (nt->plug[i]) nt->pl[nt->npl++] = (uint8_t)i;
     for (i = 0; i < 3u; i++)                        /* the diode outputs in a set, their diode on */
         if (nt->onet[MS_DSRC[i]] != 255u) sw->gd[i] = 1.f / ms20_rout(MS_DSRC[i], pt, wheel_v, 1u, 1u, 1u);
     for (i = 0; i < nt->nnet; i++) {                /* divide through by the set's conductance */
@@ -1242,12 +1319,25 @@ static inline float ms20_voff(uint32_t n, uint32_t n8)
  * (vo - x - J) / rd = (A - x) / r, r = rd / (1 - w k), A = vo - j0 / (1 - w k). Sets the output's volts and the set's.
  * The answer depends on vo and j0 alone while the sets stay as they are (w, r): with the same two (bit for bit) it is
  * the last one, not solved again. An empty jack is j0 0, w 1: with the op-amp at its rail (KT_VSAT; the MG's IC15a
- * always) the diode is solved once, not every sample (ms20_nsw_t) */
-static void ms20_dout(ms20_t *s, float *nv, uint32_t n, float vo, float rd, float k)
+ * always) the diode is solved once, not every sample (ms20_nsw_t). That check is inline where it is made (three
+ * places, every sample: a call costs more than it), the solve (ms20_dsolve) not */
+static void ms20_dsolve(ms20_nsw_t *sw, uint32_t n, float vo, float j0, float w, float rd, float k)
+{
+    float r = rd / (1.f - w * k), a = vo - j0 * r * (1.f / rd), x;
+    union { float f; uint32_t u; } bv, bj;
+    x = a > 0.f ? ms_d1555(a, r) : a;               /* (a <= 0: something holds the jack over it; the diode carries nothing) */
+    sw->dsv[n] = (vo - x) * k;
+    bv.f = vo;
+    bj.f = j0;
+    sw->dvo[n] = bv.u;
+    sw->dj0[n] = bj.u;
+    sw->dok |= (uint8_t)(1u << n);
+}
+static inline __attribute__((always_inline)) void ms20_dout(ms20_t *s, float *nv, uint32_t n, float vo, float rd, float k)
 {
     ms20_nsw_t *sw = &s->nsw;
     uint32_t m = sw->dnet[n], src = MS_DSRC[n];
-    float w = 1.f, j0 = 0.f, r, a, x;
+    float w = 1.f, j0 = 0.f;
     union { float f; uint32_t u; } bv, bj;
     if (m != 255u) {
         w = sw->dw[sw->cur][n];
@@ -1255,15 +1345,8 @@ static void ms20_dout(ms20_t *s, float *nv, uint32_t n, float vo, float rd, floa
     }
     bv.f = vo;
     bj.f = j0;
-    if (!(sw->dok >> n & 1u) || bv.u != sw->dvo[n] || bj.u != sw->dj0[n]) {
-        r = rd / (1.f - w * k);
-        a = vo - j0 * r * (1.f / rd);
-        x = a > 0.f ? ms_d1555(a, r) : a;           /* (a <= 0: something holds the jack over it; the diode carries nothing) */
-        sw->dsv[n] = (vo - x) * k;
-        sw->dvo[n] = bv.u;
-        sw->dj0[n] = bj.u;
-        sw->dok |= (uint8_t)(1u << n);
-    }
+    if (!(sw->dok >> n & 1u) || bv.u != sw->dvo[n] || bj.u != sw->dj0[n])
+        ms20_dsolve(sw, n, vo, j0, w, rd, k);       /* (the solve, out of line: the answer as it was, inline) */
     s->sv[src] = sw->dsv[n];
     if (m != 255u) nv[m] += w * s->sv[src];
 }
@@ -1272,7 +1355,7 @@ static void ms20_dout(ms20_t *s, float *nv, uint32_t n, float vo, float rd, floa
 static void ms20_esp_rest(ms20_t *s)
 {
     uint32_t i;
-    s->esp_v1 = s->esp_c = s->esp_e[0] = s->esp_e[1] = s->esp_fv[0] = s->esp_fv[1] = s->esp_t = s->esp_b = 0.f;
+    s->esp_v1 = s->esp_c = s->esp_e[0] = s->esp_e[1] = s->esp_e[2] = s->esp_fv[0] = s->esp_fv[1] = s->esp_t = s->esp_b = 0.f;
     for (i = 0; i < 4u; i++) s->esp_lc[i] = 0.f;
     for (i = 0; i < 4u; i++) s->esp_hc[i] = 0.f;
     s->esp_ic1 = KT_VSAT;
@@ -1288,7 +1371,9 @@ static void ms20_render(ms20_t *s, const ms20_patch_t *pt, const ms20_ctl_t *ctl
     float *sm = s->sm;
     float kbd, porta, r_e1a, r_e1r, r_e2a, r_e2d, r_e2r, e1_ga, e1_rp, e1_g, e2_rd, e2_gd, e2_go, e2_gc, sus, sus_r, k_freq, k_mvca, k_vcf, mg_su, mg_sd, be_hp, be_lp, pw_v, vol, vol_k;
     float c1, c2, e2f, hp_base, lp_base, a_fm_mg, a_fm_eg, a_hp_mg, a_hp_eg, a_lp_mg, a_lp_eg, lv1, lv2, rs1, rs2, sc = 0.f, sc2 = 0.f, voff1, voff2;
-    ms20_espf_t espf;
+    const ms20_espf_t *const espf = &s->espf;
+    eg_dlin_t e1_dl, e2_dl;
+    float e2_kw;
     float esp_g, esp_k17, esp_vw, esp_kw, esp_adj, wheel_v = (float)ctl->wheel * (5.f / 127.f);
     uint32_t i, w1 = pt->p[P_V1WAVE] >> 5, w2 = pt->p[P_V2WAVE] >> 5, pw, esp_on, kgate = ctl->gate, btn = ctl->button;
     uint32_t ph1 = s->ph1, ph2 = s->ph2, d11 = s->kt18 > 0.f, d14 = !s->mg_up, d1 = s->esp_ic1 > 0.f;
@@ -1318,6 +1403,7 @@ static void ms20_render(ms20_t *s, const ms20_patch_t *pt, const ms20_ctl_t *ctl
     e1_ga = 1.f / (EG_R155 + ms_taper(sm[P_E1_DELAY]) * 2e6f);   /* R155 + VR27: C39's way up (a conductance) */
     e1_rp = 1.f / (e1_ga + 1.f / EG_R194 + 1.f / EG_R11M);          /* ... and Y's resistance then */
     e1_g = 1.f / EG_R194 + 1.f / (ms_taper(sm[P_E1_DELAY]) * 2e6f + 1.f) + 1.f / EG_R11M;   /* Y's conductance with X down (+1 ohm: a guard, Q20's Vce is a few) */
+    e1_dl = eg_dlin(e1_g);
     /* EG2: ATTACK VR33 from 8.87 V behind 278 ohms and the P-channel (source at 8.87 V); RELEASE VR30 and an
      * N-channel. SUSTAIN's wiper (VR31 10 k B, s of the track below it) behind what is above it (R169 4.3 k from +15 V,
      * R168 2.7 k, the track over it) and below it, loaded by R171 + R172: sus volts behind sus_r. DECAY: VR32, R178 1 k,
@@ -1331,11 +1417,13 @@ static void ms20_render(ms20_t *s, const ms20_patch_t *pt, const ms20_ctl_t *ctl
         sus_r = rt * 200e3f / (200e3f + rt);
         e2_rd = 1e3f + ms_taper(sm[P_E2_DEC]) * 1e6f + 2.f * eg_ron(15.f - sus);
         r_e2d = 1.f / (1.f + (e2_rd + sus_r) * EG_C40 * MS_FS);
+        e2_kw = sus_r / (sus_r + e2_rd);            /* (the decay current's share across sus_r) */
     }
     e2_gd = ms_taper(sm[P_E2_HOLD]) * 2e6f + 1.f;        /* VR34 (+1 ohm: a guard, with D30 across it at 0) */
     e2_go = 1.f / eg_ron(15.f);                          /* IC23's output channel (pin 2), a conductance */
     e2_gc = 1.f / (e2_gd + 1.f / e2_go);                 /* C42's way up: VR34 and the channel */
     e2_gd = 1.f / e2_gd + e2_go;                         /* ... and down, the node between VR34 || D30 and the channel */
+    e2_dl = eg_dlin(e2_gd);
     /* The EGs' normals as their inputs load them: EG1 to FREQ (R1 / R2, 667 ohms, into the top of EG1 / EXT), EG1 to
      * CONTROL INPUT (R20 / R21, 6.67 k), EG2 TO VCF (R161 1 k into the EG2 / EXT pots of the filters whose jacks are empty) */
     k_freq = ms20_rterm(DST_FREQ, pt);
@@ -1349,14 +1437,18 @@ static void ms20_render(ms20_t *s, const ms20_patch_t *pt, const ms20_ctl_t *ctl
     /* The modulation generator (see MG_C22): C22's current in each half, through FREQUENCY's divider (VR25 between
      * R147 and R148, off IC15a's +-13.5 V), R154, the conducting FET (Q17 rising, Q18 falling) with its gate's current
      * (R151 / R153), and its part of WAVE FORM (VR26). 0.092 .. 20.07 Hz at WAVE FORM 5. */
-    {
+    if (sm[P_MG_RATE] != s->blk_k[0] || sm[P_MG_WAVE] != s->blk_k[1]) {   /* (the knobs as they were: the same steps) */
         const float rt = MG_R147 + MG_VR25 + MG_R148;
         float p = sm[P_MG_RATE], w = sm[P_MG_WAVE];
         float lo = MG_R148 + p * MG_VR25, hi = MG_R147 + (1.f - p) * MG_VR25;
         float vth = KT_VSAT * lo / rt, rs = MG_R154 + lo * hi / rt;
-        mg_su = ms20_mg_i(vth, rs, w * MG_VR26, 1u) * (1.f / (MG_C22 * MS_FS));          /* volts a sample, rising */
-        mg_sd = ms20_mg_i(vth, rs, (1.f - w) * MG_VR26, 0u) * (1.f / (MG_C22 * MS_FS));
+        s->blk_k[0] = p;
+        s->blk_k[1] = w;
+        s->blk_v[0] = ms20_mg_i(vth, rs, w * MG_VR26, 1u) * (1.f / (MG_C22 * MS_FS));          /* volts a sample, rising */
+        s->blk_v[1] = ms20_mg_i(vth, rs, (1.f - w) * MG_VR26, 0u) * (1.f / (MG_C22 * MS_FS));
     }
+    mg_su = s->blk_v[0];
+    mg_sd = s->blk_v[1];
 
     be_hp = ms20_peak(sm[P_HP_PEAK]);
     be_lp = ms20_peak(sm[P_LP_PEAK]);
@@ -1414,7 +1506,11 @@ static void ms20_render(ms20_t *s, const ms20_patch_t *pt, const ms20_ctl_t *ctl
         esp_g = rf / ms20_esp_rin(sm[P_ESP_LEVEL]);
         esp_k17 = 1.f / (1.f + rf * 100e-12f * MS_FS);
     }
-    ms20_esp_filters(&espf, sm[P_ESP_LOW], sm[P_ESP_HIGH]);
+    if (sm[P_ESP_LOW] != s->blk_k[2] || sm[P_ESP_HIGH] != s->blk_k[3]) {
+        s->blk_k[2] = sm[P_ESP_LOW];
+        s->blk_k[3] = sm[P_ESP_HIGH];
+        ms20_esp_filters(&s->espf, sm[P_ESP_LOW], sm[P_ESP_HIGH]);
+    }
     ms20_esp_thr(sm[P_ESP_THR], &esp_vw, &esp_kw);
     esp_adj = (1.f + 10.f * ms_taper(sm[P_ESP_CV])) * (1.f / 11.47f); /* CV ADJUST: VR4 10 k A over R38 1 k, R36 470 above */
     if (!esp_on) ms20_esp_rest(s);
@@ -1472,7 +1568,7 @@ static void ms20_render(ms20_t *s, const ms20_patch_t *pt, const ms20_ctl_t *ctl
             if (g1)
                 y = (15.f * e1_ga + s->c39 * (1.f / EG_R194) + vo * (1.f / EG_R11M)) * e1_rp;
             else
-                y = eg_diode(e1_g, s->c39 * (1.f / EG_R194) + vo * (1.f / EG_R11M), s->y39, i && !s->gate1);
+                y = eg_diode(e1_g, &e1_dl, s->c39 * (1.f / EG_R194) + vo * (1.f / EG_R11M), s->y39, i && !s->gate1);
             s->y39 = y;
             s->c39 += (y - s->c39) * (1.f / (EG_R194 * EG_C39 * MS_FS));
             s->e1g = (uint8_t)((y * 10e6f + vo * 1e6f) * (1.f / EG_R11M) > EG_VTH);
@@ -1483,8 +1579,8 @@ static void ms20_render(ms20_t *s, const ms20_patch_t *pt, const ms20_ctl_t *ctl
             float e, i43, pin3;
             uint32_t pulse;
             if (g2) {
-                e = (15.f - s->c43 + EG_R185 * EG_VD28 / EG_R192) / (1.f + EG_R185 / EG_R191 + EG_R185 / EG_R192);
-                if (e <= EG_VD28) e = (15.f - s->c43) / (1.f + EG_R185 / EG_R191);
+                e = (15.f - s->c43 + EG_R185 * EG_VD28 / EG_R192) * (1.f / (1.f + EG_R185 / EG_R191 + EG_R185 / EG_R192));
+                if (e <= EG_VD28) e = (15.f - s->c43) * (1.f / (1.f + EG_R185 / EG_R191));
             } else
                 e = -s->c43;                        /* Q22 on: its collector at ground */
             i43 = e * (1.f / EG_R191) + (e > EG_VD28 ? (e - EG_VD28) * (1.f / EG_R192) : 0.f);
@@ -1497,7 +1593,7 @@ static void ms20_render(ms20_t *s, const ms20_patch_t *pt, const ms20_ctl_t *ctl
                 s->c42 += ((15.f - s->c42) * e2_gc - (s->c42 - (s->e2nb ? 15.f : 0.f)) * (1.f / EG_R11M))
                           * (1.f / (EG_C42 * MS_FS));
             else {
-                float u = eg_diode(e2_gd, s->c42 * e2_go, s->u42, i && s->gate2);
+                float u = eg_diode(e2_gd, &e2_dl, s->c42 * e2_go, s->u42, i && s->gate2);
                 s->u42 = u;
                 s->c42 -= ((s->c42 - u) * e2_go + (s->c42 - (s->e2nb ? 15.f : 0.f)) * (1.f / EG_R11M)) * (1.f / (EG_C42 * MS_FS));
             }
@@ -1521,7 +1617,7 @@ static void ms20_render(ms20_t *s, const ms20_patch_t *pt, const ms20_ctl_t *ctl
         vw = sus;
         if (s->e2l) { s->e2 += (EG_VA - s->e2) * r_e2a; s->e2_st = 1; }
         else if (s->e2g) {
-            vw = sus + (s->e2 - sus) * (sus_r / (sus_r + e2_rd));
+            vw = sus + (s->e2 - sus) * e2_kw;
             s->e2 += (sus - s->e2) * r_e2d;
             s->e2_st = 2;
         } else {
@@ -1560,8 +1656,11 @@ static void ms20_render(ms20_t *s, const ms20_patch_t *pt, const ms20_ctl_t *ctl
             uint32_t k, q;
             float nv[MS_NCABLE * 2 + 1];
             for (k = 0; k < nets->nnet; k++) {
+                const float *wk = nets->w[k];
+                const uint8_t *ok = nets->out[k];
+                uint32_t no = nets->nout[k];
                 float v2 = nets->c[k];
-                for (q = 1; q <= nets->nout[k]; q++) v2 += nets->w[k][q] * s->sv[nets->out[k][q]];
+                for (q = 1; q <= no; q++) v2 += wk[q] * s->sv[ok[q]];
                 nv[k] = v2;
             }
             /* MG OUT's rectangle (J7, see MG_C22), IC15a high: 13.5 V through D14 and R145, R146 to ground (ms20_dout;
@@ -1575,21 +1674,31 @@ static void ms20_render(ms20_t *s, const ms20_patch_t *pt, const ms20_ctl_t *ctl
              * (at Vbe), 83.3 k to vb0. A - x = (rn + 83.3 k) Is (exp(x / nVT) - 1), A = vn - vb0, x D22's volts:
              * Newton from x's upper bound nVT ln(1 + A / (R Is)), which it comes down from monotonically. Every input
              * in the set sees the diode's current through rn. */
-            s->d22_i = 0.f;
             if (nets->plug[DST_GAIN]) {
                 uint32_t m = nets->net[DST_GAIN];
                 float gs = nets->w[m][0];
                 if (gs > 0.f) {
                     const float rb = 1.f / (1.f / 100e3f + 1.f / 1e6f + 1.f / VCA_RB);   /* R125, R122, R124 */
-                    float r = 1.f / gs + rb, a = nv[m] - rb * (s->e2 * (1.f / 100e3f) + s->vca_vbe * (1.f / VCA_RB)), x;
-                    if (a > 0.f) {
-                        x = ms_d1555(a, r);
-                        s->d22_i = (a - x) / r;
-                        nv[m] -= s->d22_i / gs;
+                    float a = nv[m] - rb * (s->e2 * (1.f / 100e3f) + s->vca_vbe * (1.f / VCA_RB));
+                    if (a != s->d22_a || gs != s->d22_g) {   /* (the same volts across the same: the same current) */
+                        s->d22_a = a;
+                        s->d22_g = gs;
+                        s->d22_i = 0.f;
+                        if (a > 0.f) {
+                            float r = 1.f / gs + rb;
+                            s->d22_i = (a - ms_d1555(a, r)) / r;
+                        }
                     }
+                    if (s->d22_i != 0.f) nv[m] -= s->d22_i / gs;
+                } else {
+                    s->d22_i = 0.f;
+                    s->d22_a = -1e30f;                  /* (none: worked out again when it is in a set) */
                 }
+            } else {
+                s->d22_i = 0.f;
+                s->d22_a = -1e30f;
             }
-            for (k = 0; k < MS_NDST; k++) if (nets->plug[k]) s->jv[k] = nv[nets->net[k]];
+            for (q = 0; q < nets->npl; q++) { k = nets->pl[q]; s->jv[k] = nv[nets->net[k]]; }
         }
 
         /* "Sample and hold": a FET (F1) between a buffer and C1 0.1 uF, on while CLOCK IN is above 1.36 V (R6 10 k /
@@ -1612,10 +1721,15 @@ static void ms20_render(ms20_t *s, const ms20_patch_t *pt, const ms20_ctl_t *ctl
         if (nets->plug[DST_MVCA_IN]) {
             float c = MS_IN(DST_MVCA_CTL, s->e1 * 5.f * k_mvca), want = 0.f, d;
             c = ms_clamp(c * 0.2072f - 0.0363f, 0.f, 1.49f);      /* the LED's current, of what 5 V gives */
-            if (c > 1e-6f) {
-                float l = ms_log2(c);
-                want = ms_exp2(l * (0.8322f - 0.04434f * l));
+            if (c != s->mvca_c) {                   /* (CONTROL standing still: the same gain) */
+                s->mvca_c = c;
+                if (c > 1e-6f) {
+                    float l = ms_log2(c);
+                    want = ms_exp2(l * (0.8322f - 0.04434f * l));
+                }
+                s->mvca_g = want;
             }
+            want = s->mvca_g;
             d = want - s->mvca;
             s->mvca += d * (d > 0.f ? 0.003773f : 0.0002834f);
             s->sv[SRC_MVCA] = ms_clamp(s->jv[DST_MVCA_IN] * s->mvca, -13.5f, 13.5f);
@@ -1629,9 +1743,9 @@ static void ms20_render(ms20_t *s, const ms20_patch_t *pt, const ms20_ctl_t *ctl
             s->esp_c += (s->esp_v1 - s->esp_c) * 0.00227f;  /* C15 / C16 (0.5 uF) into R50 10 k: 32 Hz */
             a = ms_clamp(-22.f * (s->esp_v1 - s->esp_c), -13.5f, 13.5f);   /* R49 220 k / R50 10 k, inverting again */
             s->sv[SRC_ESP_AMP] = a * (2.7e3f / 24.7e3f);   /* R47 22 k over R46 2.7 k */
-            b = ms20_esp_lc(s->esp_lc, a * ESP_KS, &espf);  /* R55 / R56, LOW CUT (IC6a) */
-            b = ms20_esp_hc(s->esp_hc, b, &espf);           /* HIGH CUT: IC6b */
-            b = ms20_esp_hc(s->esp_hc + 2, b, &espf);       /* IC5a */
+            b = ms20_esp_lc(s->esp_lc, a * ESP_KS, espf);  /* R55 / R56, LOW CUT (IC6a) */
+            b = ms20_esp_hc(s->esp_hc, b, espf);           /* HIGH CUT: IC6b */
+            b = ms20_esp_hc(s->esp_hc + 2, b, espf);       /* IC5a */
             s->sv[SRC_ESP_BPF] = b * (2.7e3f / 12.7e3f);   /* R39 10 k over R40 2.7 k */
             /* the envelope follower (ms20_esp_env), off IC7's output; IC1a (pins 1-3) twice C1, at most its rails. ENV
              * OUT: half of that (R11 over R35, 2.7 k each) */
@@ -1661,7 +1775,7 @@ static void ms20_render(ms20_t *s, const ms20_patch_t *pt, const ms20_ctl_t *ctl
             s->esp_b = b;
             if (k <= 1.f) { h = (s->esp_t < k ? s->esp_t : k) + 1.f - k; s->esp_t = MS20_FV_W - (1.f - k); }
             else { h = s->esp_t < 1.f ? s->esp_t : 1.f; s->esp_t = s->esp_t > 1.f ? s->esp_t - 1.f : 0.f; }
-            s->sv[SRC_ESP_FV] = ms20_esp_fv(s->esp_fv, 15.f * h, &espf) * esp_adj;   /* (ms20_esp_fv: IC3) */
+            s->sv[SRC_ESP_FV] = ms20_esp_fv(s->esp_fv, 15.f * h, espf) * esp_adj;   /* (ms20_esp_fv: IC3) */
         }
 
         /* The VCOs. TOTAL (J4: R72 100 k to ground, R71 10 k into IC6, a follower: x 1; with nothing in it, J3's tip,
@@ -1688,7 +1802,7 @@ static void ms20_render(ms20_t *s, const ms20_patch_t *pt, const ms20_ctl_t *ctl
         }
         /* VCO 1. The sawtooth is 7.5 V peak to peak (the block diagram's check point 10). The pulse is a comparator
          * on it (+-13.5 V through R2 100 k / R1 6.8 k: +-0.86 V); it also feeds the ring modulator whatever WAVE FORM says */
-        sq1 = ms_pulse(ph1, inc1, pw);
+        sq1 = w1 == 2 || w2 == 3 ? ms_pulse(ph1, inc1, pw) : 0.f;   /* (only those two use it) */
         if (w1 == 0) {                              /* the triangle: the rectifier, then R6 10 k / R7 100 k to +15 V */
             float a = (float)(int32_t)(ph1 - 0x80000000u) * (3.75f / 2147483648.f), q;
             uint32_t k;
@@ -1722,21 +1836,27 @@ static void ms20_render(ms20_t *s, const ms20_patch_t *pt, const ms20_ctl_t *ctl
          * 44.1 kHz is fast enough for an oscillator patched into CUTOFF FREQ, and it is most of what a sample costs) */
         if (i & 1u) {
             f = hp_base + v_tb * a_hp_mg + MS_IN(DST_HP_CUT, e2f * k_vcf) * a_hp_eg;
-            g = 500.f * ms_exp2(ms_clamp(f, -8.f, 8.f));
-            g = g / (1.f + g * (1.f / 75e3f));      /* (the chip runs out of current at the top: 15.3 kHz at 10) */
-            s->hp_t = ms_tan(ms_clamp(g * (3.14159265f / MS_FS), 0.0002f, 1.2f)) * MS20_K35_P;
+            if (f != s->hp_f) {                     /* (a cutoff that stands still: as it was) */
+                s->hp_f = f;
+                g = 500.f * ms_exp2(ms_clamp(f, -8.f, 8.f));
+                g = g / (1.f + g * (1.f / 75e3f));  /* (the chip runs out of current at the top: 15.3 kHz at 10) */
+                s->hp_t = ms_tan(ms_clamp(g * (3.14159265f / MS_FS), 0.0002f, 1.2f)) * MS20_K35_P;
+            }
         } else {
             f = lp_base + v_tb * a_lp_mg + MS_IN(DST_LP_CUT, e2f * k_vcf) * a_lp_eg;
-            g = 500.f * ms_exp2(ms_clamp(f, -8.f, 8.f));
-            g = g / (1.f + g * (1.f / 75e3f));
-            s->lp_t = ms_tan(ms_clamp(g * (3.14159265f / MS_FS), 0.0002f, 1.2f)) * MS20_K35_P;
+            if (f != s->lp_f) {
+                s->lp_f = f;
+                g = 500.f * ms_exp2(ms_clamp(f, -8.f, 8.f));
+                g = g / (1.f + g * (1.f / 75e3f));
+                s->lp_t = ms_tan(ms_clamp(g * (3.14159265f / MS_FS), 0.0002f, 1.2f)) * MS20_K35_P;
+            }
         }
-        y = ms20_k35(&s->hp, x * (47.f / 20047.f), s->hp_t, s->hp_t * (1.f / MS20_K35_R), be_hp, 1);
+        y = ms20_k35(&s->hp, x * (47.f / 20047.f), s->hp_t, s->hp_t * (1.f / MS20_K35_R), be_hp, 1, i == 0);
         s->hp_dc += (y - s->hp_dc) * 0.00019f;
         y -= s->hp_dc;
         if (s->scope_src[0] == MS_SCOPE_HP) sc = y;
         if (s->scope_src[1] == MS_SCOPE_HP) sc2 = y;
-        y = ms20_k35(&s->lp, y * (47.f / 2247.f), s->lp_t, s->lp_t * (1.f / MS20_K35_R), be_lp, 0);
+        y = ms20_k35(&s->lp, y * (47.f / 2247.f), s->lp_t, s->lp_t * (1.f / MS20_K35_R), be_lp, 0, i == 0);
         s->lp_dc += (y - s->lp_dc) * 0.0001f;
         y -= s->lp_dc;
         if (s->scope_src[0] && ++s->scope_n >= s->scope_div) {   /* the screen's scope */
@@ -1764,8 +1884,9 @@ static void ms20_render(ms20_t *s, const ms20_patch_t *pt, const ms20_ctl_t *ctl
          * from the last w. */
         vx = s->e2 * (1e6f / 1.1e6f) + s->d22_i * VCA_RTH;   /* R125, R122: EG2's Thevenin volts at R124's far end, 90.9 k
                                                                  behind; D22's current (INITIAL GAIN) into it */
-        if (i & 1u) {
+        if ((i & 1u) && vx != s->vca_vx) {          /* (EG2 standing still, as at rest or at SUSTAIN: Ib as it was) */
             uint32_t k;
+            s->vca_vx = vx;
             vx = ms_clamp(vx * 25.f, 0.f, 256.99f);
             k = (uint32_t)vx;
             u = 1e-6f * ms_exp2(MS20_VCA[k] + (MS20_VCA[k + 1u] - MS20_VCA[k]) * (vx - (float)k));
@@ -1777,18 +1898,33 @@ static void ms20_render(ms20_t *s, const ms20_patch_t *pt, const ms20_ctl_t *ctl
             s->vca_vbe = 0.017918f * ms_log2(1.f + s->vca_ib * (VCA_BF * VCA_BR / (VCA_BF + VCA_BR + 1.f) / 2e-14f));
         }
         {
-            const float kf = VCA_BR / (VCA_BF + 1.f);
-            float ib = s->vca_ib, w = s->vca_w, e, r, ie, df, dw;
-            e = ms_exp2(w * (-1.442695f / 0.02585f));
-            r = 1.f / (e + kf);
-            ie = VCA_BR * ib * (1.f - e) * r;
-            df = VCA_BR * ib * (1.f + kf) * e * r * r * (1.f / 0.02585f);
             /* w = the collector (the source less R123 || R121 times Ie - Ib) less the emitter (C35's charge) less the
-             * rest point (-VT ln(1 + 1/bF)) */
-            dw = (y * (220.f / 6420.f) - s->vca_c + VCA_RS * (ib - ie) + 0.02585f * VCA_LN1BF - w) / (1.f + VCA_RS * df);
+             * rest point (-VT ln(1 + 1/bF)): a0 + Rs (Ib - Ie) - w = 0, Newton for w's step: dw (1 + Rs Ie') = a0 +
+             * Rs (Ib - Ie), Ie and its slope Ie' at the last w. With sn = e + bR / (bF + 1) (e = exp(-w / VT)), Ie = b / sn
+             * and Ie' = g / sn^2 (b, g below), so dw = sn (a sn - Rs b) / q, a = a0 + Rs Ib, q = sn^2 + Rs g: one division,
+             * h = 1 / (sn q), gives both 1 / sn (q h) and 1 / q (sn h). (sn under 1e12, w over -0.71 V: always, in the
+             * circuit; past it sn q would overflow, and the two divisions are made) */
+            const float kf = VCA_BR / (VCA_BF + 1.f);
+            float ib = s->vca_ib, w = s->vca_w, a, ie = 0.f, dw;
+            a = y * (220.f / 6420.f) - s->vca_c + VCA_RS * ib + 0.02585f * VCA_LN1BF - w;
+            dw = a;
+            if (ib >= 1e-15f) {                     /* (Ib under 1 fA, shut: Ie under 0.3 pA, 50 nV at IC11, not worked out) */
+                float e = ms_exp2(w * (-1.442695f / 0.02585f)), sn = e + kf, isn;
+                float b = VCA_BR * ib * (1.f - e), gd = VCA_BR * ib * (1.f + kf) * e * (1.f / 0.02585f);
+                float q = sn * sn + VCA_RS * gd;
+                if (sn < 1e12f) {
+                    float h = 1.f / (sn * q);
+                    isn = q * h;
+                    dw = (a * sn - VCA_RS * b) * (sn * sn * h);
+                } else {
+                    isn = 1.f / sn;
+                    dw = sn * (a * sn - VCA_RS * b) / q;
+                }
+                ie = (b + gd * isn * dw) * isn;
+            }
             s->vca_w = w + dw;
-            /* R120 takes Ve / 100 k of Ie to ground; the rest goes through C35 into IC11 */
-            s->vca_i = ie + df * dw - s->vca_c * (1.f / VCA_R120);
+            /* R120 takes Ve / 100 k of Ie to ground; the rest goes through C35 into IC11: Ie + Ie' dw */
+            s->vca_i = ie - s->vca_c * (1.f / VCA_R120);
         }
         s->vca_c += s->vca_i * 1.134f;              /* C35 10 uF between the emitter and IC11's virtual ground */
         y = -180e3f * s->vca_i;
@@ -1834,9 +1970,10 @@ static void ms20_render(ms20_t *s, const ms20_patch_t *pt, const ms20_ctl_t *ctl
      * keyboard trigger's (LED2, lit by IC18 low: see KT_VSAT), the ESP's TRIG and PEAK */
     s->lamp = (uint8_t)((s->mg_up ? 1u : 0u) | (s->kt18 < 0.f ? 2u : 0u) | (esp_on && s->esp_gate ? 4u : 0u) | (esp_on && s->esp_pk ? 8u : 0u));
     if (!(s->out_lp - s->out_lp == 0.f)) {         /* not a number, whatever made it: the signal path starts again */
-        ms20_k35_t z = {0.f, 0.f, 0.f, 0.f, 0.f};
+        ms20_k35_t z = {0.f, 0.f, 0.f, 0.f, 0.f, 1.f};
         s->hp = s->lp = z;
         s->hp_dc = s->lp_dc = s->vca_i = s->vca_c = s->vca_ib = s->vca_vbe = s->vca_w = s->d22_i = s->out_lp = s->out_dc = s->line_dc = s->pk = s->sh = s->mvca = 0.f;
+        s->vca_vx = s->d22_a = -1e30f;
         ms20_esp_rest(s);
         for (i = 0; i < MS_NSRC; i++) s->sv[i] = 0.f;
         for (i = 0; i < 64u; i++) s->dec[i] = 0.f;
