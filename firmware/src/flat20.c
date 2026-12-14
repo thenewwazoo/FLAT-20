@@ -29,6 +29,9 @@ static int app_sysex(const uint8_t *p, uint32_t n);
 #include "platform.c"
 #include "ms20.h"
 #include "ms20_link.h"
+#if defined(FLAT20_DIAG) && defined(DINGHY_HOST)
+#error "FLAT20_DIAG times the FM-1's interrupts: not on the host"
+#endif
 
 /* ---- the sound */
 static ms20_t syn;
@@ -39,6 +42,19 @@ static struct { uint8_t on, c, end, k, m, j; } bump;   /* the patch page's last 
 static ms20_ctl_t ctl;
 static volatile uint32_t cpu_peak;              /* the render's time for 256 frames, of 5800 us: the screen's, each 500 ms */
 static volatile uint32_t cpu_link;              /* ... the link's (STATE's cpu): since the computer's last CPU message */
+static volatile uint32_t cpu_min = ~0u, cpu_n;  /* ... the shortest since then, and how many blocks */
+static volatile uint32_t cpu_hist[LINK_NHIST];  /* ... how many in each bin of the window (cpu_hbase, 65536 / cpu_hmul us) */
+static volatile uint32_t cpu_hbase = LINK_HIST_BASE, cpu_hmul = 65536u / LINK_HIST_WIDTH, cpu_hwidth = LINK_HIST_WIDTH;
+#ifdef FLAT20_DIAG
+/* an event's way from where it arrives to the render (ms20_link.h DIAG): the main loop marks what it handed the render
+ * (lat_t: when it arrived, fm1_ticks; lat_src: 0 the key scan, 1 USB MIDI), the render times it when it starts the
+ * call that reads it */
+static volatile uint32_t lat_t, lat_src, lat_seq;
+static volatile uint32_t lat_n[2], lat_min[2] = {~0u, ~0u}, lat_max[2], lat_sum[2];
+static volatile uint32_t diag_page = ~0u;       /* (CC 3: the page to show, as SELECT would) */
+static volatile uint32_t diag_save, diag_saves, diag_save_us;   /* (CC 9: the settings saved again once quiet, as after a
+                                                   preset change: a flash erase to measure against; how many, the longest) */
+#endif
 static uint8_t syn_ok;
 
 static void patch_commit(void)
@@ -51,12 +67,36 @@ static void patch_commit(void)
     audio_patch_idx = next;
 }
 
+#ifdef FLAT20_DUMMY_ENGINE
+/* A stand-in for ms20_render of fixed length, to measure what the hardware alone varies by (the interrupts, the caches,
+ * the USB): dummy_n rotations of a quadrature oscillator a frame (a dependent chain of float multiplies and adds, no
+ * branch but the loops'), a quiet tone out. Patch, keys and knobs are read by nobody. dummy_n: FLAT20_DUMMY_ENGINE, or
+ * 4 x CC 4's value (the length tried out without another build) */
+static volatile uint32_t dummy_n = FLAT20_DUMMY_ENGINE;
+static FM1_HOT void dummy_render(float *out, uint32_t n)
+{
+    static float c = 1.f, s;
+    const float k = 0.0002f;                    /* (a turn of 0.0002 dummy_n a frame: 90 Hz .. 1.4 kHz) */
+    uint32_t i, j, m = dummy_n;
+    for (i = 0; i < n; i++) {
+        for (j = 0; j < m; j++) {
+            s += k * c;                         /* (the magic circle: stable, its amplitude bounded) */
+            c -= k * s;
+        }
+        out[i] = 0.01f * s;
+    }
+}
+/* (the engine stays in the image, where it was: the same layout) */
+static void (*volatile dummy_keep)(ms20_t *, const ms20_patch_t *, const ms20_ctl_t *, float *, uint32_t)
+    __attribute__((used)) = ms20_render;
+#endif
+
 static FM1_HOT void app_audio(int32_t *out, uint32_t n)
 {
     static float buf[256];
     uint32_t i;
 #ifndef DINGHY_HOST
-    uint32_t t0 = fm1_ticks(), us;
+    uint32_t t0 = fm1_ticks();
 #endif
     if (n > 256u)
         n = 256u;
@@ -64,8 +104,26 @@ static FM1_HOT void app_audio(int32_t *out, uint32_t n)
         ms20_init(&syn);
         syn_ok = 1;
     }
+#ifdef FLAT20_DIAG
+    {                                           /* an event handed over: its time from arriving to here */
+        static uint32_t seen;
+        uint32_t q = lat_seq;
+        if (q != seen) {
+            uint32_t k = lat_src & 1u, d = (t0 - lat_t) / FM1_TICKS_PER_US;
+            seen = q;
+            lat_n[k]++;
+            lat_sum[k] += d;
+            if (d < lat_min[k]) lat_min[k] = d;
+            if (d > lat_max[k]) lat_max[k] = d;
+        }
+    }
+#endif
 #ifndef DIAG_NOFLOAT
+#ifdef FLAT20_DUMMY_ENGINE
+    dummy_render(buf, n);
+#else
     ms20_render(&syn, &audio_patch[audio_patch_idx], &ctl, buf, n);
+#endif
 #endif
     for (i = 0; i < n; i++) {
 #ifndef DIAG_NOFLOAT
@@ -83,16 +141,26 @@ static FM1_HOT void app_audio(int32_t *out, uint32_t n)
     }
 #ifndef DINGHY_HOST
     {                                           /* (the platform asks for 32 frames at a time: 8 calls are a half buffer) */
-        static uint32_t acc_us, acc_n;
-        us = (fm1_ticks() - t0) / FM1_TICKS_PER_US;
-        acc_us += us;
+        static uint32_t acc_t, acc_n;
+        acc_t += fm1_ticks() - t0;              /* (ticks: one rounding a block, not eight) */
         acc_n += n;
-        if (acc_n >= 256u) {
-            if (acc_us > cpu_peak)
-                cpu_peak = acc_us;
-            if (acc_us > cpu_link)
-                cpu_link = acc_us;
-            acc_us = acc_n = 0;
+        if (acc_n >= 256u) {                    /* a block: the same few integer steps whatever it took */
+            uint32_t us = acc_t / FM1_TICKS_PER_US, d, b;
+            if (us > 16383u)
+                us = 16383u;                    /* (STATE's most; and d * cpu_hmul stays in 32 bits) */
+            if (us > cpu_peak)
+                cpu_peak = us;
+            if (us > cpu_link)
+                cpu_link = us;
+            if (us < cpu_min)
+                cpu_min = us;
+            cpu_n++;
+            d = us - cpu_hbase;
+            d &= ~(uint32_t)((int32_t)d >> 31); /* (under the window: bin 0) */
+            b = d * cpu_hmul >> 16;
+            b = b < LINK_NHIST - 1u ? b : LINK_NHIST - 1u;
+            cpu_hist[b] += cpu_hist[b] < 16383u;
+            acc_t = acc_n = 0;
         }
     }
 #endif
@@ -452,6 +520,26 @@ static void stop(uint32_t note)
     notes_update();
 }
 static int quiet(void) { return !ctl.gate && !syn.e2_st; }
+/* a key or a MIDI note: play / stop; in a FLAT20_DIAG build also marked for the render to time (src 0: the key scan, 1:
+ * USB MIDI, t when it arrived; 2: not timed), with the interrupts held so it sees the note and its mark together */
+static void note_event(uint32_t note, int on, uint32_t src, uint32_t t)
+{
+#ifdef FLAT20_DIAG
+    uint32_t f = irq_save();
+#endif
+    if (on) play(note);
+    else stop(note);
+#ifdef FLAT20_DIAG
+    if (src < 2u) {
+        lat_t = t;
+        lat_src = src;
+        lat_seq++;
+    }
+    irq_restore(f);
+#else
+    (void)src; (void)t;
+#endif
+}
 
 /* ---- the screen: a piece of the MS-20's front panel. White print on black, sections ruled off with their titles, a
  * knob with its scale for each of the FM-1's four knobs, red lamps. The pictures and the lettering are drawn ahead
@@ -1279,12 +1367,16 @@ static void midi_fine(uint32_t v)
 static void midi_in(void)
 {
     uint8_t st, d1, d2;
-    while (midi_get(&st, &d1, &d2) != 0) {
-        uint32_t ty = st & 0xF0u;
+    int from;
+    while ((from = midi_get(&st, &d1, &d2)) != 0) {
+        uint32_t ty = st & 0xF0u, src = from == 1 ? 1u : 2u, t = 0;
+#ifdef FLAT20_DIAG
+        t = midi_got_t;
+#endif
         if (st >= 0xF0u)
             continue;
-        if (ty == 0x90u && d2) play(d1);
-        else if (ty == 0x80u || ty == 0x90u) stop(d1);
+        if (ty == 0x90u && d2) note_event(d1, 1, src, t);
+        else if (ty == 0x80u || ty == 0x90u) note_event(d1, 0, src, t);
         else if (ty == 0xE0u) {                  /* the bender: the MS-20's wheel, all of it (-5 .. +5 V, 0 V where it
                                                    springs back to); it has no bender of its own, so a bend is the WHEEL
                                                    jack patched somewhere (to FREQ: the pitch), as on its panel */
@@ -1307,17 +1399,79 @@ static void midi_in(void)
             else if (d1 == 101u || d1 == 100u) nrpn = 0x3FFFu;
             else if (d1 == 6u) midi_fine(d2);
             else if (d1 == 123u) { nheld = 0; hold_on = 0; notes_update(); }
+#ifdef FLAT20_DIAG
+            else if (d1 == 3u) diag_page = d2;  /* (a measurement's: the screen's page from the computer) */
+            else if (d1 == 9u) diag_save = 1;   /* (... and a save of the settings, unchanged) */
+#endif
+#ifdef FLAT20_DUMMY_ENGINE
+            else if (d1 == 4u) dummy_n = d2 ? 4u * d2 : FLAT20_DUMMY_ENGINE;   /* (the stand-in's length) */
+#endif
         } else if (ty == 0xC0u && d1 < NPRESET) {
             midi_edit = (midi_edit & 0x100u) | (2u + d1);   /* a program change: the preset */
         }
     }
 }
+/* STATE's CPU report from 0, its histogram's window base, width us. The interrupts wait meanwhile (a microsecond), so no
+ * block is counted half in the old and half in the new */
+static void cpu_restart(uint32_t base, uint32_t width)
+{
+    uint32_t i;
+#ifndef DINGHY_HOST
+    uint32_t f = irq_save();
+#endif
+    cpu_link = 0;
+    cpu_min = ~0u;
+    cpu_n = 0;
+    cpu_hbase = base;
+    cpu_hwidth = width;
+    cpu_hmul = 65536u / width;
+    for (i = 0; i < LINK_NHIST; i++)
+        cpu_hist[i] = 0;
+#ifndef DINGHY_HOST
+    alnk_us_max = 0;
+    alnk_us_min = ~0u;
+#endif
+#ifdef FLAT20_DIAG
+    for (i = 0; i < 2u; i++) {
+        lat_n[i] = lat_max[i] = lat_sum[i] = 0;
+        lat_min[i] = ~0u;
+    }
+#endif
+#ifndef DINGHY_HOST
+    irq_restore(f);
+#endif
+}
+static void cpu_report(link_cpu_t *c)           /* (a snapshot: the interrupts wait, as above) */
+{
+    uint32_t i;
+#ifndef DINGHY_HOST
+    uint32_t f = irq_save();
+#endif
+    c->peak = cpu_link;
+    c->n = cpu_n;
+    c->min = c->n ? cpu_min : 0u;
+#ifndef DINGHY_HOST
+    c->irq_max = alnk_us_max;
+    c->irq_min = alnk_us_min == ~0u ? 0u : alnk_us_min;
+#else
+    c->irq_max = c->irq_min = 0;
+#endif
+    c->base = cpu_hbase;
+    c->width = cpu_hwidth;
+    for (i = 0; i < LINK_NHIST; i++)
+        c->hist[i] = cpu_hist[i];
+#ifndef DINGHY_HOST
+    irq_restore(f);
+#endif
+}
+
 /* the panel on the computer patching: a whole new set of cables (ms20_link.h); as a knob moved over MIDI would be */
 static int app_sysex(const uint8_t *p, uint32_t n)
 {
     if (n >= 6u && p[0] == LINK_ID && p[5] == LINK_CPU) {
-        if (!link_cpu_take(p, n))
-            cpu_link = 0;                       /* (the computer measures from now: STATE's cpu) */
+        uint32_t base, width;
+        if (!link_cpu_take(p, n, &base, &width))
+            cpu_restart(base, width);           /* (the computer measures from now: STATE's cpu and the rest) */
         return 1;
     }
     if (n < 6u || p[0] != LINK_ID || p[5] != LINK_CABLES)
@@ -1386,6 +1540,7 @@ static void link_service(uint32_t now, uint32_t page, uint32_t sel, uint32_t fin
     link_meta_t m;
     link_live_t l;
     link_view_t v;
+    link_cpu_t c;
     m.preset = set.preset;
     m.flags = (uint8_t)((hold_on ? 1u : 0u) | (edited ? 2u : 0u) | LINK_TAKES_CABLES);
     m.octave = (uint8_t)((int8_t)set.oct + 3);
@@ -1395,13 +1550,13 @@ static void link_service(uint32_t now, uint32_t page, uint32_t sel, uint32_t fin
     l.button = (uint8_t)(ctl.button != 0u);
     l.lamps = syn.lamp;
     if (!primed || memcmp(&sent, &patch, sizeof patch) || memcmp(&sent_m, &m, sizeof m)) {
-        if ((!primed || now - t_state >= 30u) && !sysex_send(b, link_state(b, &patch, &m, cpu_link))) {
+        if ((!primed || now - t_state >= 30u) && (cpu_report(&c), !sysex_send(b, link_state(b, &patch, &m, &c)))) {
             memcpy(&sent, &patch, sizeof patch);
             sent_m = m;
             t_state = beat_state = now;
             primed = 1;
         }
-    } else if (now - beat_state >= 1000u && !sysex_send(b, link_state(b, &patch, &m, cpu_link))) {
+    } else if (now - beat_state >= 1000u && (cpu_report(&c), !sysex_send(b, link_state(b, &patch, &m, &c)))) {
         beat_state = now;
     }
     if (memcmp(&sent_l, &l, sizeof l)) {
@@ -1424,6 +1579,24 @@ static void link_service(uint32_t now, uint32_t page, uint32_t sel, uint32_t fin
     } else if (now - beat_view >= 1000u && !sysex_send(b, link_view(b, &v))) {
         beat_view = now;
     }
+#ifdef FLAT20_DIAG
+    {
+        static uint32_t beat_diag;
+        if (now - beat_diag >= 1000u) {
+            link_lat_t d[2];
+            uint32_t i, f = irq_save();
+            for (i = 0; i < 2u; i++) {
+                d[i].n = lat_n[i];
+                d[i].min = lat_min[i];
+                d[i].max = lat_max[i];
+                d[i].sum = lat_sum[i];
+            }
+            irq_restore(f);
+            if (!sysex_send(b, link_diag(b, d, page, diag_saves, diag_save_us)))
+                beat_diag = now;
+        }
+    }
+#endif
 }
 
 /* the patch page's KNOB 2 / KNOB 3: one end of the chosen cable to the next jack (any jack, or none: a loose end). A jack
@@ -1495,15 +1668,25 @@ static void app_main(void)
         uint32_t keys, down, up, rel, b, fine;
         int32_t oct = (int8_t)set.oct, e;
         uint32_t base = (uint32_t)((int32_t)KEY0 + 12 * oct);
+        uint32_t t_keys = 0;
         platform_poll();
 
+#ifdef FLAT20_DIAG
+        {
+            uint32_t f = irq_save();            /* (the keys and when the scan saw them change, together) */
+            keys = fm1_in.notes;
+            t_keys = diag_key_t;
+            irq_restore(f);
+        }
+#else
         keys = fm1_in.notes;
+#endif
         down = keys & ~prev;
         up = prev & ~keys;
         prev = keys;
         for (k = 0; k < 27u; k++) {
-            if (down >> k & 1u) { key_note[k] = (uint8_t)(base + k); play(key_note[k]); midi_send(0x90u, key_note[k], 100); }
-            if (up >> k & 1u) { stop(key_note[k]); midi_send(0x80u, key_note[k], 0); }
+            if (down >> k & 1u) { key_note[k] = (uint8_t)(base + k); note_event(key_note[k], 1, 0u, t_keys); midi_send(0x90u, key_note[k], 100); }
+            if (up >> k & 1u) { note_event(key_note[k], 0, 0u, t_keys); midi_send(0x80u, key_note[k], 0); }
         }
 
         b = fm1_input_edges(&rel);
@@ -1530,6 +1713,17 @@ static void app_main(void)
             page = (uint32_t)((int32_t)page + e + 4 * (int32_t)NPAGE) % NPAGE;
             redraw |= 3u;
         }
+#ifdef FLAT20_DIAG
+        if (diag_page != ~0u) {
+            if (diag_page < NPAGE) { page = diag_page; redraw |= 3u; }
+            diag_page = ~0u;
+        }
+        if (diag_save) {
+            diag_save = 0;
+            set_dirty = 1;
+            t_change = fm1_ms - 2001u;
+        }
+#endif
         e = fm1_enc_take(ENC_PRESETS);
         if ((midi_edit & 0xFFu) >= 2u) {         /* a program change */
             e = (int32_t)((midi_edit & 0xFFu) - 2u) - (int32_t)set.preset;
@@ -1649,9 +1843,17 @@ static void app_main(void)
     drawn:
 
         if ((set_dirty || bank_dirty) && quiet() && fm1_ms - t_change > 2000u) {   /* when silent: an erase stalls the sound */
+#ifdef FLAT20_DIAG
+            uint32_t t_save = fm1_ticks();
+#endif
             if (set_dirty) settings_save(&set, sizeof set);
             if (bank_dirty) bank_save();
             set_dirty = bank_dirty = 0;
+#ifdef FLAT20_DIAG
+            t_save = (fm1_ticks() - t_save) / FM1_TICKS_PER_US;
+            diag_saves++;
+            if (t_save > diag_save_us) diag_save_us = t_save;
+#endif
         }
     }
 }

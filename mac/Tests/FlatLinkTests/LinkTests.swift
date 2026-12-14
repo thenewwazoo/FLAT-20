@@ -95,20 +95,41 @@ func fixtureMessages() throws -> [(ms: Int, bytes: [UInt8])] {
     var m = try #require(try fixtureMessages().first { $0.bytes[6] == LinkFormat.state }).bytes
     guard case .state(let s) = try LinkDecoder.decode(m) else { Issue.record("not a STATE"); return }
     #expect(s.cpuPeak == 0)                                             // (the host build does not time its render)
-    let n = m.count
-    m[n - 3] = 0x2D; m[n - 2] = 0x28                                    // 0x2D << 7 | 0x28 = 5800 us: the whole budget
+    let c = 7 + 3 + 2 * Param.allCases.count + 2 * LinkFormat.cables + 3 + 12   // cpu: after the name
+    #expect(m.count == c + 2 + 13 + 2 * LinkFormat.cpuHistBins + 1)
+    m[c] = 0x2D; m[c + 1] = 0x28                                        // 0x2D << 7 | 0x28 = 5800 us: the whole budget
     guard case .state(let t) = try LinkDecoder.decode(m) else { Issue.record("not a STATE"); return }
     #expect(t.cpuPeak == 5800 && t.cpuLoad == 1.0)
     #expect(t.values == s.values && t.cables == s.cables && t.name == s.name)
-    m[n - 3] = 0x7F; m[n - 2] = 0x7F
+    m[c] = 0x7F; m[c + 1] = 0x7F
     guard case .state(let u) = try LinkDecoder.decode(m) else { Issue.record("not a STATE"); return }
     #expect(u.cpuPeak == 16383)
-    m.removeSubrange((n - 3)..<(n - 1))                                 // a STATE from before cpu: read, no cpu
+    m.removeSubrange((c + 2)..<(m.count - 1))                           // a STATE from before the CPU report: cpu alone
+    guard case .state(let w) = try LinkDecoder.decode(m) else { Issue.record("not a STATE"); return }
+    #expect(w.cpuPeak == 16383 && w.cpuReport == nil && w.values == s.values)
+    m.removeSubrange(c..<(c + 2))                                       // a STATE from before cpu: read, no cpu
     guard case .state(let v) = try LinkDecoder.decode(m) else { Issue.record("not a STATE"); return }
-    #expect(v.cpuPeak == nil && v.cpuLoad == nil && v.values == s.values && v.name == s.name)
+    #expect(v.cpuPeak == nil && v.cpuLoad == nil && v.cpuReport == nil && v.values == s.values && v.name == s.name)
     m.remove(at: m.count - 2)                                           // shorter than that: malformed
     #expect { try LinkDecoder.decode(m) } throws: { e in if case LinkError.malformed = e { return true } else { return false } }
     #expect(LinkEncoder.cpuReset() == [0xF0, 0x7D, 0x46, 0x32, 0x30, LinkFormat.version, 5, 0xF7])
+}
+
+@Test func stateCarriesTheCPUReport() throws {
+    var m = try #require(try fixtureMessages().first { $0.bytes[6] == LinkFormat.state }).bytes
+    guard case .state(let s) = try LinkDecoder.decode(m) else { Issue.record("not a STATE"); return }
+    // (the host build counts no block: all 0, the window the firmware's own, 0 .. 6400 us in 200 us bins)
+    #expect(s.cpuReport == CPUReport(shortest: 0, blocks: 0, interruptLongest: 0, interruptShortest: 0, base: 0, width: 200,
+                                     histogram: Array(repeating: 0, count: LinkFormat.cpuHistBins)))
+    let c = 7 + 3 + 2 * Param.allCases.count + 2 * LinkFormat.cables + 3 + 12 + 2
+    let put = { (k: Int, v: Int) in m[c + k] = UInt8(v >> 7); m[c + k + 1] = UInt8(v & 127) }
+    put(0, 3000); m[c + 2] = 1; m[c + 3] = 2; m[c + 4] = 3; put(5, 4100); put(7, 3050); put(9, 2900); put(11, 25)
+    put(13, 7); put(13 + 2 * (LinkFormat.cpuHistBins - 1), 16383)
+    guard case .state(let t) = try LinkDecoder.decode(m) else { Issue.record("not a STATE"); return }
+    let r = try #require(t.cpuReport)
+    #expect(r.shortest == 3000 && r.blocks == 1 << 14 | 2 << 7 | 3 && r.interruptLongest == 4100 && r.interruptShortest == 3050)
+    #expect(r.base == 2900 && r.width == 25 && r.histogram.first == 7 && r.histogram.last == 16383 && r.histogram.count == LinkFormat.cpuHistBins)
+    #expect(t.values == s.values && t.name == s.name)
 }
 
 @Test func otherSysExIsNotOurs() {

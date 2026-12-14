@@ -23,10 +23,15 @@ run "the panel link: what the FM-1 tells a computer (STATE, LIVE, VIEW, CPU, rat
 run "tools/fm1_record.py: a session replayed from the link alone shows the screen it showed" ${PYTHON:-python3} tests/record_test.py
 run "tools/fm1_patch.py: what it writes, through the firmware, comes back as asked" ${PYTHON:-python3} tests/patch_tool_test.py
 run "tools/fm1_cpu.py: its torture patches, through the firmware, are what they say; the sound before goes back" ${PYTHON:-python3} tests/cpu_tool_test.py
+run "tools/fm1_latency.py: the trigger's step where the engine puts it, the frame code through the ring's slips, a latency made up found" ${PYTHON:-python3} tests/latency_tool_test.py
 run "the panel app's lists of knobs and jacks match ms20.h (mac/Sources/FlatLink/Generated.swift)" ${PYTHON:-python3} tools/gen_link_swift.py --check
 run "ms20.h's diode table (MS20_LW) is tools/gen_d1555.py's, and within its bound" ${PYTHON:-python3} tools/gen_d1555.py --check
 if [ "$(uname -s)" = Darwin ] && command -v swift >/dev/null 2>&1; then   # (SwiftUI, AppKit, CoreMIDI: macOS only)
     run "the panel app (mac/): decoding the firmware's messages, the model, every jack on the panel" sh -c "cd mac && swift test -q"
+fi
+if [ "$(uname -s)" = Darwin ] && [ "$(uname -m)" = arm64 ]; then   # (the counter instruments arm64 assembly)
+    run "tools/blockcount: the per-block instruction counter (known counts; counted and plain sound the same)" \
+        sh -c "${PYTHON:-python3} tools/blockcount/run.py --selftest && ${PYTHON:-python3} tools/blockcount/run.py --scenario idle/INIT --scenario held/DFAM_KICK --scenario 'esp clip/ESP_CLIP' >/dev/null"
 fi
 ${CC:-cc} -O2 -Wall -Ifirmware/src -o "$OUT/render" tests/render.c
 run "FM-1 app on the host: the default script plays, screens and sound" sh tests/run_host.sh

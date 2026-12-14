@@ -176,8 +176,8 @@ static void app_main(void);
  * ID turned N detents, + = clockwise), "T btndown ID" / "T btnup ID" (a button held, let go), "T end" */
 typedef struct { uint32_t t, keys; int btn; uint8_t st, d1, d2; int8_t enc, encn; uint8_t smk, sa; uint16_t sb; uint8_t src; uint16_t sx; } host_ev_t;
 /* "T sysex F0 .. F7": a SysEx from the computer (USB), as platform.c hands it to the app (APP_SYSEX) */
-static uint8_t host_sx[256][128];             /* (a STATE echoed back is 114 bytes) */
-static uint8_t host_sx_n[256];
+static uint8_t host_sx[256][256];             /* (a STATE echoed back is 193 bytes) */
+static uint16_t host_sx_n[256];
 static uint32_t host_nsx;
 /* SMK-37 builds (BOARD_SMK37) also: "T vel V" (the velocity of the keys pressed from now), "T pad P V" (hardware pad
  * P hit at velocity V, V 0 = let go), "T fader F V" (0..127), "T wheel W RAW" (0 pitch, 1 mod; raw ADC 0..1023),
@@ -206,7 +206,7 @@ static void read_script(const char *path)
 {
     static host_ev_t ev[65536];
     unsigned bpm = 0, nclk = 0;
-    char line[512], what[16];
+    char line[1024], what[16];                  /* (a STATE echoed back: 193 bytes, 579 characters) */
     FILE *f = fopen(path, "r");
     uint32_t n = 0, i;
     if (!f) { perror(path); exit(1); }
@@ -233,7 +233,7 @@ static void read_script(const char *path)
             unsigned b2, k = 0;
             int used;
             while (sscanf(q, "%x%n", &b2, &used) == 1 && k < sizeof host_sx[0]) { host_sx[host_nsx][k++] = (uint8_t)b2; q += used; }
-            host_sx_n[host_nsx] = (uint8_t)k;
+            host_sx_n[host_nsx] = (uint16_t)k;
             e.smk = HS_SYSEX;
             e.sx = (uint16_t)host_nsx++;
         }   /* (any board: the screen now -> OUT-<ms>.ppm) */

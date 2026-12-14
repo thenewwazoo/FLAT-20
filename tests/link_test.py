@@ -33,6 +33,9 @@ NJACK = NSRC + NDST - 1
 LINK_H = open(os.path.join(ROOT, "firmware/src/ms20_link.h")).read()
 LINK_VER = int(re.search(r"#define LINK_VERSION (\d+)u", LINK_H).group(1))
 CPU_BUDGET = int(re.search(r"#define LINK_CPU_BUDGET_US (\d+)u", LINK_H).group(1))
+NHIST = int(re.search(r"#define LINK_NHIST (\d+)u", LINK_H).group(1))
+HIST_BASE = int(re.search(r"#define LINK_HIST_BASE (\d+)u", LINK_H).group(1))
+HIST_WIDTH = int(re.search(r"#define LINK_HIST_WIDTH (\d+)u", LINK_H).group(1))
 FINE = int(re.search(r"#define MS_FINE (\d+)", open(os.path.join(ROOT, "firmware/src/ms20.h")).read()).group(1))
 jout = lambda src: E[src]                      # MS_JACK_OUT
 jin = lambda dst: NSRC - 1 + E[dst]            # MS_JACK_IN
@@ -63,7 +66,7 @@ def plug_end(cab, c, end, e, bump=None):
                 cab[k][m] = 0
                 bump["b"] = (c, end, k, m, j)
     return [tuple(x) for x in cab]
-STATE_LEN = 7 + 3 + 2 * NPARAM + 2 * NCABLE + 3 + 12 + 2 + 1
+STATE_LEN = 7 + 3 + 2 * NPARAM + 2 * NCABLE + 3 + 12 + 2 + 13 + 2 * NHIST + 1   # (the CPU report: cpu, then cmin .. h[])
 LIVE_LEN = 14
 VIEW_LEN = 11
 
@@ -97,8 +100,11 @@ def state(b):
     cab = [(b[o + 2 * i], b[o + 2 * i + 1]) for i in range(NCABLE)]
     o += 2 * NCABLE
     name = bytes(b[o + 3:o + 15]).split(b"\0")[0].decode()
+    u14 = lambda k: b[k] << 7 | b[k + 1]
+    c = o + 15
     return dict(counts=tuple(n), p=p, f=f, cab=cab, preset=b[o], flags=b[o + 1], oct=b[o + 2], name=name,
-                cpu=b[o + 15] << 7 | b[o + 16])
+                cpu=u14(c), cmin=u14(c + 2), n=b[c + 4] << 14 | b[c + 5] << 7 | b[c + 6], irq=u14(c + 7), irqmin=u14(c + 9),
+                base=u14(c + 11), width=u14(c + 13), hist=[u14(c + 15 + 2 * k) for k in range(NHIST)])
 
 def live(b):
     return dict(gate=b[7], note=b[8], wheel=(b[9] << 7 | b[10]) - 127, button=b[11], lamps=b[12])
@@ -505,10 +511,14 @@ def main():
     check("16 LINK_CPU_BUDGET_US is the 256 frames at 44.1 kHz the screen counts (5800)", CPU_BUDGET == 5800)
     cpu = lambda ver=LINK_VER, extra=[]: [0xF0, 0x7D, 0x46, 0x32, 0x30, ver, 5] + extra + [0xF7]
     msgs, out, _ = run("cpu", [sysex(300, cpu()), sysex(1300, cpu(LINK_VER - 1)), sysex(2300, cpu(extra=[0])),
-                               "2800 enc 2 -3", "3800 end"])
+                               sysex(2500, cpu(extra=[1000 >> 7, 1000 & 127, 0, 40])), "2800 enc 2 -3", "3800 end"])
     all_msgs += msgs
     S = states(msgs)
     check("16 every STATE's cpu is 0 on the host (no timer)", S and all(s["cpu"] == 0 for _, s in S), [s["cpu"] for _, s in S][:3])
+    check("16 ... and its report after it: no block counted (n, cmin, irq, the histogram 0), the window as set",
+          S and all(s["n"] == s["cmin"] == s["irq"] == s["irqmin"] == 0 and s["hist"] == [0] * NHIST and
+                    s["width"] in (HIST_WIDTH, 40) and s["base"] in (HIST_BASE, 1000) for _, s in S),
+          [(s["n"], s["cmin"], s["base"], s["width"]) for _, s in S][:4])
     check("16 CPU messages are claimed by the app (good or not: they are the link's)", not unclaimed(out), unclaimed(out))
     w = after(S, 300, 2790)
     check("16 CPU messages send no STATE and change nothing (not edited)", w and not after(S, 300, 330) and
@@ -517,20 +527,38 @@ def main():
     check("16 a knob after them: STATE as ever", w and w[-1][1]["p"][E["P_LP_CUT"]] == turn(127, -3), w)
     check("16 STATE beats on through CPU messages (every 1100 ms)", all(b[0] - a[0] <= 1100 for a, b in zip(S, S[1:])) and S[-1][0] >= 2800,
           [t for t, _ in S])
+    w = after(S, 2510)
+    check("16 a CPU message with a window: STATE's histogram from then on base 1000 us, 40 us a bin", w and all(
+          (s["base"], s["width"]) == (1000, 40) for _, s in w) and all((s["base"], s["width"]) == (HIST_BASE, HIST_WIDTH)
+          for _, s in after(S, 0, 2490)), [(t, s["base"], s["width"]) for t, s in S])
     # the C encoder: the peak as two 7-bit bytes, held at 16383 (ms20_link.h link_state, compiled on its own)
     src = os.path.join(TMP, "cpu.c")
     open(src, "w").write('#include <stdio.h>\n#include "ms20_link.h"\nint main(void) { static ms20_patch_t p; link_meta_t m = {0, 0, 3};\n'
-                         'uint8_t b[LINK_MAX]; uint32_t v[] = {0, 1, 127, 128, 5800, 16383, 16384, 99999}, i, n;\n'
-                         'for (i = 0; i < 8; i++) { n = link_state(b, &p, &m, v[i]); printf("%u %u %u %u\\n", n, b[n - 3], b[n - 2], b[n - 1]); }\n'
-                         'b[0] = 0x7D; b[1] = 0x46; b[2] = 0x32; b[3] = 0x30; b[4] = LINK_VERSION; b[5] = LINK_CPU;\n'
-                         'printf("%d ", link_cpu_take(b, 6)); printf("%d ", link_cpu_take(b, 7)); b[4] = LINK_VERSION + 1;\n'
-                         'printf("%d\\n", link_cpu_take(b, 6)); return 0; }\n')
+                         'static link_cpu_t c; uint8_t b[LINK_MAX]; uint32_t v[] = {0, 1, 127, 128, 5800, 16383, 16384, 99999}, i, k, n, w0, w1;\n'
+                         'for (i = 0; i < 8; i++) { c.peak = v[i]; c.min = v[7 - i]; c.n = v[i] * 100u; c.irq_max = v[i] + 1u; c.irq_min = v[i] / 2u;\n'
+                         '  c.base = v[i] / 3u; c.width = v[i] / 4u; for (k = 0; k < LINK_NHIST; k++) c.hist[k] = v[i] + k;\n'
+                         '  n = link_state(b, &p, &m, &c); printf("%u", n); for (k = n - 80u; k < n; k++) printf(" %u", b[k]); printf("\\n"); }\n'
+                         'b[0] = 0x7D; b[1] = 0x46; b[2] = 0x32; b[3] = 0x30; b[4] = LINK_VERSION; b[5] = LINK_CPU; b[6] = 7; b[7] = 104; b[8] = 0; b[9] = 40;\n'
+                         'w0 = w1 = 9; printf("%d %u %u ", link_cpu_take(b, 6, &w0, &w1), w0, w1); printf("%d ", link_cpu_take(b, 7, &w0, &w1));\n'
+                         'printf("%d %u %u ", link_cpu_take(b, 10, &w0, &w1), w0, w1); b[9] = 0; printf("%d %u %u ", link_cpu_take(b, 10, &w0, &w1), w0, w1);\n'
+                         'b[4] = LINK_VERSION + 1; printf("%d\\n", link_cpu_take(b, 6, &w0, &w1));\n'
+                         'static link_lat_t l[2] = {{3, 120, 5000, 7000}, {0, 999, 0, 0}}; n = link_diag(b, l, 4, 2, 51234); printf("%u", n);\n'
+                         'for (k = 0; k < n; k++) printf(" %u", b[k]); printf("\\n"); return 0; }\n')
     exe = os.path.join(TMP, "cpu")
     subprocess.check_call(["cc", "-O1", "-w", "-I" + os.path.join(ROOT, "firmware/src"), "-o", exe, src, "-lm"])
     got = subprocess.run([exe], capture_output=True, text=True).stdout.split("\n")
-    want = ["%d %d %d 247" % (STATE_LEN, min(v, 16383) >> 7, min(v, 16383) & 127) for v in (0, 1, 127, 128, 5800, 16383, 16384, 99999)]
-    check("16 link_state: cpu as hi, lo after the name; held at 16383", got[:8] == want, list(zip(got, want)))
-    check("16 link_cpu_take: the CPU message only (not one byte longer, not another version)", got[8] == "0 -1 -1", got[8:9])
+    u14 = lambda v: [min(v, 16383) >> 7, min(v, 16383) & 127]
+    u21 = lambda v: [min(v, 2 ** 21 - 1) >> 14, min(v, 2 ** 21 - 1) >> 7 & 127, min(v, 2 ** 21 - 1) & 127]
+    V = (0, 1, 127, 128, 5800, 16383, 16384, 99999)
+    want = [" ".join(map(str, [STATE_LEN] + u14(v) + u14(V[7 - i]) + u21(v * 100) + u14(v + 1) + u14(v // 2) + u14(v // 3) + u14(v // 4)
+                           + sum((u14(v + k) for k in range(NHIST)), []) + [247])) for i, v in enumerate(V)]
+    check("16 link_state: cpu, cmin, n, irq, irqmin, base, width, h[] after the name, 14-bit (n 21) and held there",
+          got[:8] == want, [(g, w) for g, w in zip(got, want) if g != w][:1])
+    check("16 link_cpu_take: the CPU message, with a window or without (or width 0: the default); not one byte longer, "
+          "not another version", got[8] == "0 %d %d -1 0 1000 40 0 %d %d -1" % (HIST_BASE, HIST_WIDTH, HIST_BASE, HIST_WIDTH), got[8:9])
+    check("16 link_diag: n, min, max, sum for the keys and USB MIDI (min 0 with none), the page, the saves and the longest",
+          got[9] == " ".join(map(str, [35, 0xF0, 0x7D, 0x46, 0x32, 0x30, LINK_VER, 6, 0, 0, 3, 0, 120, 39, 8, 0, 0, 54, 88,
+                                      0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 4, 2, 51234 >> 14, 51234 >> 7 & 127, 51234 & 127, 0xF7])), got[9:10])
 
     shutil.rmtree(TMP, ignore_errors=True)
     print("%d checks, %d failed" % (checks, fails))

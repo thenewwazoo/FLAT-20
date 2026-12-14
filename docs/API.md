@@ -234,6 +234,21 @@ simply finds its own magic missing and starts fresh. To store elsewhere, change 
 `app_audio`, `ms20_render` and their helpers in RAM, `.ram_code`, copied there at boot); the tables they read (`FM1_HOTDATA`) go in RAM too unless `FLAT20_RAMDATA=0`
 (measured on the FM-1: the worst torture patch 98.2 % from flash, 94.9 % code in RAM, 93.3 % with the tables). Code in `.ram_code` calls only `.ram_code` and is entered from flash only
 through a pointer (a direct call does not reach that far): the build checks both.
+Two switches for measuring (FLAT20_DEFS; neither for a release):
+`-DFLAT20_DUMMY_ENGINE=N` renders, in place of `ms20_render`, N rotations of a quadrature oscillator a frame (a fixed
+chain of float work, a quiet 440 Hz tone; the engine stays in the image, where it was): a block of constant work, so what
+its time still varies by is the hardware's (the timer's interrupts, the caches, the USB). `-DFLAT20_DIAG` times events
+from where they arrive to the render: the key scan's change (the timer interrupt) and a USB MIDI note (usb.c) are
+stamped (`fm1_ticks`), the main loop hands the stamp over with the note, and `app_audio` times it when it starts the call
+that reads it; the figures go out in a DIAG SysEx every second ([ms20_link.h](../firmware/src/ms20_link.h)). It also
+takes CC 3 (the page to show) and CC 9 (save the settings, unchanged, once quiet: a flash erase to measure against), and
+puts a frame count on the USB audio's right channel (frame % 1024 - 512, in place of the sound) so a recording knows
+each sample's frame (tools/fm1_latency.py).
+
+The audio interrupt times itself: `alnk_us_max` / `alnk_us_min` (platform.c) are its longest and shortest pass over a
+half buffer, in us, from its entry to its ack (app_audio's 8 calls and the platform's work around them); the app reads
+them and starts them over (FLAT-20: STATE's CPU report, over the link).
+
 In platform.c (or before `#include "platform.c"` where it says `#ifndef`):
 
 | | | |

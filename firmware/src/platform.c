@@ -295,12 +295,18 @@ static void smk_trim_read(void)
 #endif
 
 /* ---- MIDI: USB and the TRS jack share one ring of 4-byte USB-MIDI packets (USB cable 0, the jack cable 1) */
+#ifdef FLAT20_DIAG
+static volatile uint32_t midi_got_t;            /* (a measurement's) when usb_poll took the message midi_get gave last */
+#endif
 static int midi_get(uint8_t *st, uint8_t *d1, uint8_t *d2)   /* 1 (USB) or 2 (TRS): a message; 0: none */
 {
     uint32_t pk;
     if (mi_r == mi_w)
         return 0;
     pk = midi_in_q[mi_r % MQ];
+#ifdef FLAT20_DIAG
+    midi_got_t = midi_in_t[mi_r % MQ];
+#endif
     mi_r++;
     *st = (uint8_t)(pk >> 8);
     *d1 = (uint8_t)(pk >> 16);
@@ -344,12 +350,21 @@ static int sysex_send(const uint8_t *p, uint32_t n)
 /* ---- the timer: 10 kHz key scan, milliseconds, USB at 2 kHz. It outranks the audio ISR; nested in a
  * render it only scans, counts and feeds the USB audio stream (as sloopDX main.c) */
 static volatile uint8_t in_audio;
+#ifdef FLAT20_DIAG
+static volatile uint32_t diag_keys, diag_key_t; /* (a measurement's) the keys at the scan's last change, and when */
+#endif
 void fm1_timer5_irq(void)
 {
     static uint32_t sub, owed, last, acc;
     uint32_t t0 = fm1_ticks(), usb_due = sub % 5u == 0u;
     fm1_timer5_ack();
     fm1_input_tick();
+#ifdef FLAT20_DIAG
+    if (fm1_in.notes != diag_keys) {
+        diag_keys = fm1_in.notes;
+        diag_key_t = fm1_ticks();
+    }
+#endif
     acc += t0 - last;
     last = t0;
     while (acc >= 1000u * FM1_TICKS_PER_US) {
@@ -393,11 +408,15 @@ extern void isr_timer5(void);
 /* ---- the sound: ALNK0 I2S, two halves; the app renders, the MASTER knob scales, Q15 -> 24 bit (-6 dBFS ceiling) */
 static int32_t abuf[2u * HALF_WORDS] __attribute__((aligned(4)));
 static volatile int32_t master_q12 = 2048;
+static volatile uint32_t alnk_us_max, alnk_us_min = ~0u;   /* a half buffer's whole pass, us (from the interrupt's entry
+                                                   to its ack: app_audio and the platform's work around it; the timer's
+                                                   interrupts within it too): the app reads and restarts them */
 static void app_audio(int32_t *out, uint32_t n);
 static void app_main(void);
 
 FM1_HOT void fm1_alnk0_irq(void)               /* via isr_alnk0 (hal/fm1_isr.S); in RAM: FM1_HOT */
 {
+    uint32_t t0 = fm1_ticks();
     uint8_t p;
     in_audio = 1;
     p = fm1_audio_pending();
@@ -419,11 +438,30 @@ FM1_HOT void fm1_alnk0_irq(void)               /* via isr_alnk0 (hal/fm1_isr.S);
                 int32_t v = (q[i] * master_q12) >> 12;
                 q[i] = v > 32767 ? 32767 : v < -32767 ? -32767 : v;
             }
+#ifdef FLAT20_DIAG
+            {                                   /* (a measurement's) the computer's right channel counts the frames
+                                                   instead, -512 .. 511 (frame % 1024): a recording knows each sample's
+                                                   frame, the 32-frame calls and the half buffers (tools/fm1_latency.py) */
+                static uint32_t fc;
+                int32_t u[64];
+                for (i = 0; i < 32u; i++) {
+                    u[2u * i] = q[2u * i];
+                    u[2u * i + 1u] = (int32_t)(fc++ & 1023u) - 512;
+                }
+                UAC_ONLY(uac_tap(u, 32u));
+            }
+#else
             UAC_ONLY(uac_tap(q, 32u));          /* the computer records what the speaker plays */
+#endif
         }
         for (i = 0; i < HALF_WORDS; i++)
             o[i] <<= 7;
         fm1_audio_ack_half();
+        i = (fm1_ticks() - t0) / FM1_TICKS_PER_US;
+        if (i > alnk_us_max)
+            alnk_us_max = i;
+        if (i < alnk_us_min)
+            alnk_us_min = i;
     }
     in_audio = 0;
 }

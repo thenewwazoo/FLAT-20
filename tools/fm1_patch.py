@@ -65,8 +65,9 @@ PARAMS, SRCS, DSTS, KIND, KNOBS, PAGES, SECTS, NCABLE, FINE, NPRESET = _schema()
 NPARAM, NSRC, NDST = len(PARAMS), len(SRCS), len(DSTS)
 NJACK = NSRC + NDST - 1
 KMAX = 127 * FINE
-LINK_ID, LINK_VER, STATE, CABLES, CPU = 0x7D, 3, 1, 3, 5
+LINK_ID, LINK_VER, STATE, CABLES, CPU, DIAG = 0x7D, 3, 1, 3, 5, 6
 CPU_BUDGET_US = 5800                                  # (ms20_link.h LINK_CPU_BUDGET_US: 256 frames at 44.1 kHz)
+NHIST = 32                                            # (ms20_link.h LINK_NHIST: STATE's histogram of block times)
 HEAD = [LINK_ID, 0x46, 0x32, 0x30, LINK_VER]
 
 # the panel's own short forms of its sections' titles (its block diagram and its labels: VCO 1 LEVEL, HP FILTER, MG/T.EXT,
@@ -169,8 +170,29 @@ def parse_state(data):
     preset, flags, octave = d[o], d[o + 1], d[o + 2] - 3
     name = bytes(x for x in d[o + 3:o + 15] if x).decode("ascii", "replace")
     cpu = d[o + 15] << 7 | d[o + 16] if len(d) >= o + 17 else None     # (the render's peak, us; None: not sent)
-    return {"n": [min(KMAX, p[i] * FINE + f[i]) for i in range(NPARAM)], "cab": cab, "preset": preset, "ndst": d[8],
-            "edited": bool(flags & 2), "takes_cables": bool(flags & 4), "octave": octave, "name": name, "cpu_us": cpu}
+    st = {"n": [min(KMAX, p[i] * FINE + f[i]) for i in range(NPARAM)], "cab": cab, "preset": preset, "ndst": d[8],
+          "edited": bool(flags & 2), "takes_cables": bool(flags & 4), "octave": octave, "name": name, "cpu_us": cpu,
+          "cpu": None}
+    c = o + 17
+    if len(d) >= c + 13 + 2 * NHIST:                   # (the CPU report after it; None from a firmware before it)
+        u14 = lambda k: d[k] << 7 | d[k + 1]
+        st["cpu"] = {"max": cpu, "min": u14(c), "n": d[c + 2] << 14 | d[c + 3] << 7 | d[c + 4], "irq_max": u14(c + 5),
+                     "irq_min": u14(c + 7), "base": u14(c + 9), "width": u14(c + 11),
+                     "hist": [u14(c + 13 + 2 * k) for k in range(NHIST)]}
+    return st
+
+def parse_diag(data):
+    """a DIAG SysEx (FLAT20_DIAG builds; data without F0 / F7) -> {"key": {n, min, max, mean}, "usb": ..., "page", "saves",
+    "save_us"}, or None"""
+    d = list(data)
+    if d[:5] != HEAD or len(d) < 33 or d[5] != DIAG: return None
+    out = {"page": d[28], "saves": d[29], "save_us": d[30] << 14 | d[31] << 7 | d[32]}
+    for i, k in enumerate(("key", "usb")):
+        b = 6 + 11 * i
+        n = d[b] << 14 | d[b + 1] << 7 | d[b + 2]
+        s = d[b + 7] << 21 | d[b + 8] << 14 | d[b + 9] << 7 | d[b + 10]
+        out[k] = {"n": n, "min": d[b + 3] << 7 | d[b + 4], "max": d[b + 5] << 7 | d[b + 6], "mean": s / n if n else None}
+    return out
 
 def cpu_pct(st):
     """STATE's CPU peak in percent of the render's budget (None if it has none)"""
@@ -249,9 +271,11 @@ class FM1:
                 if st: return st
         raise SystemExit("no STATE from the FM-1 in %.1f s: is FLAT-20 running, and is the port its USB MIDI?" % timeout)
 
-    def cpu_reset(self):
-        """STATE's CPU peak starts over: the next STATEs carry the peak from now"""
-        self.send([("sysex", HEAD + [CPU])])
+    def cpu_reset(self, base=None, width=None):
+        """STATE's CPU report starts over: the next STATEs carry the peak (and the rest) from now; base, width: the
+        histogram's window, us (none: the firmware's, 0 .. 6400 us in 200 us bins)"""
+        win = [] if width is None else [min(base, 16383) >> 7, min(base, 16383) & 127, min(width, 16383) >> 7, min(width, 16383) & 127]
+        self.send([("sysex", HEAD + [CPU] + win)])
 
     def send(self, msgs):
         M = self.mido.Message
@@ -286,6 +310,10 @@ def show(st):
     print("%02d %s%s   OCT %+d" % (st["preset"] + 1, st["name"], " *" if st["edited"] else "", st["octave"]))
     if st.get("cpu_us") is not None:
         print("  %-36s %.1f %%  (%d us of %d, the longest block)" % ("CPU", cpu_pct(st), st["cpu_us"], CPU_BUDGET_US))
+    if st.get("cpu") and st["cpu"]["n"]:
+        c = st["cpu"]
+        print("  %-36s %.1f %%  (%d us; %d blocks; the whole audio interrupt %d .. %d us)" % (
+              "CPU, the shortest block", 100.0 * c["min"] / CPU_BUDGET_US, c["min"], c["n"], c["irq_min"], c["irq_max"]))
     for pg, ps in enumerate(PAGES):
         for sect, col, n in SECTS[pg]:
             ks = [PARAMS.index(p) for p in ps[col:col + n] if p != "0"]
@@ -346,11 +374,13 @@ def main():
     fm = FM1(a.port)
     if a.cmd == "read":
         if a.cpu_reset:
-            fm.cpu_reset(); time.sleep(1.0)
+            time.sleep(0.5); fm.cpu_reset(); time.sleep(1.0)   # (a message sent as the port opens may be lost)
         st = fm.state()
         j = to_json(st)
         if st.get("cpu_us") is not None:                   # (the load when it was read: write leaves it be)
             j["cpu"] = {"peak_us": st["cpu_us"], "percent": round(cpu_pct(st), 1)}
+            if st.get("cpu"):
+                j["cpu"].update({k: st["cpu"][k] for k in ("min", "n", "irq_min", "irq_max", "base", "width", "hist")})
         if a.json: print(json.dumps(j, indent=1))
         else: show(st)
         if a.out:

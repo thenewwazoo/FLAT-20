@@ -35,6 +35,18 @@ public struct Cable: Equatable, Hashable, Sendable {
     public func hash(into h: inout Hasher) { h.combine(Set(ends)) }
 }
 
+/// STATE's CPU report after its peak, in microseconds: the shortest block, how many blocks, the whole audio interrupt's
+/// longest and shortest pass, and a histogram of the blocks (bin k: from base + k width; the first and last also take
+/// everything under and over the window); every value held at 16383 (blocks: 2^21 - 1)
+public struct CPUReport: Equatable, Sendable {
+    public var shortest: Int, blocks: Int, interruptLongest: Int, interruptShortest: Int, base: Int, width: Int
+    public var histogram: [Int]
+    public init(shortest: Int, blocks: Int, interruptLongest: Int, interruptShortest: Int, base: Int, width: Int, histogram: [Int]) {
+        self.shortest = shortest; self.blocks = blocks; self.interruptLongest = interruptLongest
+        self.interruptShortest = interruptShortest; self.base = base; self.width = width; self.histogram = histogram
+    }
+}
+
 /// Full FM-1 patch state (decoded from a STATE SysEx message).
 public struct PatchState: Equatable, Sendable {
     /// 0...127 per Param, in Param enum order.
@@ -53,12 +65,15 @@ public struct PatchState: Equatable, Sendable {
     /// the audio render's longest 256-frame block since boot or the last CPU message, in microseconds
     /// (of LinkFormat.cpuBudgetMicros; 16383 = that or more); nil: firmware from before STATE carried it
     public var cpuPeak: Int?
+    /// the rest of the CPU report, since the same CPU message (ms20_link.h); nil: firmware from before it
+    public var cpuReport: CPUReport?
 
     public init(values: [UInt8], fine: [UInt8]? = nil, cables: [Cable?], preset: Int, name: String, hold: Bool, edited: Bool, octave: Int,
-                takesCables: Bool = false, cpuPeak: Int? = nil) {
+                takesCables: Bool = false, cpuPeak: Int? = nil, cpuReport: CPUReport? = nil) {
         self.values = values; self.fine = fine ?? Array(repeating: 0, count: values.count); self.cables = cables
         self.preset = preset; self.name = name
         self.hold = hold; self.edited = edited; self.octave = octave; self.takesCables = takesCables; self.cpuPeak = cpuPeak
+        self.cpuReport = cpuReport
     }
 
     /// the CPU peak as a share of the render's budget: 1 = 100 %, a dropout
@@ -166,9 +181,17 @@ public enum LinkDecoder {
         let preset = Int(b[i]), flags = b[i + 1], octave = Int(b[i + 2]) - 3; i += 3
         let name = String(decoding: b[i..<(i + 12)].prefix { $0 != 0 }, as: UTF8.self); i += 12
         let cpu = b.count >= i + 2 ? Int(b[i]) << 7 | Int(b[i + 1]) : nil
+        i += 2
+        var report: CPUReport? = nil
+        if b.count >= i + 13 + 2 * LinkFormat.cpuHistBins {
+            let u = { (k: Int) in Int(b[i + k]) << 7 | Int(b[i + k + 1]) }
+            report = CPUReport(shortest: u(0), blocks: Int(b[i + 2]) << 14 | Int(b[i + 3]) << 7 | Int(b[i + 4]),
+                               interruptLongest: u(5), interruptShortest: u(7), base: u(9), width: u(11),
+                               histogram: (0..<LinkFormat.cpuHistBins).map { u(13 + 2 * $0) })
+        }
         return PatchState(values: values, fine: fine, cables: cables, preset: preset, name: name,
                           hold: flags & 1 != 0, edited: flags & 2 != 0, octave: octave, takesCables: flags & LinkFormat.takesCables != 0,
-                          cpuPeak: cpu)
+                          cpuPeak: cpu, cpuReport: report)
     }
 
     static func live(_ b: [UInt8]) throws(LinkError) -> LiveState {

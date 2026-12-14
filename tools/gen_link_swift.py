@@ -40,6 +40,8 @@ def main():
          "    public static let cpuReset: UInt8 = %s" % define(l, "LINK_CPU"),
          "    /// STATE's cpu is of this: the render's time for 256 frames, us (100 % is a dropout)",
          "    public static let cpuBudgetMicros = %s" % define(l, "LINK_CPU_BUDGET_US"),
+         "    /// STATE's CPU report: the bins of its histogram of block times",
+         "    public static let cpuHistBins = %s" % define(l, "LINK_NHIST"),
          "    /// STATE's flag: this firmware takes CABLES",
          "    public static let takesCables: UInt8 = %s" % define(l, "LINK_TAKES_CABLES"),
          "    public static let cables = %s" % ncable,

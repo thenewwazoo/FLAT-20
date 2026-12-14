@@ -139,7 +139,10 @@ python3 tools/fm1_patch.py write sound.json              # sends only what diffe
 python3 tools/fm1_patch.py set highpass mg=4.5 "eg 2 hold time=0" "vco 1 wave form=saw"
 python3 tools/fm1_patch.py cables "s&h out > total" "mg out square > s&h clock"
 python3 tools/fm1_patch.py names                         # every knob and jack, by name
-python3 tools/fm1_cpu.py --builtin                       # the engine's CPU peak on a set of torture patches, silently
+python3 tools/fm1_cpu.py --builtin                       # the engine's CPU load on a set of torture patches, silently:
+                                                         # each block's longest, shortest and their spread, a histogram
+python3 tools/fm1_cpu.py --long 20                       # every torture patch (and its modulated form) for 20 minutes
+python3 tools/fm1_latency.py                             # a MIDI note's time to the sound and its spread (needs sounddevice, numpy)
 ```
 
 Nothing it writes is saved to flash: press SAVE on the FM-1 to keep it in a preset.

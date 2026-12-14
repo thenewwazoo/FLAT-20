@@ -13,6 +13,8 @@ public enum LinkFormat {
     public static let cpuReset: UInt8 = 5
     /// STATE's cpu is of this: the render's time for 256 frames, us (100 % is a dropout)
     public static let cpuBudgetMicros = 5800
+    /// STATE's CPU report: the bins of its histogram of block times
+    public static let cpuHistBins = 32
     /// STATE's flag: this firmware takes CABLES
     public static let takesCables: UInt8 = 4
     public static let cables = 8

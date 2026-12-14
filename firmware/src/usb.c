@@ -152,7 +152,7 @@ static uint8_t sx_frame[640];
 static uint32_t sx_pos;
 static volatile uint32_t sx_frame_len;
 static volatile uint8_t sx_ready, sx_collect, sx_busy;
-#define SXQ 64u
+#define SXQ 128u                                        /* (FLAT-20: STATE with its CPU report is 65 packets) */
 static uint32_t sx_out_q[SXQ];
 static volatile uint32_t so_w, so_r;
 #endif
@@ -160,6 +160,12 @@ static volatile uint32_t so_w, so_r;
 /* MIDI rings: 4-byte USB-MIDI event packets */
 #define MQ 64u
 static uint32_t midi_in_q[MQ], midi_out_q[MQ];
+#ifdef FLAT20_DIAG
+static uint32_t midi_in_t[MQ];                          /* (a measurement's) when each came in: fm1_ticks */
+#define MIDI_IN_STAMP() (midi_in_t[mi_w % MQ] = fm1_ticks())
+#else
+#define MIDI_IN_STAMP() ((void)0)
+#endif
 static volatile uint32_t mi_w, mi_r, mo_w, mo_r;
 static void midi_out_event(uint32_t pkt)            /* from the audio ISR */
 {
@@ -757,6 +763,7 @@ static void midi_in_event(uint32_t pkt)
         (cin == 0xCu || cin == 0xDu || !(pkt & 0x80000000u))) {
         if (mi_w - mi_r < MQ) {
             midi_in_q[mi_w % MQ] = pkt;
+            MIDI_IN_STAMP();
             RING_PUBLISH();
             mi_w++;
         }
