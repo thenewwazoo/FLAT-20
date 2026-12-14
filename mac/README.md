@@ -23,16 +23,17 @@ mac/build.sh                         # builds mac/build/FLAT-20 Panel.app (ad-ho
 open "mac/build/FLAT-20 Panel.app"
 ```
 
-Connect the FM-1 over USB (running a FLAT-20 build that speaks link format 3, the one with `SEL` fine adjustment, or later). The panel populates within a second and dims automatically if no state packets arrive for 2.5 seconds. External MIDI keyboards connected to the FM-1's TRS MIDI IN or routed through macOS work normally—the FM-1 always reports its own live state.
+Connect the FM-1 over USB (running a FLAT-20 build that speaks link format 3, the one with `SEL` fine adjustment, or later; the CPU peak needs one from after it was added). The panel populates within a second and dims automatically if no state packets arrive for 2.5 seconds. External MIDI keyboards connected to the FM-1's TRS MIDI IN or routed through macOS work normally—the FM-1 always reports its own live state.
 
 ## Protocol
 
 The firmware broadcasts its state via USB MIDI SysEx (`firmware/src/ms20_link.h`):
 
-- **`STATE`:** All 36 knobs/switches (each knob with its sixteenths of a step, from fine adjustment with `SEL` held), 8 patch cables, preset index, hold state, and octave. Sent on any change and as a 1 Hz heartbeat.
+- **`STATE`:** All 36 knobs/switches (each knob with its sixteenths of a step, from fine adjustment with `SEL` held), 8 patch cables, preset index, hold state, octave, and the engine's CPU peak (its longest 256-frame render, in µs of 5800, since boot or the last `CPU` message; `PatchState.cpuPeak`, nil from firmware before it). Sent on any change and as a 1 Hz heartbeat.
 - **`LIVE`:** Active key, mod wheel, momentary switch, and LEDs. Sent on change.
 - **`VIEW`:** What the FM-1's screen shows: the page, the patch page's chosen cable, and whether `SEL` is held. Sent on change and as a 1 Hz heartbeat. The app keeps it (`PanelModel.view`); `tools/fm1_record.py` films the screen by it.
 - **`CABLES` (Mac → FM-1):** Sent when you edit cables in the app. Contains the full 8-cable patch table. The firmware validates every jack ID and ensures no input has duplicate cables, applies the patch, and reflects it in the next `STATE` message (~5 ms round-trip).
+- **`CPU` (computer → FM-1):** No payload: `STATE`'s CPU peak starts over, so a host can measure the load of an interval (`tools/fm1_cpu.py`). The app does not send it.
 
 The app listens on all CoreMIDI sources for packets matching the FLAT-20 SysEx header. If the firmware's link format, parameter or jack layout doesn't match the app's version, the window displays a mismatch notice instead of rendering garbage.
 

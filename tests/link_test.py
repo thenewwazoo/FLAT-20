@@ -30,7 +30,9 @@ def enums():
 E, NCABLE = enums()
 NPARAM, NSRC, NDST = E["MS_NPARAM"], E["MS_NSRC"], E["MS_NDST"]
 NJACK = NSRC + NDST - 1
-LINK_VER = 3
+LINK_H = open(os.path.join(ROOT, "firmware/src/ms20_link.h")).read()
+LINK_VER = int(re.search(r"#define LINK_VERSION (\d+)u", LINK_H).group(1))
+CPU_BUDGET = int(re.search(r"#define LINK_CPU_BUDGET_US (\d+)u", LINK_H).group(1))
 FINE = int(re.search(r"#define MS_FINE (\d+)", open(os.path.join(ROOT, "firmware/src/ms20.h")).read()).group(1))
 jout = lambda src: E[src]                      # MS_JACK_OUT
 jin = lambda dst: NSRC - 1 + E[dst]            # MS_JACK_IN
@@ -61,7 +63,7 @@ def plug_end(cab, c, end, e, bump=None):
                 cab[k][m] = 0
                 bump["b"] = (c, end, k, m, j)
     return [tuple(x) for x in cab]
-STATE_LEN = 7 + 3 + 2 * NPARAM + 2 * NCABLE + 3 + 12 + 1
+STATE_LEN = 7 + 3 + 2 * NPARAM + 2 * NCABLE + 3 + 12 + 2 + 1
 LIVE_LEN = 14
 VIEW_LEN = 11
 
@@ -95,7 +97,8 @@ def state(b):
     cab = [(b[o + 2 * i], b[o + 2 * i + 1]) for i in range(NCABLE)]
     o += 2 * NCABLE
     name = bytes(b[o + 3:o + 15]).split(b"\0")[0].decode()
-    return dict(counts=tuple(n), p=p, f=f, cab=cab, preset=b[o], flags=b[o + 1], oct=b[o + 2], name=name)
+    return dict(counts=tuple(n), p=p, f=f, cab=cab, preset=b[o], flags=b[o + 1], oct=b[o + 2], name=name,
+                cpu=b[o + 15] << 7 | b[o + 16])
 
 def live(b):
     return dict(gate=b[7], note=b[8], wheel=(b[9] << 7 | b[10]) - 127, button=b[11], lamps=b[12])
@@ -311,7 +314,7 @@ def main():
             ("end 127", cables([A, B, (5, 127)])),
             ("wrong version (1)", cables([(3, I2)], ver=1)),
             ("wrong version (2)", cables([(3, I2)], ver=2)),
-            ("wrong version (4)", cables([(3, I2)], ver=4)),
+            ("wrong version (%d)" % (LINK_VER + 1), cables([(3, I2)], ver=LINK_VER + 1)),
             ("wrong NSRC", cables([(3, I2)], nsrc=NSRC + 1)),
             ("wrong NDST", cables([(3, I2)], ndst=NDST + 1)),
             ("one byte too short", cables([(3, I2)], cut=1)),
@@ -496,6 +499,38 @@ def main():
         check("15 VIEW within 40 ms: %s" % what, d and d[-1][1] == want, d)
     check("15 SEL held on the patch page: not fine", not any(v["fine"] for _, v in after(V, 2600, 3200)), after(V, 2600, 3200))
     check("15 no two VIEWs closer than 30 ms", gaps_ok(V, 30), [t for t, _ in V])
+
+    # 16. CPU: STATE's cpu, the render's peak in us since the computer's last CPU message (TYPE 5). The host build does not
+    # time its render (0), so this is the wire: two 7-bit bytes after the name, CPU claimed and nothing else changed by it
+    check("16 LINK_CPU_BUDGET_US is the 256 frames at 44.1 kHz the screen counts (5800)", CPU_BUDGET == 5800)
+    cpu = lambda ver=LINK_VER, extra=[]: [0xF0, 0x7D, 0x46, 0x32, 0x30, ver, 5] + extra + [0xF7]
+    msgs, out, _ = run("cpu", [sysex(300, cpu()), sysex(1300, cpu(LINK_VER - 1)), sysex(2300, cpu(extra=[0])),
+                               "2800 enc 2 -3", "3800 end"])
+    all_msgs += msgs
+    S = states(msgs)
+    check("16 every STATE's cpu is 0 on the host (no timer)", S and all(s["cpu"] == 0 for _, s in S), [s["cpu"] for _, s in S][:3])
+    check("16 CPU messages are claimed by the app (good or not: they are the link's)", not unclaimed(out), unclaimed(out))
+    w = after(S, 300, 2790)
+    check("16 CPU messages send no STATE and change nothing (not edited)", w and not after(S, 300, 330) and
+          all(s == S[0][1] for _, s in w) and not w[-1][1]["flags"] & 2, w and w[-1][1]["flags"])
+    w = after(S, 2800, 2850)
+    check("16 a knob after them: STATE as ever", w and w[-1][1]["p"][E["P_LP_CUT"]] == turn(127, -3), w)
+    check("16 STATE beats on through CPU messages (every 1100 ms)", all(b[0] - a[0] <= 1100 for a, b in zip(S, S[1:])) and S[-1][0] >= 2800,
+          [t for t, _ in S])
+    # the C encoder: the peak as two 7-bit bytes, held at 16383 (ms20_link.h link_state, compiled on its own)
+    src = os.path.join(TMP, "cpu.c")
+    open(src, "w").write('#include <stdio.h>\n#include "ms20_link.h"\nint main(void) { static ms20_patch_t p; link_meta_t m = {0, 0, 3};\n'
+                         'uint8_t b[LINK_MAX]; uint32_t v[] = {0, 1, 127, 128, 5800, 16383, 16384, 99999}, i, n;\n'
+                         'for (i = 0; i < 8; i++) { n = link_state(b, &p, &m, v[i]); printf("%u %u %u %u\\n", n, b[n - 3], b[n - 2], b[n - 1]); }\n'
+                         'b[0] = 0x7D; b[1] = 0x46; b[2] = 0x32; b[3] = 0x30; b[4] = LINK_VERSION; b[5] = LINK_CPU;\n'
+                         'printf("%d ", link_cpu_take(b, 6)); printf("%d ", link_cpu_take(b, 7)); b[4] = LINK_VERSION + 1;\n'
+                         'printf("%d\\n", link_cpu_take(b, 6)); return 0; }\n')
+    exe = os.path.join(TMP, "cpu")
+    subprocess.check_call(["cc", "-O1", "-w", "-I" + os.path.join(ROOT, "firmware/src"), "-o", exe, src, "-lm"])
+    got = subprocess.run([exe], capture_output=True, text=True).stdout.split("\n")
+    want = ["%d %d %d 247" % (STATE_LEN, min(v, 16383) >> 7, min(v, 16383) & 127) for v in (0, 1, 127, 128, 5800, 16383, 16384, 99999)]
+    check("16 link_state: cpu as hi, lo after the name; held at 16383", got[:8] == want, list(zip(got, want)))
+    check("16 link_cpu_take: the CPU message only (not one byte longer, not another version)", got[8] == "0 -1 -1", got[8:9])
 
     shutil.rmtree(TMP, ignore_errors=True)
     print("%d checks, %d failed" % (checks, fails))

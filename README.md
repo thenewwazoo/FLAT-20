@@ -139,6 +139,7 @@ python3 tools/fm1_patch.py write sound.json              # sends only what diffe
 python3 tools/fm1_patch.py set highpass mg=4.5 "eg 2 hold time=0" "vco 1 wave form=saw"
 python3 tools/fm1_patch.py cables "s&h out > total" "mg out square > s&h clock"
 python3 tools/fm1_patch.py names                         # every knob and jack, by name
+python3 tools/fm1_cpu.py --builtin                       # the engine's CPU peak on a set of torture patches, silently
 ```
 
 Nothing it writes is saved to flash: press SAVE on the FM-1 to keep it in a preset.

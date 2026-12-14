@@ -50,13 +50,19 @@ public struct PatchState: Equatable, Sendable {
     public var octave: Int
     /// the firmware takes CABLES from the computer (older firmware: a panel only shows)
     public var takesCables: Bool
+    /// the audio render's longest 256-frame block since boot or the last CPU message, in microseconds
+    /// (of LinkFormat.cpuBudgetMicros; 16383 = that or more); nil: firmware from before STATE carried it
+    public var cpuPeak: Int?
 
     public init(values: [UInt8], fine: [UInt8]? = nil, cables: [Cable?], preset: Int, name: String, hold: Bool, edited: Bool, octave: Int,
-                takesCables: Bool = false) {
+                takesCables: Bool = false, cpuPeak: Int? = nil) {
         self.values = values; self.fine = fine ?? Array(repeating: 0, count: values.count); self.cables = cables
         self.preset = preset; self.name = name
-        self.hold = hold; self.edited = edited; self.octave = octave; self.takesCables = takesCables
+        self.hold = hold; self.edited = edited; self.octave = octave; self.takesCables = takesCables; self.cpuPeak = cpuPeak
     }
+
+    /// the CPU peak as a share of the render's budget: 1 = 100 %, a dropout
+    public var cpuLoad: Double? { cpuPeak.map { Double($0) / Double(LinkFormat.cpuBudgetMicros) } }
 
     public subscript(_ p: Param) -> UInt8 { values[p.rawValue] }
     /// a knob with its sixteenths: 0...1
@@ -147,7 +153,8 @@ public enum LinkDecoder {
         guard Int(b[0]) == np, Int(b[1]) == ns, Int(b[2]) == nd else {
             throw .incompatible("the FM-1 has \(b[0]) knobs, \(b[1]) outputs, \(b[2]) inputs; this app knows \(np), \(ns), \(nd)")
         }
-        guard b.count == 3 + 2 * np + 2 * nc + 3 + 12 else { throw .malformed("STATE is \(b.count) bytes, not \(3 + 2 * np + 2 * nc + 15)") }
+        // (STATE may grow at its end within a version: the fields known here are read, more let be; cpu came so)
+        guard b.count >= 3 + 2 * np + 2 * nc + 3 + 12 else { throw .malformed("STATE is \(b.count) bytes, not \(3 + 2 * np + 2 * nc + 15) or more") }
         var i = 3
         let values = Array(b[i..<(i + np)]); i += np
         let fine = b[i..<(i + np)].map { min($0, UInt8(LinkFormat.fine - 1)) }; i += np
@@ -157,9 +164,11 @@ public enum LinkDecoder {
             if let x { cables.append(Cable(x, y)) } else if let y { cables.append(Cable(y, nil)) } else { cables.append(nil) }
         }
         let preset = Int(b[i]), flags = b[i + 1], octave = Int(b[i + 2]) - 3; i += 3
-        let name = String(decoding: b[i..<(i + 12)].prefix { $0 != 0 }, as: UTF8.self)
+        let name = String(decoding: b[i..<(i + 12)].prefix { $0 != 0 }, as: UTF8.self); i += 12
+        let cpu = b.count >= i + 2 ? Int(b[i]) << 7 | Int(b[i + 1]) : nil
         return PatchState(values: values, fine: fine, cables: cables, preset: preset, name: name,
-                          hold: flags & 1 != 0, edited: flags & 2 != 0, octave: octave, takesCables: flags & LinkFormat.takesCables != 0)
+                          hold: flags & 1 != 0, edited: flags & 2 != 0, octave: octave, takesCables: flags & LinkFormat.takesCables != 0,
+                          cpuPeak: cpu)
     }
 
     static func live(_ b: [UInt8]) throws(LinkError) -> LiveState {
@@ -188,6 +197,8 @@ public enum LinkEncoder {
         }
         return m + [0xF7]
     }
+    /// the CPU message (computer -> FM-1): STATE's cpu peak starts over
+    public static func cpuReset() -> [UInt8] { LinkDecoder.head + [LinkFormat.version, LinkFormat.cpuReset, 0xF7] }
 }
 
 /// SysEx messages out of a MIDI byte stream: realtime bytes may sit inside a message, any other status byte ends an

@@ -4,6 +4,7 @@
 
   fm1_patch.py read                         the sound now, section by section, in the words of the panel and the screen
   fm1_patch.py read -o sound.json           ... and kept as JSON (what write takes back)
+  fm1_patch.py read --cpu-reset             the CPU peak of the next second only (STATE's cpu starts over first)
   fm1_patch.py write sound.json             set the FM-1 to it: only what differs is sent, then checked
   fm1_patch.py set highpass mg=4.5 "eg 2 hold time=0" "vco 1 wave form=saw"
                                             some knobs: a section and a knob as the panel names them (below)
@@ -20,7 +21,8 @@ VCO 2, HP FILTER, LP FILTER, MG, EG 1, EG 2, ESP. Values: a dial 0..10, PITCH, M
 by its mark (SAW, 8', ...). A value with one decimal or none ("7", "6.5") is a whole step, as the knob turns; with more
 ("6.998") it is to the sixteenth, as with SEL held.
 Over MIDI: CC 16..51 (a knob's step), NRPN 1 / knob (its sixteenths), CABLES SysEx, program change; the FM-1's STATE
-SysEx (firmware/src/ms20_link.h) to read. Nothing is saved to flash: press SAVE on the FM-1 to keep it in a preset."""
+SysEx (firmware/src/ms20_link.h) to read, with the engine's CPU load (its longest 256-frame block since the last CPU
+message, of the 5800 us there are: 100 % is a dropout). Nothing is saved to flash: press SAVE on the FM-1 to keep it in a preset."""
 import argparse, json, os, re, sys, time
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
@@ -63,7 +65,8 @@ PARAMS, SRCS, DSTS, KIND, KNOBS, PAGES, SECTS, NCABLE, FINE, NPRESET = _schema()
 NPARAM, NSRC, NDST = len(PARAMS), len(SRCS), len(DSTS)
 NJACK = NSRC + NDST - 1
 KMAX = 127 * FINE
-LINK_ID, LINK_VER, STATE, CABLES = 0x7D, 3, 1, 3
+LINK_ID, LINK_VER, STATE, CABLES, CPU = 0x7D, 3, 1, 3, 5
+CPU_BUDGET_US = 5800                                  # (ms20_link.h LINK_CPU_BUDGET_US: 256 frames at 44.1 kHz)
 HEAD = [LINK_ID, 0x46, 0x32, 0x30, LINK_VER]
 
 # the panel's own short forms of its sections' titles (its block diagram and its labels: VCO 1 LEVEL, HP FILTER, MG/T.EXT,
@@ -165,8 +168,13 @@ def parse_state(data):
     o += 2 * NCABLE
     preset, flags, octave = d[o], d[o + 1], d[o + 2] - 3
     name = bytes(x for x in d[o + 3:o + 15] if x).decode("ascii", "replace")
+    cpu = d[o + 15] << 7 | d[o + 16] if len(d) >= o + 17 else None     # (the render's peak, us; None: not sent)
     return {"n": [min(KMAX, p[i] * FINE + f[i]) for i in range(NPARAM)], "cab": cab, "preset": preset, "ndst": d[8],
-            "edited": bool(flags & 2), "takes_cables": bool(flags & 4), "octave": octave, "name": name}
+            "edited": bool(flags & 2), "takes_cables": bool(flags & 4), "octave": octave, "name": name, "cpu_us": cpu}
+
+def cpu_pct(st):
+    """STATE's CPU peak in percent of the render's budget (None if it has none)"""
+    return None if st.get("cpu_us") is None else 100.0 * st["cpu_us"] / CPU_BUDGET_US
 
 def to_json(st):
     return {"name": st["name"], "preset": st["preset"] + 1,
@@ -241,6 +249,10 @@ class FM1:
                 if st: return st
         raise SystemExit("no STATE from the FM-1 in %.1f s: is FLAT-20 running, and is the port its USB MIDI?" % timeout)
 
+    def cpu_reset(self):
+        """STATE's CPU peak starts over: the next STATEs carry the peak from now"""
+        self.send([("sysex", HEAD + [CPU])])
+
     def send(self, msgs):
         M = self.mido.Message
         for m in msgs:
@@ -272,6 +284,8 @@ class FM1:
 # ---- printing: each page of the screen, a line for each of its sections, the knobs as the screen labels and reads them
 def show(st):
     print("%02d %s%s   OCT %+d" % (st["preset"] + 1, st["name"], " *" if st["edited"] else "", st["octave"]))
+    if st.get("cpu_us") is not None:
+        print("  %-36s %.1f %%  (%d us of %d, the longest block)" % ("CPU", cpu_pct(st), st["cpu_us"], CPU_BUDGET_US))
     for pg, ps in enumerate(PAGES):
         for sect, col, n in SECTS[pg]:
             ks = [PARAMS.index(p) for p in ps[col:col + n] if p != "0"]
@@ -291,6 +305,7 @@ def main():
     ap.add_argument("--port"); ap.add_argument("--ports", action="store_true")
     sub = ap.add_subparsers(dest="cmd")
     r = sub.add_parser("read"); r.add_argument("-o", "--out"); r.add_argument("--json", action="store_true")
+    r.add_argument("--cpu-reset", action="store_true", help="the CPU peak of the next second only")
     w = sub.add_parser("write"); w.add_argument("file")
     s = sub.add_parser("set"); s.add_argument("kv", nargs="+")
     c = sub.add_parser("cables"); c.add_argument("pairs", nargs="*")
@@ -330,11 +345,16 @@ def main():
         raise SystemExit("fm1_patch.py: %s" % e)
     fm = FM1(a.port)
     if a.cmd == "read":
+        if a.cpu_reset:
+            fm.cpu_reset(); time.sleep(1.0)
         st = fm.state()
-        if a.json: print(json.dumps(to_json(st), indent=1))
+        j = to_json(st)
+        if st.get("cpu_us") is not None:                   # (the load when it was read: write leaves it be)
+            j["cpu"] = {"peak_us": st["cpu_us"], "percent": round(cpu_pct(st), 1)}
+        if a.json: print(json.dumps(j, indent=1))
         else: show(st)
         if a.out:
-            open(a.out, "w").write(json.dumps(to_json(st), indent=1) + "\n"); print("kept in %s" % a.out)
+            open(a.out, "w").write(json.dumps(j, indent=1) + "\n"); print("kept in %s" % a.out)
     elif a.cmd == "preset": show(fm.apply(preset=a.n - 1))
     else: fm.apply(knobs, cab)
 

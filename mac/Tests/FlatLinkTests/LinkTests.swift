@@ -91,6 +91,26 @@ func fixtureMessages() throws -> [(ms: Int, bytes: [UInt8])] {
     }
 }
 
+@Test func stateCarriesTheCPUPeak() throws {
+    var m = try #require(try fixtureMessages().first { $0.bytes[6] == LinkFormat.state }).bytes
+    guard case .state(let s) = try LinkDecoder.decode(m) else { Issue.record("not a STATE"); return }
+    #expect(s.cpuPeak == 0)                                             // (the host build does not time its render)
+    let n = m.count
+    m[n - 3] = 0x2D; m[n - 2] = 0x28                                    // 0x2D << 7 | 0x28 = 5800 us: the whole budget
+    guard case .state(let t) = try LinkDecoder.decode(m) else { Issue.record("not a STATE"); return }
+    #expect(t.cpuPeak == 5800 && t.cpuLoad == 1.0)
+    #expect(t.values == s.values && t.cables == s.cables && t.name == s.name)
+    m[n - 3] = 0x7F; m[n - 2] = 0x7F
+    guard case .state(let u) = try LinkDecoder.decode(m) else { Issue.record("not a STATE"); return }
+    #expect(u.cpuPeak == 16383)
+    m.removeSubrange((n - 3)..<(n - 1))                                 // a STATE from before cpu: read, no cpu
+    guard case .state(let v) = try LinkDecoder.decode(m) else { Issue.record("not a STATE"); return }
+    #expect(v.cpuPeak == nil && v.cpuLoad == nil && v.values == s.values && v.name == s.name)
+    m.remove(at: m.count - 2)                                           // shorter than that: malformed
+    #expect { try LinkDecoder.decode(m) } throws: { e in if case LinkError.malformed = e { return true } else { return false } }
+    #expect(LinkEncoder.cpuReset() == [0xF0, 0x7D, 0x46, 0x32, 0x30, LinkFormat.version, 5, 0xF7])
+}
+
 @Test func otherSysExIsNotOurs() {
     #expect(throws: LinkError.notOurs) { try LinkDecoder.decode([0xF0, 0x7E, 0x7F, 0x06, 0x01, 0xF7]) }
     #expect(throws: LinkError.notOurs) { try LinkDecoder.decode([0xF0, 0x22, 0x24, 0x35, 0x7D, 0xF7]) }

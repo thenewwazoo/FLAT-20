@@ -37,7 +37,8 @@ static ms20_patch_t audio_patch[2];
 static volatile uint32_t audio_patch_idx;
 static struct { uint8_t on, c, end, k, m, j; } bump;   /* the patch page's last plug out of its jack (plug_end) */
 static ms20_ctl_t ctl;
-static volatile uint32_t cpu_peak;              /* the render's time for 256 frames, of 5800 us */
+static volatile uint32_t cpu_peak;              /* the render's time for 256 frames, of 5800 us: the screen's, each 500 ms */
+static volatile uint32_t cpu_link;              /* ... the link's (STATE's cpu): since the computer's last CPU message */
 static uint8_t syn_ok;
 
 static void patch_commit(void)
@@ -89,6 +90,8 @@ static void app_audio(int32_t *out, uint32_t n)
         if (acc_n >= 256u) {
             if (acc_us > cpu_peak)
                 cpu_peak = acc_us;
+            if (acc_us > cpu_link)
+                cpu_link = acc_us;
             acc_us = acc_n = 0;
         }
     }
@@ -1312,6 +1315,11 @@ static void midi_in(void)
 /* the panel on the computer patching: a whole new set of cables (ms20_link.h); as a knob moved over MIDI would be */
 static int app_sysex(const uint8_t *p, uint32_t n)
 {
+    if (n >= 6u && p[0] == LINK_ID && p[5] == LINK_CPU) {
+        if (!link_cpu_take(p, n))
+            cpu_link = 0;                       /* (the computer measures from now: STATE's cpu) */
+        return 1;
+    }
     if (n < 6u || p[0] != LINK_ID || p[5] != LINK_CABLES)
         return 0;                               /* not ours: the update code's, or nobody's */
     if (!link_cables_take(p, n, patch.cable)) {
@@ -1387,13 +1395,13 @@ static void link_service(uint32_t now, uint32_t page, uint32_t sel, uint32_t fin
     l.button = (uint8_t)(ctl.button != 0u);
     l.lamps = syn.lamp;
     if (!primed || memcmp(&sent, &patch, sizeof patch) || memcmp(&sent_m, &m, sizeof m)) {
-        if ((!primed || now - t_state >= 30u) && !sysex_send(b, link_state(b, &patch, &m))) {
+        if ((!primed || now - t_state >= 30u) && !sysex_send(b, link_state(b, &patch, &m, cpu_link))) {
             memcpy(&sent, &patch, sizeof patch);
             sent_m = m;
             t_state = beat_state = now;
             primed = 1;
         }
-    } else if (now - beat_state >= 1000u && !sysex_send(b, link_state(b, &patch, &m))) {
+    } else if (now - beat_state >= 1000u && !sysex_send(b, link_state(b, &patch, &m, cpu_link))) {
         beat_state = now;
     }
     if (memcmp(&sent_l, &l, sizeof l)) {

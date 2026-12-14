@@ -6,10 +6,18 @@
  *   F0 7D 46 32 30 VER TYPE ... F7          (7D: non-commercial SysEx ID; "F20"; VER: LINK_VERSION)
  *
  *   TYPE 1, STATE   NPARAM NSRC NDST  p[NPARAM]  f[NPARAM]  (jack jack) x NCABLE  preset flags octave+3  name[12]
+ *                   cpu_hi cpu_lo
  *                   p: knobs 0..127; f: each knob's sixteenths past p (0..15, ms20_patch_t.f; SEL held, NRPN).
  *                   jack IDs: 0 = unconnected, 1..NSRC-1 = outputs (SRC_*), NSRC..NJACK-1 = inputs (NSRC-1 + DST_*).
  *                   One zero end = dummy plug; both zero = empty slot.
  *                   flags: bit 0 = HOLD active, bit 1 = patch modified, bit 2 = firmware accepts CABLES.
+ *                   cpu: the audio render's longest 256-frame block since boot or the host's last CPU message, in us
+ *                   (cpu_hi << 7 | cpu_lo, 0..16383, held at 16383); of LINK_CPU_BUDGET_US (256 frames at 44.1 kHz):
+ *                   100 % is a dropout. The screen's "CPU nn%" is its own half-second window, apart from this one.
+ *                   A change in cpu alone sends no STATE: it rides on the next one (on a change, or the 1 s beat).
+ *                   cpu was added within version 3, at the end: STATE may grow at its end within a version, so a host
+ *                   reads the fields it knows and lets more be (one without cpu: firmware from before it; the Mac app
+ *                   from before it refused the longer STATE as malformed).
  *   TYPE 2, LIVE    gate note wheel_hi wheel_lo button lamps
  *                   gate: key active (or held); note: 0..127 active note (127 with gate=0 means none);
  *                   wheel: (wheel + 127) as 14-bit value (-127..127 = -5..+5 V);
@@ -21,6 +29,9 @@
  *   TYPE 3, CABLES  (host -> FM-1) NSRC NDST  (jack jack) x NCABLE
  *                   Full patch panel state. Accepted only if all jack IDs are valid, no jack is used twice,
  *                   and no cable connects a jack to itself. Firmware responds with a STATE message.
+ *   TYPE 5, CPU     (host -> FM-1) no payload: STATE's cpu starts over from 0 (a host measures the load of an interval:
+ *                   CPU, wait, then the next STATE's cpu). No reply. Added within version 3: firmware before it lets
+ *                   it be.
  *
  * All payload bytes are 7-bit clean (knobs 0..127 and 0..15, ASCII name). NPARAM/NSRC/NDST let the host
  * detect schema mismatches. Bump LINK_VERSION on wire format changes. */
@@ -34,9 +45,12 @@
 #define LINK_LIVE 2u
 #define LINK_CABLES 3u
 #define LINK_VIEW 4u
+#define LINK_CPU 5u
+#define LINK_CPU_LEN (7u + 1u)
+#define LINK_CPU_BUDGET_US 5800u    /* (STATE's cpu: the time for 256 frames at 44.1 kHz, 5805 us, as the screen counts it) */
 #define LINK_CABLES_LEN (7u + 2u + 2u * MS_NCABLE + 1u)
 #define LINK_TAKES_CABLES 4u    /* (STATE's flag) */
-#define LINK_STATE_LEN (7u + 3u + 2u * MS_NPARAM + 2u * MS_NCABLE + 3u + 12u + 1u)
+#define LINK_STATE_LEN (7u + 3u + 2u * MS_NPARAM + 2u * MS_NCABLE + 3u + 12u + 2u + 1u)
 #define LINK_LIVE_LEN (7u + 6u + 1u)
 #define LINK_VIEW_LEN (7u + 3u + 1u)
 #define LINK_MAX LINK_STATE_LEN
@@ -66,8 +80,8 @@ static uint32_t link_head(uint8_t *o, uint32_t type)
     return 7u;
 }
 
-/* Encode STATE message into o (LINK_STATE_LEN bytes); returns byte count. */
-static uint32_t link_state(uint8_t *o, const ms20_patch_t *p, const link_meta_t *m)
+/* Encode STATE message into o (LINK_STATE_LEN bytes); returns byte count. cpu: the render's peak, us */
+static uint32_t link_state(uint8_t *o, const ms20_patch_t *p, const link_meta_t *m, uint32_t cpu)
 {
     uint32_t n = link_head(o, LINK_STATE), i;
     o[n++] = (uint8_t)MS_NPARAM;
@@ -95,6 +109,10 @@ static uint32_t link_state(uint8_t *o, const ms20_patch_t *p, const link_meta_t 
                 o[n - 12u + i] = 0;
             break;
         }
+    if (cpu > 16383u)
+        cpu = 16383u;
+    o[n++] = (uint8_t)(cpu >> 7);
+    o[n++] = (uint8_t)(cpu & 0x7Fu);
     o[n++] = 0xF7u;
     return n;
 }
@@ -123,6 +141,13 @@ static int link_cables_take(const uint8_t *p, uint32_t n, uint8_t c[MS_NCABLE][2
         c[i][1] = t[i][1];
     }
     return 0;
+}
+
+/* Is a payload (excluding F0/F7) a CPU message? 0 if so, -1 if not. */
+static int link_cpu_take(const uint8_t *p, uint32_t n)
+{
+    return n == LINK_CPU_LEN - 2u && p[0] == LINK_ID && p[1] == 0x46u && p[2] == 0x32u && p[3] == 0x30u &&
+           p[4] == LINK_VERSION && p[5] == LINK_CPU ? 0 : -1;
 }
 
 /* Encode LIVE message into o (LINK_LIVE_LEN bytes); returns byte count. */

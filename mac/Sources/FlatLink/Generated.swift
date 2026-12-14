@@ -9,6 +9,10 @@ public enum LinkFormat {
     public static let view: UInt8 = 4
     /// computer -> FM-1: the whole patch panel
     public static let cableSet: UInt8 = 3
+    /// computer -> FM-1: STATE's cpu starts over
+    public static let cpuReset: UInt8 = 5
+    /// STATE's cpu is of this: the render's time for 256 frames, us (100 % is a dropout)
+    public static let cpuBudgetMicros = 5800
     /// STATE's flag: this firmware takes CABLES
     public static let takesCables: UInt8 = 4
     public static let cables = 8
