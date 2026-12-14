@@ -215,7 +215,7 @@ drops out. `flat20.c` saves 2 s after the last change, once the sound is silent.
 | | | |
 | --- | --- | --- |
 | Code + constants | 568 KB | runs straight from flash (`const` tables cost no RAM) |
-| RAM `.data` + `.bss` | 96 KB | your globals and statics |
+| RAM `.ram_code` + `.data` + `.bss` | 96 KB | the audio interrupt's code (`FM1_HOT`, below), your globals and statics |
 | Pool | 336 KB | big buffers, zeroed at boot: `static int16_t delay[65536] __attribute__((section(".pool")));` |
 | Stack | 24 KB | keep big arrays off it: `static` |
 
@@ -230,6 +230,10 @@ simply finds its own magic missing and starts fresh. To store elsewhere, change 
 
 `./build.sh` takes `--release X.Y`. `FLAT20_DEFS="-DFELUCCA_UAC=0" ./build.sh` adds defines for a test build, and
 `FLAT20_CPU` replaces the CPU flags (`-mcpu=r3 -mfprev1 -ffp-contract=off`).
+`FLAT20_RAMCODE=0` keeps the audio interrupt's code in flash (default 1: `FM1_HOT`, hal/fm1_cc.h, puts `fm1_alnk0_irq`,
+`app_audio`, `ms20_render` and their helpers in RAM, `.ram_code`, copied there at boot); `FLAT20_RAMDATA=1` puts the
+tables they read (`FM1_HOTDATA`) in RAM too. Code in `.ram_code` calls only `.ram_code` and is entered from flash only
+through a pointer (a direct call does not reach that far): the build checks both.
 In platform.c (or before `#include "platform.c"` where it says `#ifndef`):
 
 | | | |

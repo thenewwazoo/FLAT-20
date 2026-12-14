@@ -51,7 +51,7 @@ static void patch_commit(void)
     audio_patch_idx = next;
 }
 
-static void app_audio(int32_t *out, uint32_t n)
+static FM1_HOT void app_audio(int32_t *out, uint32_t n)
 {
     static float buf[256];
     uint32_t i;

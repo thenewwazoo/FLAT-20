@@ -20,3 +20,27 @@
 #if BOARD_SMK37 && !defined(SMK_MODEL)
 #define SMK_MODEL "SMK-37 Pro"
 #endif
+
+/* FM1_HOT: the audio interrupt's code (fm1_alnk0_irq, app_audio, ms20_render and what they call), run from main RAM:
+ * app.ld's .ram_code, linked in RAM, loaded behind .text in XIP and copied by fm1_cstart with .data. FM1_HOTDATA: the
+ * constant tables it reads each sample (app.ld's .ram_rodata, inside .data's copy). build.py sets FM1_RAMCODE and
+ * FM1_RAMDATA (FLAT20_RAMCODE, FLAT20_RAMDATA); with either 0 its part stays in XIP as before. RAM code is out of
+ * a direct call's reach from XIP and back (fm1_flash.h): it calls only RAM code, and XIP enters it only through a
+ * pointer (hal/fm1_isr.S's isr_alnk0); build.py checks both. Unlike .ram_text it may call (its callees are RAM too),
+ * but it is not for code that runs with the flash off: it may read XIP constants. */
+#ifndef FM1_RAMCODE
+#define FM1_RAMCODE 0
+#endif
+#ifndef FM1_RAMDATA
+#define FM1_RAMDATA 0
+#endif
+#if FM1_RAMCODE
+#define FM1_HOT __attribute__((section(".ram_code")))
+#else
+#define FM1_HOT
+#endif
+#if FM1_RAMDATA
+#define FM1_HOTDATA __attribute__((section(".ram_rodata")))
+#else
+#define FM1_HOTDATA
+#endif

@@ -27,7 +27,8 @@ static inline void fm1_time_init(void)
     FM1_T4_CON = (2u << 2) | 1u | (1u << 14);
 }
 
-static inline uint32_t fm1_ticks(void) { return FM1_T4_CNT; }
+/* (inlined by force: the audio interrupt in RAM uses it too, and does not inline across sections: fm1_cc.h FM1_HOT) */
+static inline __attribute__((always_inline)) uint32_t fm1_ticks(void) { return FM1_T4_CNT; }
 
 /* Microseconds, wrapping every ~178.9 s. */
 static inline uint32_t fm1_micros(void) { return FM1_T4_CNT / FM1_TICKS_PER_US; }

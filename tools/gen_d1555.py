@@ -60,7 +60,7 @@ def table():
             cur = '   '
         cur += ' ' + n + ','
     lines.append(cur.rstrip().rstrip(','))
-    return 'static const float MS20_LW[%d] = {    /* ln W(e^t): t = -16 + k / 2 (k < 96), 32 + 4 (k - 96); c0 + s (c1 + s (c2 + s c3)) */\n%s};' % (4 * len(p), '\n'.join(lines))
+    return 'static FM1_HOTDATA const float MS20_LW[%d] = {    /* ln W(e^t): t = -16 + k / 2 (k < 96), 32 + 4 (k - 96); c0 + s (c1 + s (c2 + s c3)) */\n%s};' % (4 * len(p), '\n'.join(lines))
 
 
 def evaluate(p, t):

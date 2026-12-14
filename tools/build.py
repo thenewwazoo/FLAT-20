@@ -5,6 +5,9 @@
 
   tools/build.py [--release X.Y[.Z][-suffix]]
 
+FLAT20_RAMCODE=0 keeps the audio interrupt's code in XIP (default 1: in RAM, app.ld .ram_code);
+FLAT20_RAMDATA=1 puts its constant tables in RAM too (default 0: in XIP). hal/fm1_cc.h, FM1_HOT.
+
 Outputs in build/: flat20.bin (app), loader/ota.bin (update loader),
 flat20.fwsc (package). See docs/BUILDING.md for the toolchain and the SDK.
 
@@ -164,24 +167,37 @@ def stamp():
     return "0x" + h.hexdigest()[:8] + "u"
 
 
+def layout(name, default):
+    v = os.environ.get(name, default)
+    if v not in ("0", "1"):
+        raise SystemExit(f"{name}={v}: 0 or 1")
+    return int(v)
+
+
+RAMCODE = layout("FLAT20_RAMCODE", "1")   # the audio interrupt's code in RAM (FM1_HOT, .ram_code)
+RAMDATA = layout("FLAT20_RAMDATA", "0")   # ... and the tables it reads each sample (FM1_HOTDATA, .ram_rodata)
+LAYOUT = [f"-DFM1_RAMCODE={RAMCODE}", f"-DFM1_RAMDATA={RAMDATA}"]
+
+
 def build_app():
-    flags = [*CFLAGS, "-Ifirmware/hal", "-Ifirmware/src", "-Ifirmware/gen", f'-DFELUCCA_ID="{PRODUCT}"',
+    flags = [*LAYOUT, *CFLAGS, "-Ifirmware/hal", "-Ifirmware/src", "-Ifirmware/gen", f'-DFELUCCA_ID="{PRODUCT}"',
              f'-DAPP_VER="{VERSION or "0.0"}"', f"-DFLAT20_STAMP={stamp()}"]
     flags += os.environ.get("FLAT20_DEFS", "").split()   # (a test build: FLAT20_DEFS=-DFELUCCA_UAC=0 ./build.sh)
     cmds = [("cc", "-c", FW / "crt0.S", "-o", OUT / "crt0.o"),
             ("cc", "-c", FW / "hal" / "fm1_vec.S", "-o", OUT / "fm1_vec.o"),
-            ("cc", "-c", FW / "hal" / "fm1_isr.S", "-o", OUT / "fm1_isr.o"),
+            ("cc", *LAYOUT, "-c", FW / "hal" / "fm1_isr.S", "-o", OUT / "fm1_isr.o"),
             ("cc", *os.environ.get("FLAT20_CPU", "-mcpu=r3 -mfprev1 -ffp-contract=off").split(), *flags, "-c", FW / "src" / "flat20.c", "-o", OUT / "flat20.o")]
     tc_all(*cmds)
     elf = OUT / "flat20.elf"
     ld = FW / "app.ld"
     tc("pi32v2/bin/ld", "--gc-sections", "-e", "_start", "-T", ld, OUT / "crt0.o", OUT / "fm1_vec.o",
        OUT / "fm1_isr.o", OUT / "flat20.o", "-o", elf)
-    for sect in ("text.bin", "data.bin", "ramtext.bin"):
+    for sect in ("text.bin", "data.bin", "ramtext.bin", "ramcode.bin"):
         (OUT / sect).unlink(missing_ok=True)
     *_, syms, dis, rt = tc_all(("common/bin/objcopy", "-O", "binary", "-j", ".text", elf, OUT / "text.bin"),
                                ("common/bin/objcopy", "-O", "binary", "-j", ".data", elf, OUT / "data.bin"),
                                ("common/bin/objcopy", "-O", "binary", "-j", ".ram_text", elf, OUT / "ramtext.bin"),
+                               ("common/bin/objcopy", "-O", "binary", "-j", ".ram_code", elf, OUT / "ramcode.bin"),
                                ("common/bin/objdump", "-t", elf),
                                ("common/bin/objdump", "-d", elf),
                                ("common/bin/objdump", "-d", "-j", ".ram_text", elf))
@@ -190,8 +206,8 @@ def build_app():
     def symv(name):
         return int(re.search(r"^([0-9a-f]+) .*\s" + name + r"$", syms, re.M).group(1), 16)
     img = bytearray((OUT / "text.bin").read_bytes())
-    # .ram_text and .data follow .text at their load addresses; crt0 copies them by words
-    for sect, lname in (("ramtext.bin", "_rt_load"), ("data.bin", "_data_load")):
+    # .ram_text, .ram_code and .data follow .text at their load addresses (in this order); fm1_cstart copies them by words
+    for sect, lname in (("ramtext.bin", "_rt_load"), ("ramcode.bin", "_rc_load"), ("data.bin", "_data_load")):
         load = symv(lname)
         if load % 4:
             raise SystemExit(f"{lname} {load:#x} is not word aligned")
@@ -232,11 +248,39 @@ def check(img, syms, dis, rt):
     def sym(name):
         mm = re.search(r"^([0-9a-f]+) .*\s" + name + r"$", syms, re.M)
         return int(mm.group(1), 16) if mm else 0
+    # .ram_code (FM1_HOT) is out of a direct call's reach from XIP and back (hal/fm1_flash.h): it calls only itself
+    # and XIP enters it only through a pointer. (A call right after an unknown instruction is the second half of an
+    # FPU instruction objdump does not know, not a call.)
+    rc0, rc1 = sym("_rc_start"), sym("_rc_end")
+    cross, prev = [], ""
+    for ln in dis.splitlines():
+        mm = LINE.match(ln)
+        if not mm:
+            continue
+        c = re.search(r"\bcall -?\d+ <([^:>]*): ([0-9a-f]+) >", mm.group(3))
+        if c and "unknown instruction" not in prev:
+            at, to = int(mm.group(1), 16), int(c.group(2), 16)
+            if (rc0 <= at < rc1) != (rc0 <= to < rc1):
+                cross.append(f"{at:#x} -> {c.group(1).strip()}")
+        prev = mm.group(3)
+    if cross:
+        errors.append(f"direct calls between .ram_code and the rest: {cross[:4]}")
+    if RAMCODE:
+        for fn in ("fm1_alnk0_irq", "ms20_render"):
+            if not rc0 <= sym(fn) < rc1:
+                errors.append(f"{fn} is not in .ram_code (FLAT20_RAMCODE=1)")
+    rro = sym("_rro_end") - sym("_rro_start")
+    if RAMDATA and not rro:
+        errors.append(".ram_rodata is empty (FLAT20_RAMDATA=1)")
+    notes.append(f"layout: audio code in {'RAM' if RAMCODE else 'XIP'} (FLAT20_RAMCODE={RAMCODE}), its tables in "
+                 f"{'RAM' if RAMDATA else 'XIP'} (FLAT20_RAMDATA={RAMDATA}); .ram_code {rc1 - rc0} B at {rc0:#x}, "
+                 f".ram_rodata {rro} B, .data {sym('_data_end') - sym('_data_start')} B, "
+                 f".bss {sym('_bss_end') - sym('_bss_start')} B")
     ram = sym("_bss_end") - 0x01C08000
     pool = sym("_pool_end") - 0x01C20000
-    notes.append(f"image {len(img)} B of {APP_SLOT}; RAM .data+.bss {ram} B of 98304; pool {pool} B of 344064")
+    notes.append(f"image {len(img)} B of {APP_SLOT}; RAM .ram_code+.data+.bss {ram} B of 98304; pool {pool} B of 344064")
     if ram > 96 * 1024:
-        errors.append(f"RAM .data+.bss {ram} B > 96 KiB")
+        errors.append(f"RAM .ram_code+.data+.bss {ram} B > 96 KiB")
     return errors, notes
 
 

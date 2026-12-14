@@ -23,6 +23,15 @@
 #ifndef MS20_H
 #define MS20_H
 #include <stdint.h>
+/* FM1_HOT: the FM-1's build runs the render from RAM (hal/fm1_cc.h); elsewhere it is nothing. The compiler does not
+ * inline across sections, so every helper of the render carries it too; ms20_knob and ms20_set_knob, which the main
+ * loop uses as well, are inlined by force instead. */
+#ifndef FM1_HOT
+#define FM1_HOT
+#endif
+#ifndef FM1_HOTDATA
+#define FM1_HOTDATA
+#endif
 
 #define MS_OUT_FS 44100.0f                          /* what ms20_render gives */
 #define MS_FS 88200.0f                              /* what the voice runs at */
@@ -73,12 +82,12 @@ typedef struct {
 #define MS_FINE 16u
 #define MS_KNOB_MAX (127u * MS_FINE)
 /* a knob in sixteenths of a step, 0 .. MS_KNOB_MAX; and the other way, clamped */
-static inline uint32_t ms20_knob(const ms20_patch_t *pt, uint32_t i)
+static inline __attribute__((always_inline)) uint32_t ms20_knob(const ms20_patch_t *pt, uint32_t i)
 {
     uint32_t v = (uint32_t)pt->p[i] * MS_FINE + (pt->f[i] & (MS_FINE - 1u));
     return v > MS_KNOB_MAX ? MS_KNOB_MAX : v;
 }
-static inline void ms20_set_knob(ms20_patch_t *pt, uint32_t i, int32_t v)
+static inline __attribute__((always_inline)) void ms20_set_knob(ms20_patch_t *pt, uint32_t i, int32_t v)
 {
     v = v < 0 ? 0 : v > (int32_t)MS_KNOB_MAX ? (int32_t)MS_KNOB_MAX : v;
     pt->p[i] = (uint8_t)((uint32_t)v / MS_FINE);
@@ -197,12 +206,12 @@ typedef struct {
 } ms20_t;
 
 /* ---- arithmetic without libm */
-static inline float ms_clamp(float x, float a, float b) { return x < a ? a : x > b ? b : x; }
+static inline FM1_HOT float ms_clamp(float x, float a, float b) { return x < a ? a : x > b ? b : x; }
 
 /* 2^x, relative error below 2e-7 (single precision, from -60 to 60), and rising. 2^f on 0 .. 1 is a polynomial of degree
  * 5 fitted for the least relative error there with 2^1 exact (so 2^x is continuous across the integers); it was the Taylor
  * series to degree 7: 7.5e-7 (0.0012 cents short of the octave as f -> 1), and two products and sums longer */
-static inline float ms_exp2(float x)
+static inline FM1_HOT float ms_exp2(float x)
 {
     union { float f; uint32_t u; } s;
     int32_t i;
@@ -216,7 +225,7 @@ static inline float ms_exp2(float x)
     return s.f * (1.f + f * (0.693151739f + f * (0.240159272f + f * (0.0558186755f + f * (0.00899099586f + f * 0.00187931827f)))));
 }
 
-static inline float ms_log2(float x)                /* x > 0: log2 x, absolute error below 2e-5 */
+static inline FM1_HOT float ms_log2(float x)                /* x > 0: log2 x, absolute error below 2e-5 */
 {
     union { float f; uint32_t u; } s;
     float e, t;
@@ -227,7 +236,7 @@ static inline float ms_log2(float x)                /* x > 0: log2 x, absolute e
     return e + t * (1.44188f + t * (-0.7088652f + t * (0.4152456f + t * (-0.1935165f + t * 0.04526829f))));
 }
 
-static inline float ms_tan(float x)                 /* 0 <= x < 1.4: Pade (5, 4), error below 1e-4 */
+static inline FM1_HOT float ms_tan(float x)                 /* 0 <= x < 1.4: Pade (5, 4), error below 1e-4 */
 {
     float x2 = x * x;
     return x * (945.f - 105.f * x2 + x2 * x2) / (945.f - 420.f * x2 + 15.f * x2 * x2);
@@ -236,17 +245,17 @@ static inline float ms_tan(float x)                 /* 0 <= x < 1.4: Pade (5, 4)
 /* ---- Potentiometer tapers
  * "B" pots are linear. "A" pots (times, modulation intensities, VCO levels, VOLUME) use a standard
  * 15% midpoint audio taper (giving 0.17 s EG2 decay at 1.6, matching MS-20 mini measurements). */
-static inline float ms_taper(float v) { return (ms_exp2(v * 5.0048f) - 1.f) * (1.f / 31.11f); }
+static inline FM1_HOT float ms_taper(float v) { return (ms_exp2(v * 5.0048f) - 1.f) * (1.f / 31.11f); }
 /* an RC's step a sample: the pot's `r_max` ohms at 10, `r_min` in series, a capacitor of `c` farads */
-static inline float ms_rc(float v, float r_max, float r_min, float c) { return 1.f / (1.f + (ms_taper(v) * r_max + r_min) * c * MS_FS); }
+static inline FM1_HOT float ms_rc(float v, float r_max, float r_min, float c) { return 1.f / (1.f + (ms_taper(v) * r_max + r_min) * c * MS_FS); }
 /* an intensity pot (100 k, A) whose wiper feeds a summing resistor of 100 k * `load`: what reaches the sum, of what a
  * wire in the pot's place would give. The load bends the taper further. */
-static inline float ms_amount(float v, float load) { float a = ms_taper(v); return a / (1.f + a * (1.f - a) / load); }
+static inline FM1_HOT float ms_amount(float v, float load) { float a = ms_taper(v); return a / (1.f + a * (1.f - a) / load); }
 /* a level pot (100 k, A) fed from a source of `rs` (in units of 100 k), its wiper into the mixer's 100 k */
-static inline float ms_level(float v, float rs) { float a = ms_taper(v), p = a / (a + 1.f); return p / (rs + 1.f - a + p); }
+static inline FM1_HOT float ms_level(float v, float rs) { float a = ms_taper(v), p = a / (a + 1.f); return p / (rs + 1.f - a + p); }
 /* PEAK (VR19 / VR22, 10 k B, with 2.2 k from its top to its wiper) into R106 5.6 k + R107 220: the part of the
  * filter's output that reaches the bottom of the 3300 p capacitor. 1 / 26.5 at 10. */
-static inline float ms20_peak(float v)
+static inline FM1_HOT float ms20_peak(float v)
 {
     float top = (1.f - v) * 10e3f, bot = v * 10e3f;
     top = top * 2.2e3f / (top + 2.2e3f);
@@ -322,7 +331,7 @@ static inline float ms20_peak(float v)
  * strays from exp x by 5e-7 on the average, 7e-6 at the most (the torture patches, the demo pieces: ms_exp2's own error
  * is 7.5e-7), which moves y by a few of its last bits.
  * (Inline in both places: a call costs the FM-1 its registers saved and restored, and hp is then a constant) */
-static inline __attribute__((always_inline)) float ms20_k35(ms20_k35_t *f, float in, float P1, float P2, float beta, int hp, int fresh)
+static inline FM1_HOT __attribute__((always_inline)) float ms20_k35(ms20_k35_t *f, float in, float P1, float P2, float beta, int hp, int fresh)
 {
     float z1 = (hp ? f->va : in + f->va) * (-0.5f * MS20_K35_ASYM / 0.02585f);
     float z2 = (f->va + f->vb) * (-0.5f * MS20_K35_ASYM / 0.02585f);
@@ -377,7 +386,7 @@ static inline __attribute__((always_inline)) float ms20_k35(ms20_k35_t *f, float
 }
 
 /* ---- oscillators: a 32-bit phase, polyBLEP at the steps */
-static inline float ms_blep(uint32_t ph, uint32_t inc)   /* the correction around a step at phase 0 */
+static inline FM1_HOT float ms_blep(uint32_t ph, uint32_t inc)   /* the correction around a step at phase 0 */
 {
     float t, dt = (float)(inc >> 8);
     if (ph < inc) {
@@ -390,15 +399,15 @@ static inline float ms_blep(uint32_t ph, uint32_t inc)   /* the correction aroun
     }
     return 0.f;
 }
-static inline float ms_saw(uint32_t ph, uint32_t inc)    /* -1..1, rising */
+static inline FM1_HOT float ms_saw(uint32_t ph, uint32_t inc)    /* -1..1, rising */
 {
     return (float)(int32_t)(ph - 0x80000000u) * (1.f / 2147483648.f) - ms_blep(ph, inc);
 }
-static inline float ms_pulse(uint32_t ph, uint32_t inc, uint32_t w)   /* high for the first w of the cycle */
+static inline FM1_HOT float ms_pulse(uint32_t ph, uint32_t inc, uint32_t w)   /* high for the first w of the cycle */
 {
     return (ph < w ? 1.f : -1.f) + ms_blep(ph, inc) - ms_blep(ph - w, inc);
 }
-static inline float ms_noise(uint32_t *s)           /* white, -1..1 */
+static inline FM1_HOT float ms_noise(uint32_t *s)           /* white, -1..1 */
 {
     *s ^= *s << 13;
     *s ^= *s >> 17;
@@ -409,7 +418,7 @@ static inline float ms_noise(uint32_t *s)           /* white, -1..1 */
 /* VCO 1 triangle: full-wave rectified sawtooth with diodes D2/D3 in series, flattening one peak around 0 V.
  * Table maps |saw| (0..3.84 V, 64 steps) to voltage after diode drop into 100 k: v + nVT ln(1 + v / (100 k Is)) = |saw|,
  * D2 / D3 1S1555s (D1555_IS, D1555_NVT; it was a 1N4148's law, Is 2.52 nA, n 1.752: 3.409 V at the top, now 3.424) */
-static const float MS20_TRI[66] = {
+static FM1_HOTDATA const float MS20_TRI[66] = {
     0.0000f, 0.0009f, 0.0039f, 0.0128f, 0.0322f, 0.0627f, 0.1013f, 0.1453f, 0.1927f, 0.2425f, 0.2939f, 0.3465f, 0.4001f,
     0.4544f, 0.5093f, 0.5647f, 0.6205f, 0.6766f, 0.7331f, 0.7897f, 0.8466f, 0.9037f, 0.9610f, 1.0184f, 1.0759f, 1.1336f,
     1.1914f, 1.2493f, 1.3072f, 1.3653f, 1.4234f, 1.4816f, 1.5399f, 1.5983f, 1.6567f, 1.7151f, 1.7736f, 1.8322f, 1.8908f,
@@ -441,7 +450,7 @@ static const float MS20_TRI[66] = {
  * down to the root monotonically); four steps: the current within 0.01 % from 0.1 V to 25 V across 1 k .. 7 k (three,
  * from the log bound alone, gave a negative current at 0.2 .. 0.35 V, where the bound is past a). ms_d1555t's, past its
  * table */
-static inline float ms_d1555(float a, float r)
+static inline FM1_HOT float ms_d1555(float a, float r)
 {
     float x = D1555_NVT * 0.6931472f * ms_log2(1.f + a / (r * D1555_IS)), e;
     uint32_t it;
@@ -462,7 +471,7 @@ static inline float ms_d1555(float a, float r)
  * under 1.1e-7 of its own scale: x is a (within 5 nV); past the table (16 V and more across 7 k) the Newton.
  * ms_d1555_r: what the table wants of r, worked out where r is set (a block, the sets); ms_ln: a log to its last bit
  * (2e-6 at 1e-8) for it, ms_log2 and a Newton step on 2^y = x */
-static const float MS20_LW[736] = {    /* ln W(e^t): t = -16 + k / 2 (k < 96), 32 + 4 (k - 96); c0 + s (c1 + s (c2 + s c3)) */
+static FM1_HOTDATA const float MS20_LW[736] = {    /* ln W(e^t): t = -16 + k / 2 (k < 96), 32 + 4 (k - 96); c0 + s (c1 + s (c2 + s c3)) */
     -1.60000000e+1f, 4.99999940e-1f, -1.37071385e-8f, -3.02922709e-9f, -1.55000000e+1f, 4.99999911e-1f, -2.25992380e-8f,
     -4.99435249e-9f, -1.50000000e+1f, 4.99999851e-1f, -3.72598343e-8f, -8.23427904e-9f, -1.45000010e+1f, 4.99999762e-1f,
     -6.14310309e-8f, -1.35760079e-8f, -1.40000010e+1f, 4.99999583e-1f, -1.01282538e-7f, -2.23829701e-8f,
@@ -569,8 +578,8 @@ static const float MS20_LW[736] = {    /* ln W(e^t): t = -16 + k / 2 (k < 96), 3
     4.65124685e-7f, 5.88086557e+0f, 1.11383647e-2f, -6.18551203e-5f, 4.49915547e-7f, 5.89194250e+0f, 1.10160047e-2f,
     -6.05054993e-5f, 4.35361926e-7f, 5.90289879e+0f, 1.08963000e-2f, -5.91995340e-5f, 4.21428894e-7f, 5.91373634e+0f,
     1.07791647e-2f, -5.79353618e-5f, 4.08083707e-7f, 5.92445755e+0f, 1.06645180e-2f, -5.67112220e-5f, 3.95295729e-7f};
-static inline float ms_ln(float x) { float y = ms_log2(x); return (y + (x * ms_exp2(-y) - 1.f) * 1.442695f) * 0.6931472f; }
-static inline ms_dr_t ms_d1555_r(float r)
+static inline FM1_HOT float ms_ln(float x) { float y = ms_log2(x); return (y + (x * ms_exp2(-y) - 1.f) * 1.442695f) * 0.6931472f; }
+static inline FM1_HOT ms_dr_t ms_d1555_r(float r)
 {
     ms_dr_t d;
     float rho = r * (D1555_IS / D1555_NVT);
@@ -579,7 +588,7 @@ static inline ms_dr_t ms_d1555_r(float r)
     d.tr = d.lr + rho;
     return d;
 }
-static inline float ms_d1555t(float a, const ms_dr_t *d)
+static inline FM1_HOT float ms_d1555t(float a, const ms_dr_t *d)
 {
     float t = a * (1.f / D1555_NVT) + d->tr, q, s;
     const float *c;
@@ -590,7 +599,7 @@ static inline float ms_d1555t(float a, const ms_dr_t *d)
     s = q - (float)(int32_t)q;
     return D1555_NVT * (c[0] + s * (c[1] + s * (c[2] + s * c[3])) - d->lr);
 }
-static const float MS20_VCA[258] = {
+static FM1_HOTDATA const float MS20_VCA[258] = {
     -40.000f, -25.980f, -23.469f, -21.184f, -18.941f, -16.706f, -14.475f, -12.253f, -10.065f, -8.011f, -6.310f,
     -5.094f, -4.259f, -3.661f, -3.207f, -2.846f, -2.549f, -2.298f, -2.080f, -1.889f, -1.719f, -1.565f, -1.425f,
     -1.297f, -1.179f, -1.069f, -0.967f, -0.871f, -0.781f, -0.697f, -0.616f, -0.540f, -0.467f, -0.398f, -0.332f,
@@ -663,7 +672,7 @@ static const float MS20_VCA[258] = {
 #define NZ_R35 6.8e3f
 #define NZ_R28 220e3f
 #define NZ_C2 0.022e-6f
-static void ms20_noise_init(ms20_t *s)
+static FM1_HOT void ms20_noise_init(ms20_t *s)
 {
     float vc = (15.f * NZ_R33 + (NZ_H + 1.f) * NZ_R34 * NZ_VBE) / (NZ_R33 + (NZ_H + 1.f) * NZ_R34);
     float gm = NZ_H * (vc - NZ_VBE) / NZ_R33 * (1.f / 0.02585f);
@@ -683,7 +692,7 @@ static void ms20_noise_init(ms20_t *s)
     s->nz_gk = k / (1.f + k);
 }
 /* a sample of it, volts at IC4 pin 7: white -> TR2's pole -> C8 -> C6 (all linear, so their order is no matter) */
-static inline float ms20_noise(ms20_t *s)
+static inline FM1_HOT float ms20_noise(ms20_t *s)
 {
     float x = (ms_noise(&s->rng) + ms_noise(&s->rng)) * s->nz_g, v, y;
     float *z = s->nz_z;
@@ -773,7 +782,7 @@ static inline float ms20_noise(ms20_t *s)
  * The thresholds. A CD4007 / CD4069 inverter turns at half its supply, 7.5 V (A: the typical transfer curves are
  * centred there; the table bounds it to 2.5 .. 12.5 V). The diodes are 1S1555s (D1555_IS, D1555_NVT). */
 #define EG_VTH 7.5f
-static inline float eg_ron(float vgs)
+static inline FM1_HOT float eg_ron(float vgs)
 {
     return 1.f / (vgs < 10.f ? 2.5e-3f + (vgs - 5.f) * (2.6e-3f / 0.5f - 2.5e-3f) * 0.2f
                              : 2.6e-3f / 0.5f + (vgs - 10.f) * (6.8e-3f / 1.5f - 2.6e-3f / 0.5f) * 0.2f);
@@ -784,7 +793,7 @@ static inline float eg_ron(float vgs)
  * Is (e^t - 1 - t) ~ Is t^2 / 2 (t = u / nVT), under half a float's last bit (2^-25) of I0 while u is under
  * nVT 2^-24 (G + Is / nVT) / Is. Then u is I0 / (G + Is / nVT) to the last bit (a capacitor long empty, or a node held
  * near 0 V by a small resistance: DELAY or HOLD at 0) */
-static inline eg_dlin_t eg_dlin(float g)
+static inline FM1_HOT eg_dlin_t eg_dlin(float g)
 {
     eg_dlin_t d;
     float gl = g + D1555_IS / D1555_NVT;
@@ -794,7 +803,7 @@ static inline eg_dlin_t eg_dlin(float g)
     d.d = ms_d1555_r(d.ig);
     return d;
 }
-static inline float eg_diode(const eg_dlin_t *dl, float i0)
+static inline FM1_HOT float eg_diode(const eg_dlin_t *dl, float i0)
 {
     float ul = i0 * dl->il;
     if (i0 <= 0.f) return i0 * dl->ig;              /* (reverse: the diode carries nothing) */
@@ -875,7 +884,7 @@ static inline float eg_diode(const eg_dlin_t *dl, float i0)
  * EG1's DELAY (EG_R155): node Y over C39, read by IC19's Schmitt (pin 6 = (10 Y + its output) / 11). With Q20 off (g1),
  * R155 + VR27 from +15 V, R194 to C39 and the 11 M to the output; with Q20 on, X is down and VR27 and D25 take Y to it.
  * IC19's output high: the attack */
-static inline void eg1_delay(float *c39, uint8_t *e1g, uint32_t g1, float ga, float rp, const eg_dlin_t *dl)
+static inline FM1_HOT void eg1_delay(float *c39, uint8_t *e1g, uint32_t g1, float ga, float rp, const eg_dlin_t *dl)
 {
     float vo = *e1g ? 15.f : 0.f, y;
     if (g1)
@@ -887,7 +896,7 @@ static inline void eg1_delay(float *c39, uint8_t *e1g, uint32_t g1, float ga, fl
 }
 /* EG2's edge pulse (see EG_C40). Q22's collector, n1, is high while triggered (g2): C43 into R191 and D28 + R192 (D28
  * as at the 7.5 uA where pin 13 turns); returns the pulse, pin 13 over 7.5 V */
-static inline uint32_t eg2_edge(float *c43, uint32_t g2)
+static inline FM1_HOT uint32_t eg2_edge(float *c43, uint32_t g2)
 {
     float e, i43;
     if (g2) {
@@ -901,7 +910,7 @@ static inline uint32_t eg2_edge(float *c43, uint32_t g2)
 }
 /* EG1: C38 at +10 V at rest; IC19's output high lets it down to 0 V through ATTACK (ra), low back up through RELEASE
  * (rr). e1: 0 at rest, 1 at the top */
-static inline float eg1_step(float e1, uint32_t e1g, float ra, float rr)
+static inline FM1_HOT float eg1_step(float e1, uint32_t e1g, float ra, float rr)
 {
     if (e1g) e1 += (1.f - e1) * ra;
     else e1 -= e1 * rr;
@@ -910,7 +919,7 @@ static inline float eg1_step(float e1, uint32_t e1g, float ra, float rr)
 /* EG2 (C40): the attack toward 8.87 V while the latch (l) holds; then, the gate (g) on, to SUSTAIN's wiper; the gate off,
  * to ground. Returns the wiper as IC20a sees it: sus, moved by the decay current across sus_r (kw: its share). st: the
  * stage for the screen */
-static inline float eg2_step(float *e2, uint8_t *st, uint32_t l, uint32_t g, float sus, float kw, float ra, float rd, float rr)
+static inline FM1_HOT float eg2_step(float *e2, uint8_t *st, uint32_t l, uint32_t g, float sus, float kw, float ra, float rd, float rr)
 {
     float vw = sus;
     if (l) { *e2 += (EG_VA - *e2) * ra; *st = 1; }
@@ -926,7 +935,7 @@ static inline float eg2_step(float *e2, uint8_t *st, uint32_t l, uint32_t g, flo
     return vw;
 }
 
-static void ms20_init(ms20_t *s)
+static FM1_HOT void ms20_init(ms20_t *s)
 {
     uint32_t i;
     uint8_t *b = (uint8_t *)s;
@@ -1003,7 +1012,7 @@ static void ms20_init(ms20_t *s)
  * the conducting FET's side; up: Q17 (the rise, the gate's current against the divider's), else Q18. x the channel's
  * volts: the node's current law, I (1 + ra / rs + ra / RG) = vth / rs +- (13.5 - Vgf) / RG - x (1 / rs [+ 1 / RG
  * rising]), against the square law I = b x (2 Vo - x): concave and rising in x, so Newton from 0 climbs to it */
-static float ms20_mg_i(float vth, float rs, float ra, uint32_t up)
+static FM1_HOT float ms20_mg_i(float vth, float rs, float ra, uint32_t up)
 {
     const float b = MG_IDSS / (MG_VP * MG_VP), vo = MG_VP + MG_VGF, ig = (KT_VSAT - MG_VGF) / MG_RG;
     float d = 1.f + ra / rs + ra / MG_RG, k = vth / rs + (up ? -ig : ig), c = 1.f / rs + (up ? 1.f / MG_RG : 0.f), x = 0.f;
@@ -1018,7 +1027,7 @@ static float ms20_mg_i(float vth, float rs, float ra, uint32_t up)
  * voltage and impedance (normal broken). Connected jack groups resolve to sum(V / R) / sum(1 / R),
  * handling dummy plugs, the momentary switch, output loading, and arbitrary jack pairs uniformly.
  * Component values from the service manual (see docs/MS20-CIRCUIT.md). */
-static const float MS_ROUT[MS_NSRC] = {             /* ohms */
+static FM1_HOTDATA const float MS_ROUT[MS_NSRC] = {             /* ohms */
     [SRC_KBD_CV] = 100.f,                           /* R46 */
     [SRC_KBD_TRIG] = 1660.f,                        /* (ms20_rout: with D11; R82 4.3 k, R81 2.7 k) */
     [SRC_MG_TRI] = 1000.f,                          /* R144 */
@@ -1046,8 +1055,8 @@ static const float MS_ROUT[MS_NSRC] = {             /* ohms */
  * 2.35 k to ground that is always there. At v (0 .. 1) of the track: 1 k + (1 - v) 10 k above the wiper, v 10 k and the
  * 2.35 k below it */
 #define MS_PH_R (4.7e3f * 0.5f)
-static inline float ms20_vol_rs(float v) { return 1e3f + (1.f - v) * 10e3f; }
-static inline float ms20_vol_rp(float v) { float r = v * 10e3f; return r * MS_PH_R / (r + MS_PH_R); }
+static inline FM1_HOT float ms20_vol_rs(float v) { return 1e3f + (1.f - v) * 10e3f; }
+static inline FM1_HOT float ms20_vol_rp(float v) { float r = v * 10e3f; return r * MS_PH_R / (r + MS_PH_R); }
 /* LINE OUT: a mixer's line input, taken as 10 k, normalled to SIGNAL OUT (a lead in SIGNAL OUT: ms20_nets joins them
  * when nothing is in LINE OUT), so it loads VOLUME's wiper as a lead would. Its channel's gain (the FM-1's, no part of
  * the MS-20): VOLUME at 10 gives 10 / 11 of IC11's output at the FM-1's output, as FLAT-20 has always played it */
@@ -1055,8 +1064,8 @@ static inline float ms20_vol_rp(float v) { float r = v * 10e3f; return r * MS_PH
  * other on the output (through C16), and its wiper on the inverting input; R53 1 M and C17 100 p also from the output
  * to it. Turning it up moves resistance from the input's side to the feedback's: at k (0 .. 1) the input sees
  * R51 + (1 - k) 1 M to the virtual ground, the feedback is k 1 M || R53. Gain 0 at 0, 0.66 at 5, 2.2 at 8, 227 at 10. */
-static inline float ms20_esp_rin(float k) { return 2200.f + (1.f - k) * 1e6f; }
-static inline float ms20_esp_rf(float k) { return k * 1e6f / (k + 1.f); }
+static inline FM1_HOT float ms20_esp_rin(float k) { return 2200.f + (1.f - k) * 1e6f; }
+static inline FM1_HOT float ms20_esp_rf(float k) { return k * 1e6f / (k + 1.f); }
 /* ---- The ESP's filters (KLM-129). IC7's output (pin 7) through R55 680 over R56 1 k to ground: 0.595 of it behind
  * R55 || R56, 405 ohms, into LOW CUT, a unity-gain Sallen-Key high-pass on IC6a (pins 1-3, a follower): C12 .033 and
  * C10 .033 in series to pin 3; from between them R52 2 k and a gang of VR6 to IC6a's output, from pin 3 R45 2 k and
@@ -1099,11 +1108,11 @@ static inline float ms20_esp_rf(float k) { return k * 1e6f / (k + 1.f); }
 #define ESP_R54 10e3f
 #define ESP_CF 0.056e-6f                            /* C11, C6 */
 /* a section's companion conductance: C w0 / tan(w0 / 2 fs) */
-static inline float ms20_esp_g(float c, float w0) { return c * w0 / ms_tan(w0 * (0.5f / MS_FS)); }
+static inline FM1_HOT float ms20_esp_g(float c, float w0) { return c * w0 / ms_tan(w0 * (0.5f / MS_FS)); }
 /* the filters' constants for LOW CUT and HIGH CUT at lo, hi (0 .. 1): LOW CUT's resistance r (each side), its
  * capacitors' conductance g, ql, qs (ms20_esp_lc); HIGH CUT's r and its one-poles' k / (1 + k), k = tan(w0 / 2 fs);
  * the F-V low-pass's (ms20_esp_fv, on VR6's other gangs, so LOW CUT's knob) */
-static void ms20_esp_filters(ms20_espf_t *f, float lo, float hi)
+static FM1_HOT void ms20_esp_filters(ms20_espf_t *f, float lo, float hi)
 {
     float r = ESP_R2K + ESP_VR * ms_taper(1.f - lo), g, a, e;
     g = ms20_esp_g(ESP_CL, 1.f / (ESP_CL * ms_exp2(0.5f * ms_log2(r * (r + ESP_RS)))));   /* w0 = 1 / (C sqrt(R (R + Rs))) */
@@ -1138,7 +1147,7 @@ static void ms20_esp_filters(ms20_espf_t *f, float lo, float hi)
  * reciprocals of P's coefficient with the follower working and with IC6a at a rail (ms20_esp_filters). Node by node: at P,
  * C10's current is P / r, so B - P = u = P / (g r) + h2 / g; at A, (1 + g Rs) i1 = g (vg - B) - h1; at B, i1 = P / r +
  * (B - out) / r. Returns IC6a's output */
-static inline float ms20_esp_lc(float *st, float vg, const ms20_espf_t *f)
+static inline FM1_HOT float ms20_esp_lc(float *st, float vg, const ms20_espf_t *f)
 {
     const float g = f->lg, er = f->lir * f->le;    /* (1 + g Rs) / r */
     float h1 = g * st[0] + st[1], h2 = g * st[2] + st[3], b = h2 * f->lig, c = g * vg - h1 - h2;
@@ -1157,7 +1166,7 @@ static inline float ms20_esp_lc(float *st, float vg, const ms20_espf_t *f)
 }
 /* HIGH CUT, one section (IC6b; IC5a), a sample: (1 + s R C)^-2 as two trapezoidal one-poles (st: their states), vi
  * the section's input (an op-amp's output). Returns the follower's output */
-static inline float ms20_esp_hc(float *st, float vi, const ms20_espf_t *f)
+static inline FM1_HOT float ms20_esp_hc(float *st, float vi, const ms20_espf_t *f)
 {
     float v = (vi - st[0]) * f->hk, y = v + st[0];
     st[0] = y + v;
@@ -1174,7 +1183,7 @@ static inline float ms20_esp_hc(float *st, float vi, const ms20_espf_t *f)
  * rail (13.5 V), below the pulses' 15 V when they join: then C11 is on 13.5 V, not on pin 3, solved without the
  * follower. Each capacitor as s + k i (trapezoidal, prewarped at 1 / (C sqrt(R1 R2))), st their s; at pin 3 (P)
  * i2 = (X - P) / R2, at X i1 = (vin - X) / R1 - i2 */
-static inline float ms20_esp_fv(float *st, float vin, const ms20_espf_t *f)
+static inline FM1_HOT float ms20_esp_fv(float *st, float vin, const ms20_espf_t *f)
 {
     const float k = f->fk, q = k * f->fir1;
     float i2 = (st[0] + q * (vin - st[1])) * f->fql, p = st[1] + k * i2, vo = p, x, i1;
@@ -1202,7 +1211,7 @@ static inline float ms20_esp_fv(float *st, float vin, const ms20_espf_t *f)
 #define ESP_R3 22e3f
 #define ESP_C1 1e-6f
 #define ESP_RD4 (ESP_R48 + 1.f / (2.f * ESP_C1 * MS_FS + 1.f / ESP_R3))
-static inline float ms20_esp_env(float *st, float a, const ms_dr_t *d4)
+static inline FM1_HOT float ms20_esp_env(float *st, float a, const ms_dr_t *d4)
 {
     const float gc = 2.f * ESP_C1 * MS_FS, rt = 1.f / (gc + 1.f / ESP_R3), ir = 1.f / (ESP_R48 + rt);
     float h = gc * st[0] + st[1], vt = h * rt, d = a - vt, i = 0.f, v;
@@ -1234,7 +1243,7 @@ static inline float ms20_esp_env(float *st, float a, const ms_dr_t *d4)
 #define ESP_R19 100e3f
 #define ESP_PEAK ((KT_VBE + 15.f * 100e3f / 250e3f) * 250e3f / 150e3f)   /* R5, R6: 11.08 V */
 /* THRESHOLD at w (0 .. 1): IC1b's pin 5 is *vw + *kw x pin 7 */
-static void ms20_esp_thr(float w, float *vw, float *kw)
+static FM1_HOT void ms20_esp_thr(float w, float *vw, float *kw)
 {
     float lo = 820.f + w * 10e3f, hi = 11500.f - lo, rt = 3.3e3f + lo * hi * (1.f / 11500.f);   /* R1 + VR3's lower part; R20 + its upper */
     *vw = 15.f * lo * (1.f / 11500.f) * ESP_R19 / (ESP_R19 + rt);
@@ -1243,7 +1252,7 @@ static void ms20_esp_thr(float w, float *vw, float *kw)
 #define MS_LINE_R 10e3f
 #define MS_LINE_RL10 (1.f / (1.f / 10e3f + 1.f / MS_PH_R + 1.f / MS_LINE_R))   /* below the wiper at 10, with the lead */
 #define MS_LINE_GAIN ((10.f / 11.f) * (1e3f + MS_LINE_RL10) / MS_LINE_RL10)
-static const float MS_TERM[MS_NDST][2] = {          /* volts, ohms */
+static FM1_HOTDATA const float MS_TERM[MS_NDST][2] = {          /* volts, ohms */
     [DST_TOTAL] = {0.f, 100e3f},                    /* R72 */
     [DST_FREQ] = {0.f, 100e3f},                     /* EG1 / EXT, 100 k A (ms20_rterm: with its knob) */
     [DST_VCO_CV] = {0.27f, 393e3f},                 /* the SCALE ladder (~400 k) to IC3's virtual ground; R207 22 M to +15 V */
@@ -1261,7 +1270,7 @@ static const float MS_TERM[MS_NDST][2] = {          /* volts, ohms */
     [DST_LINE_OUT] = {0.f, MS_LINE_R},              /* (not on an MS-20: a mixer's line input) */
 };
 
-static inline float ms20_knob01(const ms20_patch_t *pt, uint32_t k) { return (float)ms20_knob(pt, k) * (1.f / (float)MS_KNOB_MAX); }
+static inline FM1_HOT float ms20_knob01(const ms20_patch_t *pt, uint32_t k) { return (float)ms20_knob(pt, k) * (1.f / (float)MS_KNOB_MAX); }
 /* An output's resistance where a knob, the wheel or a diode sets it (MS_ROUT has the rest). SIGNAL OUT: see MS_PH_R.
  * KBD TRIG OUT: d11, IC18 high, D11 conducting (R82 || R81, 1.66 k), or not (D11 off: R81 2.7 k alone; see KT_VSAT).
  * MG OUT (rectangle): d14, IC15a high, D14 conducting (R145 || R146, 1.66 k), or not (R146 2.7 k alone; see MG_C22).
@@ -1270,7 +1279,7 @@ static inline float ms20_knob01(const ms20_patch_t *pt, uint32_t k) { return (fl
  * at 10, 913 at 0, 2.9 k between. WHEEL: a 10 k B pot from +15 V to -15 V with its middle tap on ground (the
  * KLM-128's CONTROL WHEEL); the wiper is on one half, u = |V| / 15 of the way from the tap: 5 k u (1 - u), so 0 at
  * rest (the tap itself: taken as a contact, 1 ohm, as the momentary switch is) and 1.11 k at +-5 V */
-static float ms20_rout(uint32_t i, const ms20_patch_t *pt, float wheel_v, uint32_t d11, uint32_t d14, uint32_t d1)
+static FM1_HOT float ms20_rout(uint32_t i, const ms20_patch_t *pt, float wheel_v, uint32_t d11, uint32_t d14, uint32_t d1)
 {
     if (i == SRC_ESP_TRIG)                          /* J30: R9 || R34 through D1, or R34 alone with D1 off */
         return d1 ? ESP_R9 * ESP_K34 : ESP_R34;
@@ -1296,7 +1305,7 @@ static float ms20_rout(uint32_t i, const ms20_patch_t *pt, float wheel_v, uint32
  * and the filters' CUTOFF FREQ inputs: the jack is the top of a 100 k A pot (EG1 / EXT, EG2 / EXT) whose wiper is
  * loaded as ms_amount has it (100 k; 108.1 k): at a of the track, 100 k ((1 - a) + a L / (a + L)), 100 k at 0 down to
  * 50 k (FREQ) or 52 k (the filters) at 10 */
-static float ms20_rterm(uint32_t d, const ms20_patch_t *pt)
+static FM1_HOT float ms20_rterm(uint32_t d, const ms20_patch_t *pt)
 {
     float a, l;
     if (d == DST_TRIG) {                            /* EG1 TRIG IN's switch hangs EG1's input (R158 220 k up) on TRIG IN's tip */
@@ -1314,10 +1323,10 @@ static float ms20_rterm(uint32_t d, const ms20_patch_t *pt)
     return 100e3f * ((1.f - a) + a * l / (a + l));
 }
 
-static const uint8_t MS_DSRC[3] = {SRC_KBD_TRIG, SRC_MG_RECT, SRC_ESP_TRIG};   /* the diode outputs: D11, D14, D1 */
-static const float MS_DRK[3][2] = {{KT_R82, KT_K81}, {MG_R145, MG_K146}, {ESP_R9, ESP_K34}};   /* (ms20_dout's rd, k) */
+static FM1_HOTDATA const uint8_t MS_DSRC[3] = {SRC_KBD_TRIG, SRC_MG_RECT, SRC_ESP_TRIG};   /* the diode outputs: D11, D14, D1 */
+static FM1_HOTDATA const float MS_DRK[3][2] = {{KT_R82, KT_K81}, {MG_R145, MG_K146}, {ESP_R9, ESP_K34}};   /* (ms20_dout's rd, k) */
 /* the sets with every diode off (D11, D14, D1: ms20_nsw_t), and in sw what it takes to sum a set again (ms20_nets_row) */
-static void ms20_nets(ms20_nets_t *nt, ms20_nsw_t *sw, const ms20_patch_t *pt, uint32_t btn, float wheel_v)
+static FM1_HOT void ms20_nets(ms20_nets_t *nt, ms20_nsw_t *sw, const ms20_patch_t *pt, uint32_t btn, float wheel_v)
 {
     uint8_t root[MS_NJACK], used[MS_NJACK], id[MS_NJACK];
     uint32_t i, j;
@@ -1430,7 +1439,7 @@ static void ms20_nets(ms20_nets_t *nt, ms20_nsw_t *sw, const ms20_patch_t *pt, u
 }
 /* set k with the diodes in state d (bits 1 D11, 2 D14, 4 D1): its constant part *c and its w[], summed as ms20_nets
  * sums them (the jacks in order: the same numbers, the same result) */
-static void ms20_nets_row(const ms20_nets_t *nt, const ms20_nsw_t *sw, uint32_t k, uint32_t btn, uint32_t d, float *c, float *w)
+static FM1_HOT void ms20_nets_row(const ms20_nets_t *nt, const ms20_nsw_t *sw, uint32_t k, uint32_t btn, uint32_t d, float *c, float *w)
 {
     uint32_t i, n, q = 1;
     float gs = 0.f, inv, g;
@@ -1449,7 +1458,7 @@ static void ms20_nets_row(const ms20_nets_t *nt, const ms20_nsw_t *sw, uint32_t 
 }
 /* the diodes' state d into the sets the render uses: their sets' rows for it (a copy, whatever the patch), and their
  * solves (ms20_dout) no longer good: the set's shares are another's */
-static void ms20_nets_sel(ms20_t *s, uint32_t d)
+static FM1_HOT void ms20_nets_sel(ms20_t *s, uint32_t d)
 {
     ms20_nets_t *nt = &s->nets;
     ms20_nsw_t *sw = &s->nsw;
@@ -1467,9 +1476,9 @@ static void ms20_nets_sel(ms20_t *s, uint32_t d)
 /* the sets for the patch: made again when what they depend on is not what they were made from (a cable; a knob that
  * sets a jack's resistance, ms20_rout and ms20_rterm; the momentary switch or the wheel, in a set), each patched diode
  * output's sets with them, for every state; then the diodes' state d. Returns whether they were made again */
-static uint32_t ms20_nets_mk(ms20_t *s, const ms20_patch_t *pt, uint32_t btn, float wheel_v, uint32_t d)
+static FM1_HOT uint32_t ms20_nets_mk(ms20_t *s, const ms20_patch_t *pt, uint32_t btn, float wheel_v, uint32_t d)
 {
-    static const uint8_t K[6] = {P_ESP_CV, P_VOLUME, P_ESP_LEVEL, P_FM_EG, P_HP_EG, P_LP_EG};
+    static FM1_HOTDATA const uint8_t K[6] = {P_ESP_CV, P_VOLUME, P_ESP_LEVEL, P_FM_EG, P_HP_EG, P_LP_EG};
     ms20_nets_t *nt = &s->nets;
     ms20_nsw_t *sw = &s->nsw;
     union { float f; uint32_t u; } wb;
@@ -1529,7 +1538,7 @@ static uint32_t ms20_nets_mk(ms20_t *s, const ms20_patch_t *pt, uint32_t btn, fl
  * the other footages it does not: in volts on the CV, R x 6.79 nA - d (1 + R / 10 M), R the SCALE resistance
  * (800 k / 2^n; n8: the position that is 8'). VCO 1 at 32': +4.0 mV, its lowest C 7 cents sharp (the procedure allows
  * 10 off 8'); with no key yet (0 V) it creeps at 0.13 Hz there and stands at 8'. */
-static inline float ms20_voff(uint32_t n, uint32_t n8)
+static inline FM1_HOT float ms20_voff(uint32_t n, uint32_t n8)
 {
     const float i0 = 15.f * 1e3f / 221e3f / 10e6f, r = 800e3f / (float)(1u << n), r8 = 800e3f / (float)(1u << n8);
     const float d = i0 / (1.f / r8 + 1e-7f);
@@ -1546,7 +1555,7 @@ static inline float ms20_voff(uint32_t n, uint32_t n8)
  * call costs more than it), the solve (ms20_dsolve) not. An empty jack is j0 0, w 1, and no set reads it: its volts are
  * only looked at (the scope, the caller after the render), so they are worked out then (ms20_dlazy); with the op-amp at
  * its rail (KT_VSAT; the MG's IC15a always) the diode is solved once, not every time (ms20_nsw_t) */
-static void ms20_dsolve(ms20_nsw_t *sw, uint32_t n, float vo, float j0, float w, float rd, float k)
+static FM1_HOT void ms20_dsolve(ms20_nsw_t *sw, uint32_t n, float vo, float j0, float w, float rd, float k)
 {
     float r = rd / (1.f - w * k), a = vo - j0 * r * (1.f / rd), x;
     union { float f; uint32_t u; } bv, bj;
@@ -1559,7 +1568,7 @@ static void ms20_dsolve(ms20_nsw_t *sw, uint32_t n, float vo, float j0, float w,
     sw->dj0[n] = bj.u;
     sw->dok |= (uint8_t)(1u << n);
 }
-static inline __attribute__((always_inline)) void ms20_dout(ms20_t *s, float *nv, uint32_t n, float vo, float rd, float k)
+static inline FM1_HOT __attribute__((always_inline)) void ms20_dout(ms20_t *s, float *nv, uint32_t n, float vo, float rd, float k)
 {
     ms20_nsw_t *sw = &s->nsw;
     uint32_t m = sw->dnet[n], src = MS_DSRC[n];
@@ -1578,7 +1587,7 @@ static inline __attribute__((always_inline)) void ms20_dout(ms20_t *s, float *nv
 }
 /* the empty diode outputs' volts as the sets saw them (d: the diodes on; vo1 IC1b's output then: the ESP comes after),
  * for whoever looks */
-static void ms20_dlazy(ms20_t *s, uint32_t d, float vo1)
+static FM1_HOT void ms20_dlazy(ms20_t *s, uint32_t d, float vo1)
 {
     uint32_t n;
     for (n = 0; n < 3u; n++) {
@@ -1589,7 +1598,7 @@ static void ms20_dlazy(ms20_t *s, uint32_t d, float vo1)
 }
 
 /* the ESP at rest, as it is with nothing in it for longer than its slowest capacitor: everything discharged, IC1b high */
-static void ms20_esp_rest(ms20_t *s)
+static FM1_HOT void ms20_esp_rest(ms20_t *s)
 {
     uint32_t i;
     s->esp_v1 = s->esp_c = s->esp_e[0] = s->esp_e[1] = s->esp_fv[0] = s->esp_fv[1] = s->esp_t = s->esp_b = 0.f;
@@ -1604,7 +1613,7 @@ static void ms20_esp_rest(ms20_t *s)
  * everything. Each constant is worked out again only when what it is made from has moved (the same, bit for bit, as
  * working them all out) */
 #define MS_KM(k) (all || (km[(k) >> 5] >> ((k) & 31u) & 1u))
-static void ms20_bk(ms20_t *s, const ms20_patch_t *pt, uint32_t w1, uint32_t w2, const uint32_t *km, uint32_t nt, uint32_t all)
+static FM1_HOT void ms20_bk(ms20_t *s, const ms20_patch_t *pt, uint32_t w1, uint32_t w2, const uint32_t *km, uint32_t nt, uint32_t all)
 {
     ms20_nets_t *const nets = &s->nets;
     const float *sm = s->sm;
@@ -1739,10 +1748,10 @@ static void ms20_bk(ms20_t *s, const ms20_patch_t *pt, uint32_t w1, uint32_t w2,
 #undef MS_KM
 
 /* n mono samples at 44.1 kHz into out: what reaches the mixer, LINE OUT (SIGNAL OUT unless a plug is in it), / MS_VFS */
-static void ms20_render(ms20_t *s, const ms20_patch_t *pt, const ms20_ctl_t *ctl, float *out, uint32_t n)
+static FM1_HOT void ms20_render(ms20_t *s, const ms20_patch_t *pt, const ms20_ctl_t *ctl, float *out, uint32_t n)
 {
     /* the half-band decimator: 23 taps (Kaiser 7), -0.3 dB at 16 kHz, -50 dB from 30 kHz (what folds below 14 kHz) */
-    static const float HB[6] = {0.3098484f, -0.0830214f, 0.0314702f, -0.0105175f, 0.0024218f, -0.0001716f};
+    static FM1_HOTDATA const float HB[6] = {0.3098484f, -0.0830214f, 0.0314702f, -0.0105175f, 0.0024218f, -0.0001716f};
     ms20_nets_t *const nets = &s->nets;
     float *sm = s->sm;
     float kbd, porta, r_e1a, r_e1r, r_e2a, r_e2d, r_e2r, e1_ga, e1_rp, e2_go, e2_gc, sus, k_freq, k_mvca, k_vcf, mg_su, mg_sd, be_hp, be_lp, vol, vol_k;
@@ -1797,7 +1806,12 @@ static void ms20_render(ms20_t *s, const ms20_patch_t *pt, const ms20_ctl_t *ctl
         const ms20_bk_t *const b = &s->bk;
         porta = b->porta; r_e1a = b->r_e1a; r_e1r = b->r_e1r; r_e2a = b->r_e2a; r_e2d = b->r_e2d; r_e2r = b->r_e2r;
         e1_ga = b->e1_ga; e1_rp = b->e1_rp; e2_go = b->e2_go; e2_gc = b->e2_gc; sus = b->sus; e2_kw = b->e2_kw;
-        e1_dl = b->e1_dl; e2_dl = b->e2_dl; k_freq = b->k_freq; k_mvca = b->k_mvca; k_vcf = b->k_vcf;
+        /* (the diodes' lines field by field: a struct copy is a call to memcpy, in XIP, out of the RAM render's reach) */
+        e1_dl.ig = b->e1_dl.ig; e1_dl.il = b->e1_dl.il; e1_dl.ul = b->e1_dl.ul;
+        e1_dl.d.r = b->e1_dl.d.r; e1_dl.d.lr = b->e1_dl.d.lr; e1_dl.d.tr = b->e1_dl.d.tr;
+        e2_dl.ig = b->e2_dl.ig; e2_dl.il = b->e2_dl.il; e2_dl.ul = b->e2_dl.ul;
+        e2_dl.d.r = b->e2_dl.d.r; e2_dl.d.lr = b->e2_dl.d.lr; e2_dl.d.tr = b->e2_dl.d.tr;
+        k_freq = b->k_freq; k_mvca = b->k_mvca; k_vcf = b->k_vcf;
         be_hp = b->be_hp; be_lp = b->be_lp; vol = b->vol; vol_k = b->vol_k; pw = b->pw;
         c1 = b->c1; c2 = b->c2; voff1 = b->voff1; voff2 = b->voff2; a_fm_mg = b->a_fm_mg; a_fm_eg = b->a_fm_eg;
         hp_base = b->hp_base; lp_base = b->lp_base; a_hp_mg = b->a_hp_mg; a_hp_eg = b->a_hp_eg; a_lp_mg = b->a_lp_mg;
@@ -2338,8 +2352,9 @@ static void ms20_render(ms20_t *s, const ms20_patch_t *pt, const ms20_ctl_t *ctl
     }
     s->lamp = (uint8_t)((s->mg_up ? 1u : 0u) | (s->kt18 < 0.f ? 2u : 0u) | (esp_on && s->esp_gate ? 4u : 0u) | (esp_on && s->esp_pk ? 8u : 0u));
     if (!(s->out_lp - s->out_lp == 0.f)) {         /* not a number, whatever made it: the signal path starts again */
-        ms20_k35_t z = {0.f, 0.f, 0.f, 0.f, 0.f, 1.f};
-        s->hp = s->lp = z;
+        s->hp.s1 = s->hp.s2 = s->hp.x = s->hp.va = s->hp.vb = 0.f;   /* (field by field: a struct copy is a call to */
+        s->lp.s1 = s->lp.s2 = s->lp.x = s->lp.va = s->lp.vb = 0.f;   /* memcpy, in XIP, out of the RAM render's reach) */
+        s->hp.e = s->lp.e = 1.f;
         s->hp_dc = s->lp_dc = s->vca_i = s->vca_c = s->vca_ib = s->vca_vbe = s->vca_w = s->d22_i = s->out_lp = s->out_dc = s->line_dc = s->pk = s->sh = s->mvca = 0.f;
         s->vca_vx = s->d22_a = -1e30f;
         ms20_esp_rest(s);

@@ -396,7 +396,7 @@ static volatile int32_t master_q12 = 2048;
 static void app_audio(int32_t *out, uint32_t n);
 static void app_main(void);
 
-void fm1_alnk0_irq(void)                       /* via isr_alnk0 (hal/fm1_isr.S) */
+FM1_HOT void fm1_alnk0_irq(void)               /* via isr_alnk0 (hal/fm1_isr.S); in RAM: FM1_HOT */
 {
     uint8_t p;
     in_audio = 1;
@@ -498,7 +498,7 @@ static void fm1_fault(const fm1_crash_t *c)
 void fm1_cstart(void)
 {
     extern uint32_t _data_start[], _data_end[], _data_load[], _bss_start[], _bss_end[];
-    extern uint32_t _pool_start[], _pool_end[], _rt_start[], _rt_end[], _rt_load[];
+    extern uint32_t _pool_start[], _pool_end[], _rt_start[], _rt_end[], _rt_load[], _rc_start[], _rc_end[], _rc_load[];
     uint32_t *s, *d, p3, boot_mode;
     fm1_time_init();
     fm1_reset_reason();
@@ -514,6 +514,7 @@ void fm1_cstart(void)
     for (d = _pool_start; d < _pool_end; d++) *d = 0;
     for (s = _data_load, d = _data_start; d < _data_end; s++, d++) *d = *s;
     for (s = _rt_load, d = _rt_start; d < _rt_end; s++, d++) *d = *s;
+    for (s = _rc_load, d = _rc_start; d < _rc_end; s++, d++) *d = *s;   /* the audio interrupt's code (FM1_HOT): interrupts are off */
     fm1_mailbox_clear();
     fm1_guard_enable(FM1_GUARD_STACK | FM1_GUARD_WRITE | FM1_GUARD_BUS | FM1_GUARD_PC);
     fm1_boot.p3_rst = (uint8_t)p3;

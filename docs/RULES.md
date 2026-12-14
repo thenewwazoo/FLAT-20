@@ -30,7 +30,9 @@ has habits. These are the ones that cost the SLOOP / sloopDX / zp12 people time;
   never appears as a constant (clamp to another range, or shift after the clamp instead of before);
 - code outside `hal/` touches a hardware register (a raw address, a `volatile` pointer cast, inline asm): put
   a helper in `hal/` and call it;
-- code that runs while the flash is busy (`.ram_text`, the flash driver) calls anything.
+- code that runs while the flash is busy (`.ram_text`, the flash driver) calls anything;
+- the audio interrupt's code in RAM (`.ram_code`, `FM1_HOT`) calls code in flash, or code in flash calls it directly
+  (a direct call does not reach between them: call RAM code from flash through a pointer, as `hal/fm1_isr.S` does).
 
 ## The audio interrupt
 
