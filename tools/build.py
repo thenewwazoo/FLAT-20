@@ -6,7 +6,7 @@
   tools/build.py [--release X.Y[.Z][-suffix]]
 
 FLAT20_RAMCODE=0 keeps the audio interrupt's code in XIP (default 1: in RAM, app.ld .ram_code);
-FLAT20_RAMDATA=1 puts its constant tables in RAM too (default 0: in XIP). hal/fm1_cc.h, FM1_HOT.
+FLAT20_RAMDATA=0 keeps its constant tables in XIP (default 1: in RAM). hal/fm1_cc.h, FM1_HOT.
 
 Outputs in build/: flat20.bin (app), loader/ota.bin (update loader),
 flat20.fwsc (package). See docs/BUILDING.md for the toolchain and the SDK.
@@ -175,7 +175,7 @@ def layout(name, default):
 
 
 RAMCODE = layout("FLAT20_RAMCODE", "1")   # the audio interrupt's code in RAM (FM1_HOT, .ram_code)
-RAMDATA = layout("FLAT20_RAMDATA", "0")   # ... and the tables it reads each sample (FM1_HOTDATA, .ram_rodata)
+RAMDATA = layout("FLAT20_RAMDATA", "1")   # ... and the tables it reads each sample (FM1_HOTDATA, .ram_rodata)
 LAYOUT = [f"-DFM1_RAMCODE={RAMCODE}", f"-DFM1_RAMDATA={RAMDATA}"]
 
 

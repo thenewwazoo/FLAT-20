@@ -231,8 +231,8 @@ simply finds its own magic missing and starts fresh. To store elsewhere, change 
 `./build.sh` takes `--release X.Y`. `FLAT20_DEFS="-DFELUCCA_UAC=0" ./build.sh` adds defines for a test build, and
 `FLAT20_CPU` replaces the CPU flags (`-mcpu=r3 -mfprev1 -ffp-contract=off`).
 `FLAT20_RAMCODE=0` keeps the audio interrupt's code in flash (default 1: `FM1_HOT`, hal/fm1_cc.h, puts `fm1_alnk0_irq`,
-`app_audio`, `ms20_render` and their helpers in RAM, `.ram_code`, copied there at boot); `FLAT20_RAMDATA=1` puts the
-tables they read (`FM1_HOTDATA`) in RAM too. Code in `.ram_code` calls only `.ram_code` and is entered from flash only
+`app_audio`, `ms20_render` and their helpers in RAM, `.ram_code`, copied there at boot); the tables they read (`FM1_HOTDATA`) go in RAM too unless `FLAT20_RAMDATA=0`
+(measured on the FM-1: the worst torture patch 98.2 % from flash, 94.9 % code in RAM, 93.3 % with the tables). Code in `.ram_code` calls only `.ram_code` and is entered from flash only
 through a pointer (a direct call does not reach that far): the build checks both.
 In platform.c (or before `#include "platform.c"` where it says `#ifndef`):
 
