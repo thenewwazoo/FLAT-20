@@ -115,7 +115,8 @@ typedef struct {
     float hp_dc, lp_dc, vca_i, vca_c, vca_ib, vca_vbe, vca_w, d22_i, out_lp, out_dc, line_dc;   /* vca_i: the current into IC11 (C35's); vca_c: Q19's emitter (C35's charge); vca_ib, vca_vbe: its base's current and Vbe; vca_w: its Vce over the rest point; d22_i: D22's current (INITIAL GAIN); out_dc: C33's charge; line_dc: LINE OUT's coupling capacitor */
     float fm_x, fm_y, hp_t, lp_t;                   /* kept between samples: the FM's exponential, the filters' tan(pi f / fs) */
     float sm[MS_NPARAM];                            /* the knobs, smoothed (0..1) */
-    float esp_v1, esp_c, esp_h1, esp_h2, esp_l[4], esp_env, esp_f1, esp_f2, esp_t, esp_b;  /* esp_v1: the first amplifier's output; esp_t: the F-V pulse (samples left); esp_b: last sample's band-passed signal */
+    float esp_v1, esp_c, esp_e[2], esp_fv[2], esp_t, esp_b;  /* esp_e: C1's volts and current (ms20_esp_env); esp_fv: the F-V low-pass's capacitors (ms20_esp_fv);  esp_v1: the first amplifier's output; esp_t: the F-V pulse (samples left); esp_b: last sample's band-passed signal */
+    float esp_lc[4], esp_hc[4], esp_ic1;            /* LOW CUT's capacitors, volts and current each; HIGH CUT's one-poles (ms20_esp_lc, _hc); IC1b's output (TRIG) */
     float dec[64];                                  /* the decimator's history (two copies of 32) */
     uint32_t dec_i;
     /* the screen's scope: two signals, every scope_div-th sample at 88.2 kHz, in millivolts. scope_src[] (the main
@@ -330,12 +331,15 @@ static const float MS20_TRI[66] = {
 #define D22_IS 3.11e-9f
 #define D22_NVT (1.739f * 0.02569f)
 /* a 1S1555 in series with r, a volts across the two (a > 0): the diode's volts x, a - x = r Is (e^(x / nVT) - 1). Newton
- * from x's upper bound nVT ln(1 + a / (r Is)), which it comes down from monotonically (D22, D14) */
+ * from x's upper bound, nVT ln(1 + a / (r Is)) or a, the smaller (the right side is concave and falling: Newton comes
+ * down to the root monotonically); four steps: the current within 0.01 % from 0.1 V to 25 V across 1 k .. 7 k (three,
+ * from the log bound alone, gave a negative current at 0.2 .. 0.35 V, where the bound is past a) (D22, D14, D1, D4) */
 static inline float ms_d1555(float a, float r)
 {
     float x = D22_NVT * 0.6931472f * ms_log2(1.f + a / (r * D22_IS)), e;
     uint32_t it;
-    for (it = 0; it < 3u; it++) {
+    if (x > a) x = a;                               /* (the diode can have no more than all of a: under ~0.5 V the bound is past it) */
+    for (it = 0; it < 4u; it++) {
         e = D22_IS * ms_exp2(x * (1.442695f / D22_NVT));
         x -= (a - x - r * (e - D22_IS)) / (-1.f - r * e * (1.f / D22_NVT));
     }
@@ -619,6 +623,7 @@ static void ms20_init(ms20_t *s)
     s->mg_up = 1;
     s->fm_y = 1.f;
     s->hp_t = s->lp_t = 0.01f;
+    s->esp_ic1 = KT_VSAT;                           /* the ESP at rest: IC1b high (TRIG OUT +5 V) */
 }
 
 /* ---- The modulation generator (KLM-127, page 3).
@@ -707,11 +712,11 @@ static const float MS_ROUT[MS_NSRC] = {             /* ohms */
     [SRC_BUTTON] = 0.f,                             /* (a contact: see ms20_nets) */
     [SRC_SIGNAL] = 655.f,                           /* (ms20_rout: with VOLUME; R119 1 k, VOLUME 10 k B, the phones' 2.35 k) */
     [SRC_PHONES] = 220.f,                           /* R43, R46 */
-    [SRC_ESP_AMP] = 2400.f,                         /* R47 22 k, R46 2.7 k */
-    [SRC_ESP_BPF] = 2130.f,                         /* R39 10 k, R40 2.7 k */
+    [SRC_ESP_AMP] = 2405.f,                         /* R47 22 k || R46 2.7 k */
+    [SRC_ESP_BPF] = 2126.f,                         /* R39 10 k || R40 2.7 k */
     [SRC_ESP_FV] = 451.f,                           /* (ms20_rout: with CV ADJUST; R36 470, VR4 10 k A, R38 1 k) */
     [SRC_ESP_ENV] = 1350.f,                         /* R11, R35 2.7 k */
-    [SRC_ESP_TRIG] = 1660.f,                        /* R9 4.3 k, R34 2.7 k */
+    [SRC_ESP_TRIG] = 1659.f,                        /* (ms20_rout: with D1; R9 4.3 k || R34 2.7 k, or R34 alone) */
     [SRC_VCO1] = 1000.f, [SRC_VCO2] = 1000.f,       /* (not on an MS-20: taken as 1 k) */
 };
 /* The output stage (KLM-127, KLM-128): IC11's output through C33 1 uF and R119 1 k to the top of VOLUME, 10 k B (the
@@ -731,6 +736,188 @@ static inline float ms20_vol_rp(float v) { float r = v * 10e3f; return r * MS_PH
  * R51 + (1 - k) 1 M to the virtual ground, the feedback is k 1 M || R53. Gain 0 at 0, 0.66 at 5, 2.2 at 8, 227 at 10. */
 static inline float ms20_esp_rin(float k) { return 2200.f + (1.f - k) * 1e6f; }
 static inline float ms20_esp_rf(float k) { return k * 1e6f / (k + 1.f); }
+/* ---- The ESP's filters (KLM-129). IC7's output (pin 7) through R55 680 over R56 1 k to ground: 0.595 of it behind
+ * R55 || R56, 405 ohms, into LOW CUT, a unity-gain Sallen-Key high-pass on IC6a (pins 1-3, a follower): C12 .033 and
+ * C10 .033 in series to pin 3; from between them R52 2 k and a gang of VR6 to IC6a's output, from pin 3 R45 2 k and
+ * another gang to ground. Then HIGH CUT, two unity-gain Sallen-Key low-passes: R44 2 k and a gang of VR5, a gang and
+ * R42 2 k to IC6b's pin 5 (C9 .015 to ground), C8 .015 from between the gangs to IC6b's output (pin 7, on pin 6); the
+ * same again on IC5a (R43, VR5, VR5, R41, C5 to pin 1, C7 to ground). IC5a's output is the band-passed signal (the
+ * F-V converter's, through R33 10 k), and through R39 10 k over R40 2.7 k, J17 BAND PASS OUT.
+ *  - Each section has equal resistors and equal capacitors (VR5 and VR6 are "100KCx4": four gangs of one pot): a
+ *    Sallen-Key with those is critically damped, Q 1/2, two real poles at 1 / (2 pi R C), so HIGH CUT is four of
+ *    them: 104 Hz .. 5.3 kHz (R 102 k .. 2 k), -3 dB at 0.435 of that. C5 reads "0.15" on the scan; it is taken as
+ *    .015 (A): the other three capacitors of HIGH CUT are .015, the gangs make the sections alike, and the
+ *    specification's "100 ~ 5,000 Hz" is the .015's range (0.15 would put the second section at 1.68 kHz with a Q of
+ *    1.58, a 4.4 dB peak, at HIGH CUT 10).
+ *  - LOW CUT is not quite: R55 || R56 is in series with C12, and the section is
+ *    H = k s^2 C^2 R^2 / (s^2 C^2 R (R + Rs) + s C (2 R + Rs) + 1), k = R56 / (R55 + R56), Rs = R55 || R56:
+ *    in band (C12, C10 shorted) the divider's 405 ohms work into R45's 2 k + gang, so it passes R / (R + Rs) of k:
+ *    -1.6 dB at LOW CUT 10 (R 2 k), -0.03 dB at 0; its poles 2.20 kHz (Q 0.498) .. 47.2 Hz.
+ *  - The pots, "C" (the reverse of an "A": ms_taper from the other end): each gang is used as a variable resistor, and
+ *    turning the knob up raises the cut, so the part in circuit is 100 k ms_taper(1 - knob) (A: which end is in
+ *    circuit, and the gangs alike). The sections are each driven by an op-amp's output and into a follower's input:
+ *    none loads another. VR6's other two gangs are the F-V converter's smoothing (10 k + gang, C11 / C6 .056).
+ *  - Realisation, trapezoidal and prewarped at each section's w0 (the bilinear transform of the circuit's response,
+ *    exact at its corner). LOW CUT is solved node by node with trapezoidal companions for C12 and C10 (conductance
+ *    g = C w0 / tan(w0 / 2 fs)), their volts and currents kept, because IC6a can clip: each edge of a clipped preamp's
+ *    square is a 16 V step at the divider (2 x 8.04 V), and the high-pass passes it (LOW CUT 0: 0.996 of it; the
+ *    worst input inside the rails gives 15 .. 18 V); its output then sits at the rail and pin 3 is solved without the
+ *    follower. A HIGH CUT section is exactly (1 + s R C)^-2, whose bilinear transform is two prewarped trapezoidal
+ *    one-poles (the same filter as its nodal solve, without the nodal solve's cancellation in single precision); it
+ *    cannot clip (its impulse response is positive: nothing out of it exceeds what went in, and IC6a's output is
+ *    within the rails). */
+#define ESP_R55 680.f
+#define ESP_R56 1e3f
+#define ESP_KS (ESP_R56 / (ESP_R55 + ESP_R56))     /* 0.595 */
+#define ESP_RS (ESP_R55 * ESP_R56 / (ESP_R55 + ESP_R56))   /* 405 ohms */
+#define ESP_CL 0.033e-6f                            /* C12, C10 */
+#define ESP_CH 0.015e-6f                            /* C8, C9; C5 (A, see above), C7 */
+#define ESP_R2K 2e3f                                /* R52, R45; R44, R42; R43, R41 */
+#define ESP_VR 100e3f                               /* VR6, VR5: 100 k C, four gangs each */
+#define ESP_R37 10e3f                              /* the F-V low-pass (ms20_esp_fv) */
+#define ESP_R54 10e3f
+#define ESP_CF 0.056e-6f                            /* C11, C6 */
+/* a section's companion conductance: C w0 / tan(w0 / 2 fs) */
+static inline float ms20_esp_g(float c, float w0) { return c * w0 / ms_tan(w0 * (0.5f / MS_FS)); }
+/* the filters' constants for LOW CUT and HIGH CUT at lo, hi (0 .. 1): LOW CUT's resistance r (each side), its
+ * capacitors' conductance g, ql, qs (ms20_esp_lc); HIGH CUT's r and its one-poles' k / (1 + k), k = tan(w0 / 2 fs);
+ * the F-V low-pass's (ms20_esp_fv, on VR6's other gangs, so LOW CUT's knob) */
+typedef struct { float lg, lr, lql, lqs, le, lie, lig, lir, hr, hk, fk, fir1, fr2, fql, fqs; } ms20_espf_t;
+static void ms20_esp_filters(ms20_espf_t *f, float lo, float hi)
+{
+    float r = ESP_R2K + ESP_VR * ms_taper(1.f - lo), g, a, e;
+    g = ms20_esp_g(ESP_CL, 1.f / (ESP_CL * ms_exp2(0.5f * ms_log2(r * (r + ESP_RS)))));   /* w0 = 1 / (C sqrt(R (R + Rs))) */
+    a = 1.f / (g * r);
+    e = 1.f + g * ESP_RS;
+    f->lg = g;
+    f->lr = r;
+    f->lql = 1.f / (e * (1.f + a) / r + g * (1.f + a));   /* the follower working */
+    f->lqs = 1.f / (e * (2.f + a) / r + g * (1.f + a));   /* IC6a at a rail */
+    f->le = e;
+    f->lie = 1.f / e;
+    f->lig = 1.f / g;
+    f->lir = 1.f / r;
+    r = ESP_R2K + ESP_VR * ms_taper(1.f - hi);
+    g = ms_tan(0.5f / (MS_FS * r * ESP_CH));            /* w0 = 1 / (R C) */
+    f->hr = r;
+    f->hk = g / (1.f + g);
+    {                                               /* the F-V low-pass: R37 + a gang + the CD4069's channel; a gang + R54 */
+        float r1 = f->lr - ESP_R2K + ESP_R37 + eg_ron(15.f), r2 = f->lr - ESP_R2K + ESP_R54, w0, k, q;
+        w0 = 1.f / (ESP_CF * ms_exp2(0.5f * ms_log2(r1 * r2)));
+        k = ms_tan(w0 * (0.5f / MS_FS)) / (w0 * ESP_CF);   /* each capacitor: s + k i (prewarped at w0) */
+        q = k / r1;
+        f->fk = k;
+        f->fir1 = 1.f / r1;
+        f->fr2 = r2;
+        f->fql = 1.f / ((r2 + k) * (1.f + q));          /* IC3 following */
+        f->fqs = 1.f / ((r2 + k) * (1.f + q) + k);      /* IC3 at a rail */
+    }
+}
+/* LOW CUT, a sample. st: C12's volts (A, R55 / R56's node, less B, between the capacitors) and current, C10's (B less
+ * pin 3, P); vg k x IC7's output; g the capacitors' conductance, r R52 + its gang (= R45 + its gang); ql, qs: the
+ * reciprocals of P's coefficient with the follower working and with IC6a at a rail (ms20_esp_filters). Node by node: at P,
+ * C10's current is P / r, so B - P = u = P / (g r) + h2 / g; at A, (1 + g Rs) i1 = g (vg - B) - h1; at B, i1 = P / r +
+ * (B - out) / r. Returns IC6a's output */
+static inline float ms20_esp_lc(float *st, float vg, const ms20_espf_t *f)
+{
+    const float g = f->lg, er = f->lir * f->le;    /* (1 + g Rs) / r */
+    float h1 = g * st[0] + st[1], h2 = g * st[2] + st[3], b = h2 * f->lig, c = g * vg - h1 - h2;
+    float p = (c - b * er) * f->lql, vo = p, u, i1;
+    if (p > KT_VSAT || p < -KT_VSAT) {              /* IC6a at its rail: pin 3 no longer follows it */
+        vo = p > 0.f ? KT_VSAT : -KT_VSAT;
+        p = (c - (b - vo) * er) * f->lqs;
+    }
+    u = p * f->lir * f->lig + b;
+    i1 = (g * (vg - p - u) - h1) * f->lie;
+    st[0] = vg - ESP_RS * i1 - p - u;
+    st[1] = i1;
+    st[2] = u;
+    st[3] = p * f->lir;
+    return vo;
+}
+/* HIGH CUT, one section (IC6b; IC5a), a sample: (1 + s R C)^-2 as two trapezoidal one-poles (st: their states), vi
+ * the section's input (an op-amp's output). Returns the follower's output */
+static inline float ms20_esp_hc(float *st, float vi, const ms20_espf_t *f)
+{
+    float v = (vi - st[0]) * f->hk, y = v + st[0];
+    st[0] = y + v;
+    v = (y - st[1]) * f->hk;
+    y = v + st[1];
+    st[1] = y + v;
+    return y;
+}
+/* The F-V converter's low-pass (KLM-129): IC4's last inverter (CD4069, pin 12: 0 / 15 V behind its channel, eg_ron(15),
+ * 221 ohms) through R37 10 k and a gang of VR6 to X, C11 .056 from X to IC3's output (a TL081 follower, pins 2, 6), a
+ * gang and R54 10 k from X to pin 3, C6 .056 to ground: a unity-gain Sallen-Key with equal capacitors, exactly
+ * 1 / ((1 + s R1 C) (1 + s R2 C)), R1 = 10 k + gang + 221, R2 = 10 k + gang: 25.8 Hz .. 284 Hz (278 Hz for R1) (LOW CUT 0 .. 10). VR1
+ * (10 k B) and R22 4.7 k to -15 V on pins 1 and 5 are the TL081's offset null, trimmed out (A: to zero). IC3 stops at its
+ * rail (13.5 V), below the pulses' 15 V when they join: then C11 is on 13.5 V, not on pin 3, solved without the
+ * follower. Each capacitor as s + k i (trapezoidal, prewarped at 1 / (C sqrt(R1 R2))), st their s; at pin 3 (P)
+ * i2 = (X - P) / R2, at X i1 = (vin - X) / R1 - i2 */
+static inline float ms20_esp_fv(float *st, float vin, const ms20_espf_t *f)
+{
+    const float k = f->fk, q = k * f->fir1;
+    float i2 = (st[0] + q * (vin - st[1])) * f->fql, p = st[1] + k * i2, vo = p, x, i1;
+    if (p > KT_VSAT || p < -KT_VSAT) {              /* IC3 at its rail */
+        vo = p > 0.f ? KT_VSAT : -KT_VSAT;
+        i2 = (vo + st[0] + q * vin - st[1] * (1.f + q)) * f->fqs;
+        p = st[1] + k * i2;
+    }
+    x = p + f->fr2 * i2;
+    i1 = (vin - x) * f->fir1 - i2;
+    st[0] = x - vo + k * i1;
+    st[1] = p + k * i2;
+    return vo;
+}
+/* The envelope follower (KLM-129): IC7's output through D4 (1S1555) and R48 1 k into C1 1 uF, R3 22 k across it; IC1a
+ * (pins 1-3, R4 100 k / R2 100 k: x 2) reads it. C1 charges through D4 at the current it carries (ms_d1555) and
+ * R48, and lets go through R3 alone (22 ms). A sample: C1 as a trapezoidal companion (2 C fs, h) in parallel with R3
+ * is vt = h rt behind rt = 1 / (2 C fs + 1 / R3); D4 and R48 + rt across a - vt. st: C1's volts and current. Returns
+ * C1's volts. A step of 10 V from rest: D4 at 9.4 mA, 0.67 V, at first, 0.41 mA, 0.53 V, settled at 9.06 V; 63 % of
+ * that in 0.96 ms ((R48 || R3 + D4's dynamic resistance) C1, growing as the current falls). Let go, 22 ms. A 50 Hz
+ * tone of 10 V: C1 tops up to 8.66 V at each peak and sags 4.36 V between (ENV OUT carries half of that ripple). The top: IC7 at 13.5 V
+ * held, C1 at (13.5 - 0.54) x 22 / 23 = 12.4 V (D4 at 0.56 mA), IC1a at its rail from C1's 6.75 V: ENV OUT's top is
+ * 6.75 V (the specification says 0 ~ +5 V) */
+#define ESP_R48 1e3f
+#define ESP_R3 22e3f
+#define ESP_C1 1e-6f
+static inline float ms20_esp_env(float *st, float a)
+{
+    const float gc = 2.f * ESP_C1 * MS_FS, rt = 1.f / (gc + 1.f / ESP_R3), ir = 1.f / (ESP_R48 + rt);
+    float h = gc * st[0] + st[1], vt = h * rt, d = a - vt, i = 0.f, v;
+    if (d > 0.f) i = (d - ms_d1555(d, ESP_R48 + rt)) * ir;
+    v = vt + rt * i;
+    st[1] = gc * v - h;
+    st[0] = v;
+    return v;
+}
+/* ---- The ESP's outputs. AMP OUT (J9): IC7's output through R47 22 k over R46 2.7 k, 0.1093 behind 2.40 k. BAND PASS
+ * OUT (J17): IC5a's through R39 10 k over R40 2.7 k, 0.2126 behind 2.13 k. ENV OUT (J29): IC1a's through R11 2.7 k over
+ * R35 2.7 k, half, behind 1.35 k.
+ * TRIG OUT (J30): IC1b (pins 5-7, 1/2 4558) compares the envelope (IC1a's output, on pin 6) with THRESHOLD: VR3 10 k
+ * (the parts list's "Printed 10KB": linear) between R20 680 from +15 V and R1 820 to ground, its wiper through R21
+ * 3.3 k to pin 5, and R19 100 k from pin 7 to pin 5. At w of the track the wiper is 15 (820 + w 10 k) / 11.5 k
+ * (1.07 .. 14.11 V) behind (820 + w 10 k) || (680 + (1 - w) 10 k), so pin 5 is (vw R19 + vo rt) / (R19 + rt), rt
+ * R21 + that: the turns move with the output, up at 1.56 V and back at 0.50 V with THRESHOLD at 0, 7.94 / 6.36 V at 5,
+ * 14.09 / 13.07 V at 10 (past the envelope's 13.5 V: never). Pin 7 high (the envelope under the threshold) is TRIG OUT
+ * high: 13.5 V through D1 (1S1555) and R9 4.3 k over R34 2.7 k, 4.98 V behind 1.66 k open (D1 at 1.84 mA, 0.594 V;
+ * solved with whatever is patched, ms20_render); pin 7 low, D1 is off and TRIG OUT is R34 alone, 0 V behind 2.7 k. The
+ * output slews (KT_SLEW). The TRIG lamp (the LED and R8 4.7 k from +15 V to pin 7) is lit while pin 7 is low; with pin
+ * 7 high it has 1.5 V across it and R8, under the LED's knee: no current.
+ * PEAK: TR5 (2SC1685) with its base on R5 100 k from IC1a's output and R6 150 k to -15 V, R7 2.7 k and the LED in its
+ * collector: the base is 0.6 env - 6 V (60 k), and TR5 conducts from Vbe 0.65 V (KT_VD), 11.08 V of envelope. */
+#define ESP_R9 4.3e3f
+#define ESP_R34 2.7e3f
+#define ESP_K34 (ESP_R34 / (ESP_R9 + ESP_R34))
+#define ESP_R19 100e3f
+#define ESP_PEAK ((KT_VD + 15.f * 100e3f / 250e3f) * 250e3f / 150e3f)   /* R5, R6: 11.08 V */
+/* THRESHOLD at w (0 .. 1): IC1b's pin 5 is *vw + *kw x pin 7 */
+static void ms20_esp_thr(float w, float *vw, float *kw)
+{
+    float lo = 820.f + w * 10e3f, hi = 11500.f - lo, rt = 3.3e3f + lo * hi * (1.f / 11500.f);   /* R1 + VR3's lower part; R20 + its upper */
+    *vw = 15.f * lo * (1.f / 11500.f) * ESP_R19 / (ESP_R19 + rt);
+    *kw = rt / (ESP_R19 + rt);
+}
 #define MS_LINE_R 10e3f
 #define MS_LINE_RL10 (1.f / (1.f / 10e3f + 1.f / MS_PH_R + 1.f / MS_LINE_R))   /* below the wiper at 10, with the lead */
 #define MS_LINE_GAIN ((10.f / 11.f) * (1e3f + MS_LINE_RL10) / MS_LINE_RL10)
@@ -756,12 +943,15 @@ static inline float ms20_knob01(const ms20_patch_t *pt, uint32_t k) { return (fl
 /* An output's resistance where a knob, the wheel or a diode sets it (MS_ROUT has the rest). SIGNAL OUT: see MS_PH_R.
  * KBD TRIG OUT: d11, IC18's output above D11's drop (1.66 k), or not (D11 off: R81 2.7 k alone; see KT_VSAT).
  * MG OUT (rectangle): d14, IC15a high, D14 conducting (R145 || R146, 1.66 k), or not (R146 2.7 k alone; see MG_C22).
+ * ESP TRIG OUT: d1, IC1b high, D1 conducting (R9 || R34, 1.66 k), or not (R34 2.7 k alone; see ESP_R9).
  * F-V CV OUT: R36 470 from IC3 to CV ADJUST's top, VR4 10 k A, R38 1 k under it; the wiper sees both sides: 451 ohms
  * at 10, 913 at 0, 2.9 k between. WHEEL: a 10 k B pot from +15 V to -15 V with its middle tap on ground (the
  * KLM-128's CONTROL WHEEL); the wiper is on one half, u = |V| / 15 of the way from the tap: 5 k u (1 - u), so 0 at
  * rest (the tap itself: taken as a contact, 1 ohm, as the momentary switch is) and 1.11 k at +-5 V */
-static float ms20_rout(uint32_t i, const ms20_patch_t *pt, float wheel_v, uint32_t d11, uint32_t d14)
+static float ms20_rout(uint32_t i, const ms20_patch_t *pt, float wheel_v, uint32_t d11, uint32_t d14, uint32_t d1)
 {
+    if (i == SRC_ESP_TRIG)                          /* J30: R9 || R34 through D1, or R34 alone with D1 off */
+        return d1 ? ESP_R9 * ESP_K34 : ESP_R34;
     if (i == SRC_MG_RECT)                           /* J7: R145 || R146 through D14, or R146 alone with D14 off */
         return d14 ? MG_R145 * MG_K146 : MG_R146;
     if (i == SRC_KBD_TRIG)                          /* TRIG OUT: R82 4.3 k || R81 2.7 k through D11, or R81 alone with D11 off */
@@ -811,7 +1001,7 @@ typedef struct {
     float c[MS_NCABLE * 2 + 1], w[MS_NCABLE * 2 + 1][MS_NCABLE * 2];
 } ms20_nets_t;
 
-static void ms20_nets(ms20_nets_t *nt, const ms20_patch_t *pt, uint32_t btn, float wheel_v, uint32_t d11, uint32_t d14)
+static void ms20_nets(ms20_nets_t *nt, const ms20_patch_t *pt, uint32_t btn, float wheel_v, uint32_t d11, uint32_t d14, uint32_t d1)
 {
     uint8_t root[MS_NJACK], used[MS_NJACK], id[MS_NJACK];
     uint32_t i, j;
@@ -864,7 +1054,7 @@ static void ms20_nets(ms20_nets_t *nt, const ms20_patch_t *pt, uint32_t btn, flo
                 if (btn) nt->w[k][0] += 1.f;           /* (1 ohm to 0 V: c gains nothing) */
             } else if (nt->nout[k] < MS_NCABLE * 2 - 1u) {
                 nt->onet[i] = (uint8_t)k;
-                g = 1.f / ms20_rout(i, pt, wheel_v, d11, d14);
+                g = 1.f / ms20_rout(i, pt, wheel_v, d11, d14, d1);
                 nt->out[k][1u + nt->nout[k]] = (uint8_t)i;
                 nt->w[k][1u + nt->nout[k]] = g;
                 nt->nout[k]++;
@@ -906,6 +1096,36 @@ static inline float ms20_voff(uint32_t n, uint32_t n8)
     return r * i0 - d * (1.f + r * 1e-7f);
 }
 
+/* A diode output (MG OUT's rectangle: IC15a, D14, R145, R146; ESP TRIG OUT: IC1b, D1, R9, R34): an op-amp's vo through
+ * a 1S1555 and rd, over rg to ground (k = rg / (rd + rg)), the jack on their node, solved with the set it is in (its
+ * voltage j0 without the jack, the jack's share w of its conductance): J = j0 + w k (vo - x), so the diode carries
+ * (vo - x - J) / rd = (A - x) / r, r = rd / (1 - w k), A = vo - j0 / (1 - w k). Sets the output's volts and the set's */
+static void ms20_dout(ms20_t *s, const ms20_nets_t *nets, float *nv, uint32_t src, float vo, float rd, float k)
+{
+    uint32_t m = nets->onet[src], q;
+    float w = 1.f, j0 = 0.f, r, a, x;
+    if (m != 255u) {
+        for (q = 1; q <= nets->nout[m]; q++) if (nets->out[m][q] == src) w = nets->w[m][q];
+        j0 = nv[m];
+    }
+    r = rd / (1.f - w * k);
+    a = vo - j0 * r * (1.f / rd);
+    x = a > 0.f ? ms_d1555(a, r) : a;               /* (a <= 0: something holds the jack over it; the diode carries nothing) */
+    s->sv[src] = (vo - x) * k;
+    if (m != 255u) nv[m] += w * s->sv[src];
+}
+
+/* the ESP at rest, as it is with nothing in it for longer than its slowest capacitor: everything discharged, IC1b high */
+static void ms20_esp_rest(ms20_t *s)
+{
+    uint32_t i;
+    s->esp_v1 = s->esp_c = s->esp_e[0] = s->esp_e[1] = s->esp_fv[0] = s->esp_fv[1] = s->esp_t = s->esp_b = 0.f;
+    for (i = 0; i < 4u; i++) s->esp_lc[i] = 0.f;
+    for (i = 0; i < 4u; i++) s->esp_hc[i] = 0.f;
+    s->esp_ic1 = KT_VSAT;
+    s->esp_gate = s->esp_pk = s->esp_pos = 0;
+}
+
 /* n mono samples at 44.1 kHz into out: what reaches the mixer, LINE OUT (SIGNAL OUT unless a plug is in it), / MS_VFS */
 static void ms20_render(ms20_t *s, const ms20_patch_t *pt, const ms20_ctl_t *ctl, float *out, uint32_t n)
 {
@@ -915,13 +1135,14 @@ static void ms20_render(ms20_t *s, const ms20_patch_t *pt, const ms20_ctl_t *ctl
     float *sm = s->sm;
     float kbd, porta, r_e1a, r_e1r, r_e2a, r_e2d, r_e2r, e1_ga, e1_rp, e1_g, e2_rd, e2_gd, e2_go, e2_gc, sus, sus_r, k_freq, k_mvca, k_vcf, mg_su, mg_sd, be_hp, be_lp, pw_v, vol, vol_k;
     float c1, c2, e2f, hp_base, lp_base, a_fm_mg, a_fm_eg, a_hp_mg, a_hp_eg, a_lp_mg, a_lp_eg, lv1, lv2, rs1, rs2, sc = 0.f, sc2 = 0.f, voff1, voff2;
-    float esp_g, esp_k17, esp_klo, esp_khi, esp_kfv, esp_thr, esp_adj, wheel_v = (float)ctl->wheel * (5.f / 127.f);
+    ms20_espf_t espf;
+    float esp_g, esp_k17, esp_vw, esp_kw, esp_adj, wheel_v = (float)ctl->wheel * (5.f / 127.f);
     uint32_t i, w1 = pt->p[P_V1WAVE] >> 5, w2 = pt->p[P_V2WAVE] >> 5, pw, esp_on, kgate = ctl->gate, btn = ctl->button;
-    uint32_t ph1 = s->ph1, ph2 = s->ph2, d11 = s->kt18 > KT_VD, d14 = !s->mg_up;
+    uint32_t ph1 = s->ph1, ph2 = s->ph2, d11 = s->kt18 > KT_VD, d14 = !s->mg_up, d1 = s->esp_ic1 > 0.f;
     /* C17's step a sample (see KT_VSAT): it sees R85 to IC13 and R84 + R83 to IC18, so e^(-1 / (fs C17 (R85 || 11 M))) */
     const float kt_e = ms_exp2(-1.442695f / (MS_FS * KT_C17 * (KT_R85 * (KT_R84 + KT_R83) / (KT_R85 + KT_R84 + KT_R83))));
 
-    ms20_nets(&nets, pt, btn, wheel_v, d11, d14);
+    ms20_nets(&nets, pt, btn, wheel_v, d11, d14, d1);
     kbd = (float)n * (1.f / 900.f);                 /* the knobs glide to their places in some 20 ms (a detent is a step otherwise) */
     if (kbd > 1.f)
         kbd = 1.f;
@@ -1030,23 +1251,20 @@ static void ms20_render(ms20_t *s, const ms20_patch_t *pt, const ms20_ctl_t *ctl
 
     /* The external signal processor (KLM-129). The first amplifier (ms20_esp_rin, _rf: SIGNAL LEVEL) and C17 across its
      * feedback (3.2 kHz at 10, higher below), then C15 / C16, then x22 (R50 10 k, R49 220 k), each clipping at its
-     * rails. LOW CUT 47 Hz .. 2.4 kHz (2 poles, 0.033 uF),
-     * HIGH CUT 104 Hz .. 5.3 kHz (4 poles, 0.015 uF), both 2 k + 100 k "C" (reverse audio) pots; the frequency-to-
-     * voltage converter's smoothing (0.056 uF, 10 k + the same pot) follows LOW CUT. */
-    esp_on = nets.plug[DST_ESP_IN];
+     * rails. LOW CUT and HIGH CUT: ms20_esp_lc, _hc (see ESP_R55); the frequency-to-voltage converter's smoothing
+     * (0.056 uF, 10 k + VR6's other gangs) follows LOW CUT. It runs while anything is plugged into it, in or out (with
+     * nothing in SIGNAL IN, IC7's input is open: the ESP at rest, TRIG OUT high); with nothing, it is set at rest. */
+    esp_on = nets.plug[DST_ESP_IN] || nets.onet[SRC_ESP_AMP] != 255u || nets.onet[SRC_ESP_BPF] != 255u
+          || nets.onet[SRC_ESP_FV] != 255u || nets.onet[SRC_ESP_ENV] != 255u || nets.onet[SRC_ESP_TRIG] != 255u;
     {
         float rf = ms20_esp_rf(sm[P_ESP_LEVEL]);
         esp_g = rf / ms20_esp_rin(sm[P_ESP_LEVEL]);
         esp_k17 = 1.f / (1.f + rf * 100e-12f * MS_FS);
     }
-    {
-        float rl = 2e3f + 100e3f * ms_taper(1.f - sm[P_ESP_LOW]), rh = 2e3f + 100e3f * ms_taper(1.f - sm[P_ESP_HIGH]);
-        esp_klo = 1.f / (1.f + rl * 0.033e-6f * MS_FS);
-        esp_khi = 1.f / (1.f + rh * 0.015e-6f * MS_FS);
-        esp_kfv = 1.f / (1.f + (rl + 8e3f) * 0.056e-6f * MS_FS);
-    }
-    esp_thr = 1.07f + sm[P_ESP_THR] * 13.04f;       /* VR3 10 k between R20 680 and R1 820: 1.07 .. 14.1 V at the comparator */
+    ms20_esp_filters(&espf, sm[P_ESP_LOW], sm[P_ESP_HIGH]);
+    ms20_esp_thr(sm[P_ESP_THR], &esp_vw, &esp_kw);
     esp_adj = (1.f + 10.f * ms_taper(sm[P_ESP_CV])) * (1.f / 11.47f); /* CV ADJUST: VR4 10 k A over R38 1 k, R36 470 above */
+    if (!esp_on) ms20_esp_rest(s);
 
     for (i = 0; i < 2u * n; i++) {
         float v_tb, v_freq, cv, cv2, fm, o1, o2, sq1, x, y, g, e1v, vw, white, pink, f, u, vx, v;
@@ -1062,7 +1280,7 @@ static void ms20_render(ms20_t *s, const ms20_patch_t *pt, const ms20_ctl_t *ctl
         }
         if ((s->mg_up == 0u) != d14) {             /* IC15a turns: D14 with it, J7's resistance, every set it is in */
             d14 = !d14;
-            ms20_nets(&nets, pt, btn, wheel_v, d11, d14);
+            ms20_nets(&nets, pt, btn, wheel_v, d11, d14, d1);
         }
 
         /* The noise generator (ms20_noise: TR3's junction through TR2 and IC4, 5 V p-p at W.NOISE). "Pink" is IC4's
@@ -1086,7 +1304,7 @@ static void ms20_render(ms20_t *s, const ms20_patch_t *pt, const ms20_ctl_t *ctl
             s->kt18 = v18 + ms_clamp(t - v18, -KT_SLEW, KT_SLEW);
             if ((s->kt18 > KT_VD) != d11) {         /* D11 turns: TRIG OUT's resistance changes, so does every set it is in */
                 d11 = !d11;
-                ms20_nets(&nets, pt, btn, wheel_v, d11, d14);
+                ms20_nets(&nets, pt, btn, wheel_v, d11, d14, d1);
             }
         }
         /* the triggers. TRIG IN's switch puts R80 (IC18) on its tip, EG1 TRIG IN's puts TRIG IN's tip on its own (so with
@@ -1174,6 +1392,7 @@ static void ms20_render(ms20_t *s, const ms20_patch_t *pt, const ms20_ctl_t *ctl
         s->sv[SRC_KBD_TRIG] = d11 ? (s->kt18 - KT_VD) * (KT_R81 / (KT_R82 + KT_R81)) : 0.f;   /* D11, R82, R81 */
         s->sv[SRC_MG_TRI] = s->mg;
         s->sv[SRC_MG_RECT] = 0.f;                   /* (D14: solved with the sets, below) */
+        s->sv[SRC_ESP_TRIG] = 0.f;                  /* (D1: the same) */
         s->sv[SRC_EG1] = e1v + 5.f;                 /* EG1 OUT (IC18b, R19 1 k, R18 2 k to +15 V) and the panel's legend: 0 V, up to +5 V */
         s->sv[SRC_EG1_REV] = -e1v;                  /* IC18a, R164 / R165: C38's half, +5 V at rest, down to 0 V */
         s->sv[SRC_EG2_REV] = -e2f;                  /* IC20a, R170: SUSTAIN at 0, 0 V down to -5.42 V */
@@ -1192,23 +1411,11 @@ static void ms20_render(ms20_t *s, const ms20_patch_t *pt, const ms20_ctl_t *ctl
                 for (q = 1; q <= nets.nout[k]; q++) v2 += nets.w[k][q] * s->sv[nets.out[k][q]];
                 nv[k] = v2;
             }
-            /* MG OUT's rectangle (J7, see MG_C22), IC15a high: 13.5 V through D14 and R145, R146 to ground, and the set J7
-             * is in (its voltage j0 without J7, J7's share w of its conductance): J = j0 + w k (13.5 - x), k = R146 /
-             * (R145 + R146), so D14 carries (13.5 - x - J) / R145 = (A - x) / r, r = R145 / (1 - w k), A = 13.5 -
-             * j0 / (1 - w k). Nothing in J7: w = 1, j0 = 0 (R145 + R146, 7 k: 1.84 mA, 0.594 V, 4.98 V). */
-            if (d14) {
-                uint32_t m = nets.onet[SRC_MG_RECT];
-                float w = 1.f, j0 = 0.f, r, a, x;
-                if (m != 255u) {
-                    for (q = 1; q <= nets.nout[m]; q++) if (nets.out[m][q] == SRC_MG_RECT) w = nets.w[m][q];
-                    j0 = nv[m];
-                }
-                r = MG_R145 / (1.f - w * MG_K146);
-                a = KT_VSAT - j0 * r * (1.f / MG_R145);
-                x = a > 0.f ? ms_d1555(a, r) : a;   /* (a <= 0: something holds J7 over it; D14 carries nothing) */
-                s->sv[SRC_MG_RECT] = (KT_VSAT - x) * MG_K146;
-                if (m != 255u) nv[m] += w * s->sv[SRC_MG_RECT];
-            }
+            /* MG OUT's rectangle (J7, see MG_C22), IC15a high: 13.5 V through D14 and R145, R146 to ground (ms20_dout;
+             * nothing in J7: 7 k, 1.84 mA, 0.594 V, 4.98 V). ESP TRIG OUT (J30, see ESP_R9), IC1b's output through D1
+             * and R9, R34 */
+            if (d14) ms20_dout(s, &nets, nv, SRC_MG_RECT, KT_VSAT, MG_R145, MG_K146);
+            if (d1) ms20_dout(s, &nets, nv, SRC_ESP_TRIG, s->esp_ic1, ESP_R9, ESP_K34);
             /* INITIAL GAIN (J22): D22 into node B, solved here as the set it is in sees it: the set's own voltage vn
              * behind its resistance rn, then the diode, then node B: R125 to EG2, R122 to ground and R124 to the base
              * (at Vbe), 83.3 k to vb0. A - x = (rn + 83.3 k) Is (exp(x / nVT) - 1), A = vn - vb0, x D22's volts:
@@ -1263,32 +1470,29 @@ static void ms20_render(ms20_t *s, const ms20_patch_t *pt, const ms20_ctl_t *ctl
         /* the external signal processor */
         if (esp_on) {
             float a, b, r, k, h;
-            s->esp_v1 += (-s->jv[DST_ESP_IN] * esp_g - s->esp_v1) * esp_k17;   /* (inverting; C17 across the feedback) */
+            s->esp_v1 += (-MS_IN(DST_ESP_IN, 0.f) * esp_g - s->esp_v1) * esp_k17;   /* (inverting; C17 across the feedback) */
             s->esp_v1 = ms_clamp(s->esp_v1, -13.5f, 13.5f);
             s->esp_c += (s->esp_v1 - s->esp_c) * 0.00227f;  /* C15 / C16 (0.5 uF) into R50 10 k: 32 Hz */
             a = ms_clamp(-22.f * (s->esp_v1 - s->esp_c), -13.5f, 13.5f);   /* R49 220 k / R50 10 k, inverting again */
-            s->sv[SRC_ESP_AMP] = a * 0.1093f;       /* R47 22 k / R46 2.7 k */
-            b = a * 0.595f;                         /* R55 680 / R56 1 k */
-            s->esp_h1 += (b - s->esp_h1) * esp_klo; b -= s->esp_h1;      /* LOW CUT: two equal poles */
-            s->esp_h2 += (b - s->esp_h2) * esp_klo; b -= s->esp_h2;
-            s->esp_l[0] += (b - s->esp_l[0]) * esp_khi;                 /* HIGH CUT: four */
-            s->esp_l[1] += (s->esp_l[0] - s->esp_l[1]) * esp_khi;
-            s->esp_l[2] += (s->esp_l[1] - s->esp_l[2]) * esp_khi;
-            s->esp_l[3] += (s->esp_l[2] - s->esp_l[3]) * esp_khi;
-            b = s->esp_l[3];
-            s->sv[SRC_ESP_BPF] = b * 0.2126f;       /* R39 10 k / R40 2.7 k */
-            /* the envelope follower, off the amplifier: D4, R48 1 k into C1 1 uF, R3 22 k down; IC1 (pins 1-3) twice
-             * that (R4 100 k, R2 100 k), at most its rails. ENV OUT: half of it (R11 / R35, 2.7 k each) */
-            r = a - 0.5f;
-            if (r > s->esp_env) s->esp_env += (r - s->esp_env) * 0.0118f;
-            s->esp_env -= s->esp_env * 0.000515f;
-            r = ms_clamp(2.f * s->esp_env, 0.f, 13.5f);
+            s->sv[SRC_ESP_AMP] = a * (2.7e3f / 24.7e3f);   /* R47 22 k over R46 2.7 k */
+            b = ms20_esp_lc(s->esp_lc, a * ESP_KS, &espf);  /* R55 / R56, LOW CUT (IC6a) */
+            b = ms20_esp_hc(s->esp_hc, b, &espf);           /* HIGH CUT: IC6b */
+            b = ms20_esp_hc(s->esp_hc + 2, b, &espf);       /* IC5a */
+            s->sv[SRC_ESP_BPF] = b * (2.7e3f / 12.7e3f);   /* R39 10 k over R40 2.7 k */
+            /* the envelope follower (ms20_esp_env), off IC7's output; IC1a (pins 1-3) twice C1, at most its rails. ENV
+             * OUT: half of that (R11 over R35, 2.7 k each) */
+            r = ms_clamp(2.f * ms20_esp_env(s->esp_e, a), -KT_VSAT, KT_VSAT);
             s->sv[SRC_ESP_ENV] = r * 0.5f;
-            if (r > esp_thr + 0.45f) s->esp_gate = 1;                     /* (R19 100 k / R21 3.3 k: the comparator's hysteresis) */
-            else if (r < esp_thr - 0.45f) s->esp_gate = 0;
-            /* PEAK: TR5 from it through R5 100 k against R6 150 k to -15 V, on from 11 V (0.6 V at its base) */
-            s->esp_pk = r > 11.f;
-            s->sv[SRC_ESP_TRIG] = s->esp_gate ? 0.f : 5.2f;
+            {                                       /* TRIG: IC1b, pin 5 (THRESHOLD and R19 from pin 7) against pin 6; it slews */
+                float v = s->esp_ic1, t = esp_vw + esp_kw * v > r ? KT_VSAT : -KT_VSAT;
+                s->esp_ic1 = v + ms_clamp(t - v, -KT_SLEW, KT_SLEW);
+                s->esp_gate = s->esp_ic1 < 0.f;     /* (its lamp: lit while pin 7 is low) */
+                if ((s->esp_ic1 > 0.f) != d1) {     /* D1 turns: TRIG OUT's resistance changes, so does every set it is in */
+                    d1 = !d1;
+                    ms20_nets(&nets, pt, btn, wheel_v, d11, d14, d1);
+                }
+            }
+            s->esp_pk = r > ESP_PEAK;               /* PEAK: TR5 (see ESP_R9) */
             /* F-V: a voltage proportional to the frequency, as the VCOs want it. IC2 (pins 2, 4, 5) squares the band-
              * passed signal with +-68 mV of hysteresis (R29 220 k / R30 1 k from its +-15 V output) and IC2 (pins 1, 6,
              * 7) turns it over; C4 / D3 and C3 / D2 (220 p) put the rising edge of either into TR2's base: two
@@ -1303,9 +1507,7 @@ static void ms20_render(ms20_t *s, const ms20_patch_t *pt, const ms20_ctl_t *ctl
             s->esp_b = b;
             if (k <= 1.f) { h = (s->esp_t < k ? s->esp_t : k) + 1.f - k; s->esp_t = MS20_FV_W - (1.f - k); }
             else { h = s->esp_t < 1.f ? s->esp_t : 1.f; s->esp_t = s->esp_t > 1.f ? s->esp_t - 1.f : 0.f; }
-            s->esp_f1 += (15.f * h - s->esp_f1) * esp_kfv;
-            s->esp_f2 += (s->esp_f1 - s->esp_f2) * esp_kfv;
-            s->sv[SRC_ESP_FV] = ms_clamp(s->esp_f2, -13.5f, 13.5f) * esp_adj;
+            s->sv[SRC_ESP_FV] = ms20_esp_fv(s->esp_fv, 15.f * h, &espf) * esp_adj;   /* (ms20_esp_fv: IC3) */
         }
 
         /* The VCOs. TOTAL (J4: R72 100 k to ground, R71 10 k into IC6, a follower: x 1; with nothing in it, J3's tip,
@@ -1481,8 +1683,7 @@ static void ms20_render(ms20_t *s, const ms20_patch_t *pt, const ms20_ctl_t *ctl
         ms20_k35_t z = {0.f, 0.f, 0.f, 0.f, 0.f};
         s->hp = s->lp = z;
         s->hp_dc = s->lp_dc = s->vca_i = s->vca_c = s->vca_ib = s->vca_vbe = s->vca_w = s->d22_i = s->out_lp = s->out_dc = s->line_dc = s->pk = s->sh = s->mvca = 0.f;
-        s->esp_v1 = s->esp_c = s->esp_h1 = s->esp_h2 = s->esp_env = s->esp_f1 = s->esp_f2 = s->esp_t = s->esp_b = 0.f;
-        for (i = 0; i < 4u; i++) s->esp_l[i] = 0.f;
+        ms20_esp_rest(s);
         for (i = 0; i < MS_NSRC; i++) s->sv[i] = 0.f;
         for (i = 0; i < 64u; i++) s->dec[i] = 0.f;
     }

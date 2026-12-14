@@ -1216,6 +1216,244 @@ static void test_line_out(void)
     CHECK(dB(hi / lo) > 10, "HIGH CUT from 2 to 10 brings the 12th harmonic up %.1f dB", dB(hi / lo));
 }
 
+/* The ESP's filters and outputs (KLM-129), worked out again from the parts. LOW CUT: R55 680 / R56 1 k (0.595 behind
+ * 405 ohms) into a unity-gain Sallen-Key high-pass, C12 / C10 .033, R52 / R45 2 k + a gang of VR6 each; HIGH CUT: two
+ * Sallen-Key low-passes, .015 and 2 k + a gang of VR5 throughout (C5 taken as .015) */
+static double esp_lc_h(double r, double f)       /* the high-pass with the divider's resistance in it, of the divider's volts */
+{
+    const double rs = 680.0 * 1e3 / 1680, c = 0.033e-6, w = 2 * M_PI * f;
+    double re = 1 - w * w * c * c * r * (r + rs), im = w * c * (2 * r + rs);
+    return w * w * c * c * r * r / sqrt(re * re + im * im);
+}
+static double esp_hc_h(double r, double f) { double x = 2 * M_PI * f * r * 0.015e-6; return 1 / ((1 + x * x) * (1 + x * x)); }
+/* a section's response, measured: a sine through it (LOW CUT, or HIGH CUT's two), over a whole number of cycles */
+static double esp_amp(int lc, const ms20_espf_t *f, double hz, double a)
+{
+    float st[8] = {0};
+    uint32_t n, ns = (uint32_t)(MS_FS * 0.3), nm = (uint32_t)(floor(hz * 0.5) * MS_FS / hz + 0.5);
+    double re = 0, im = 0;
+    for (n = 0; n < ns + nm; n++) {
+        double ph = 2 * M_PI * hz * n / MS_FS, y;
+        y = lc ? ms20_esp_lc(st, (float)(a * sin(ph)), f) : ms20_esp_hc(st + 2, ms20_esp_hc(st, (float)(a * sin(ph)), f), f);
+        if (n >= ns) { re += y * sin(ph); im += y * cos(ph); }
+    }
+    return 2 * sqrt(re * re + im * im) / nm / a;
+}
+static void test_esp(void)
+{
+    static const float at[] = {0.f, 5.f, 10.f};
+    static const double m[] = {0.5, 1, 2};
+    ms20_patch_t p;
+    ms20_espf_t f;
+    uint32_t k, j, i, ok;
+    double worst = 0, worst0 = 0, a, b, lo, hi;
+    /* each section against the circuit: the trapezoidal solve is the bilinear transform of the circuit, prewarped at
+     * the section's corner, so it is the circuit's response at tan-warped frequencies (to 0.01 dB), and the circuit's
+     * own at the corner */
+    for (k = 0; k < 3u; k++) {
+        float kk = K(at[k]) / 127.f;
+        double rl, rh, w0l, w0h, cl, ch;
+        ms20_esp_filters(&f, kk, kk);
+        rl = 2e3 + 100e3 * ms_taper(1.f - kk);
+        rh = rl;
+        w0l = 1 / (0.033e-6 * sqrt(rl * (rl + 680.0 * 1e3 / 1680)));
+        w0h = 1 / (rh * 0.015e-6);
+        cl = w0l / tan(w0l / 2 / MS_FS);
+        ch = w0h / tan(w0h / 2 / MS_FS);
+        for (j = 0; j < 3u; j++) {
+            double fl = w0l / (2 * M_PI) * m[j], fh = w0h / (2 * M_PI) * m[j];
+            double gl = esp_amp(1, &f, fl, 1), gh = esp_amp(0, &f, fh, 1);
+            double el = dB(gl / esp_lc_h(rl, cl * tan(M_PI * fl / MS_FS) / (2 * M_PI)));
+            double eh = dB(gh / esp_hc_h(rh, ch * tan(M_PI * fh / MS_FS) / (2 * M_PI)));
+            if (fabs(el) > worst) worst = fabs(el);
+            if (fabs(eh) > worst) worst = fabs(eh);
+            if (j == 1u) {
+                if (fabs(dB(gl / esp_lc_h(rl, fl))) > worst0) worst0 = fabs(dB(gl / esp_lc_h(rl, fl)));
+                if (fabs(dB(gh / esp_hc_h(rh, fh))) > worst0) worst0 = fabs(dB(gh / esp_hc_h(rh, fh)));
+            }
+        }
+    }
+    CHECK(worst < 0.01 && worst0 < 0.01, "ESP LOW CUT, HIGH CUT at 0, 5, 10, half to twice their corners: within %.4f dB of the circuit (warped), %.4f dB at the corners",
+          worst, worst0);
+    /* the numbers that follow from the parts: LOW CUT 47.2 Hz .. 2.20 kHz (Q 0.498), passing 0.832 in band at 10 (the
+     * divider's 405 ohms into R45's 2 k: what the bilinear transform puts at half the sample rate); HIGH CUT 104 Hz ..
+     * 5.31 kHz, a quarter (-12 dB) there */
+    ms20_esp_filters(&f, 1.f, 1.f);
+    {
+        float st[4] = {0};
+        for (i = 0; i < 4410u; i++) a = ms20_esp_lc(st, i & 1u ? -1.f : 1.f, &f);
+        a = fabs(a);
+    }
+    ms20_esp_filters(&f, 0.f, 0.f);
+    b = esp_amp(0, &f, 1 / (2 * M_PI * 102e3 * 0.015e-6), 1);
+    CHECK(fabs(a / (2e3 / (2e3 + 680.0 * 1e3 / 1680)) - 1) < 0.002 && fabs(b / 0.25 - 1) < 0.002,
+          "LOW CUT 10 at 44.1 kHz: %.4f of the divider's volts (R45 / (R45 + R55 || R56) = 0.832); HIGH CUT 0 at 104 Hz: %.4f", a, b);
+    /* IC6a clips: the preamp's full square (13.5 V, 8.04 V after the divider) at 20 Hz, LOW CUT 0: each edge a 16 V
+     * step through the high-pass; its output stays at 13.5 V, and the section comes back */
+    {
+        float st[4] = {0};
+        double top = 0, x;
+        for (i = 0, ok = 1; i < (uint32_t)MS_FS; i++) {
+            x = ms20_esp_lc(st, (fmod(i * 20.0 / MS_FS, 1.0) < 0.5 ? 13.5f : -13.5f) * ESP_KS, &f);
+            if (fabs(x) > top) top = fabs(x);
+            ok &= x == x;
+        }
+        for (i = 0; i < (uint32_t)(MS_FS * 0.5); i++) x = ms20_esp_lc(st, 0.f, &f);
+        CHECK(ok && top == 13.5 && fabs(x) < 1e-4, "IC6a with a full square at 20 Hz, LOW CUT 0: at its rail (%.2f V), and back to %.1g V", top, x);
+    }
+    /* THRESHOLD: IC1b's pin 5 from VR3's wiper (R20 680, VR3 10 k B, R1 820 across 15 V) through R21 3.3 k, and R19
+     * 100 k from pin 7: the envelope turns TRIG OUT low above the first, high again under the second */
+    {
+        static const double up[] = {1.555, 7.935, 14.090}, dn[] = {0.501, 6.365, 13.066};
+        float vw, kw;
+        for (k = 0, ok = 1; k < 3u; k++) {
+            ms20_esp_thr(k * 0.5f, &vw, &kw);
+            ok &= fabs(vw + kw * 13.5 - up[k]) < 0.002 && fabs(vw - kw * 13.5 - dn[k]) < 0.002;
+        }
+        ms20_esp_thr(0.5f, &vw, &kw);
+        CHECK(ok, "THRESHOLD 5: TRIG low above %.3f V of envelope, high again under %.3f (R19 / R21 and VR3's own resistance)", vw + kw * 13.5, vw - kw * 13.5);
+    }
+    /* TRIG OUT with nothing in SIGNAL IN: the ESP at rest, IC1b high, D1 at its current: S&H IN (100 k) sees 4.90 V;
+     * into TRIG IN it is not a key (FLAT-20 ran the ESP only with a plug in SIGNAL IN, and left TRIG OUT at 0 V: a key
+     * held for good) */
+    p = init_patch(); cable(&p, 0, SRC_ESP_TRIG, DST_SH_IN);
+    fresh(); blk = 1; run(&p, 0.01);
+    CHECK(fabs(syn.jv[DST_SH_IN] - mg_rect_hi(0, 100e3)) < 0.002, "ESP TRIG OUT at rest into S&H IN: %.4f V (%.4f by D1's curve: R9 4.3 k, R34 2.7 k)",
+          syn.jv[DST_SH_IN], mg_rect_hi(0, 100e3));
+    p = init_patch(); cable(&p, 0, SRC_ESP_TRIG, DST_TRIG);
+    fresh(); ctl.gate = 1; run(&p, 0.3);
+    CHECK(rms(buf + N(0.1), N(0.2)) < 1e-3, "ESP TRIG OUT at rest into TRIG IN: no trigger (%.2g V)", rms(buf + N(0.1), N(0.2)));
+    /* a signal over THRESHOLD: TRIG OUT low (0 V behind R34 2.7 k against S&H IN's 100 k), its lamp lit */
+    p = init_patch(); p.p[P_V1WAVE] = W(0); p.p[P_ESP_LEVEL] = K(8); p.p[P_ESP_THR] = 0;
+    cable(&p, 0, SRC_VCO1, DST_ESP_IN); cable(&p, 1, SRC_ESP_TRIG, DST_SH_IN);
+    fresh(); ctl.gate = 1; ctl.note = 72 * 256; run(&p, 0.3);
+    CHECK(fabs(syn.jv[DST_SH_IN]) < 1e-6 && (syn.lamp & 4u), "a signal over THRESHOLD: TRIG OUT %.2g V, its lamp %s", syn.jv[DST_SH_IN], syn.lamp & 4u ? "lit" : "dark");
+    /* the hysteresis: the same envelope between the two turns keeps whichever state it came in */
+    p.p[P_ESP_LEVEL] = K(1.5); fresh(); ctl.gate = 1; tap_src = SRC_ESP_ENV; run(&p, 0.5);
+    for (i = N(0.4), lo = 99, hi = 0; i < N(0.5); i++) { if (2 * tap[i] < lo) lo = 2 * tap[i]; if (2 * tap[i] > hi) hi = 2 * tap[i]; }
+    a = 0.5 * (lo + hi);                            /* (ENV OUT is half of IC1a's output) */
+    for (k = 0, b = -1; k <= 127u; k++) {           /* THRESHOLD where the envelope is half way between the turns */
+        float vw, kw;
+        ms20_esp_thr(k / 127.f, &vw, &kw);
+        if (b < 0 && vw > a) b = k, ok = vw - kw * 13.5 < lo && hi < vw + kw * 13.5;
+    }
+    lo = hi = 0;
+    if (b > 0 && ok) {
+        p.p[P_ESP_THR] = (uint8_t)b;
+        fresh(); ctl.gate = 1; run(&p, 0.5); hi = syn.jv[DST_SH_IN];
+        p.p[P_ESP_THR] = 0; fresh(); ctl.gate = 1; run(&p, 0.5);
+        p.p[P_ESP_THR] = (uint8_t)b; run(&p, 0.5); lo = syn.jv[DST_SH_IN];
+    }
+    CHECK(b > 0 && hi > 4.5 && fabs(lo) < 1e-6, "envelope %.2f V, THRESHOLD %.1f: from rest TRIG OUT stays high (%.2f V), from over it stays low (%.2g V)",
+          a, b / 12.7, hi, lo);
+}
+
+/* the envelope follower worked out again, finely (16 steps a sample, explicit): C1 1 uF from D4 (1S1555 by Toshiba's
+ * curve, bisection) and R48 1 k off IC7's output a, R3 22 k across it */
+static double env_id(double v)                   /* D4 + R48 with v across them: the current */
+{
+    const double n = 1.739 * 0.02569;
+    double x, e;
+    int i;
+    if (v <= 0) return 0;
+    x = fmin(v, n * log(1 + v / (1e3 * 3.11e-9)));  /* (Newton from above, in double: to the last bit) */
+    for (i = 0; i < 12; i++) { e = 3.11e-9 * exp(x / n); x -= (v - x - 1e3 * (e - 3.11e-9)) / (-1 - 1e3 * e / n); }
+    return 3.11e-9 * (exp(x / n) - 1);
+}
+static double env_ref(double c1, double a, double dt) { return c1 + dt * (env_id(a - c1) - c1 / 22e3) / 1e-6; }
+/* the F-V low-pass worked out again, finely (16 steps a sample, explicit): R1 (R37 + gang + 221 ohms) to X, C11 X to the output, R2 (gang + R54)
+ * to P, C6 to ground; the output P, or the rail with P past it */
+static void fv_ref(double *c11, double *c6, double vin, double r1, double r2, double dt)
+{
+    double p = *c6, o = p > 13.5 ? 13.5 : p, x = o + *c11, i2 = (x - p) / r2, i1 = (vin - x) / r1 - i2;
+    *c11 += dt * i1 / 0.056e-6;
+    *c6 += dt * i2 / 0.056e-6;
+}
+static void test_esp_env_fv(void)
+{
+    float st[2] = {0, 0}, v = 0;
+    double c = 0, vf, t63 = 0, r63 = 0, rel = 0, top, lo, hi, rlo, rhi, worst;
+    uint32_t i, j, k;
+    const double dt = 1 / MS_FS / 16;
+    /* a 10 V step from rest: C1 to 63 % of where it settles (9.061 V), against the circuit (to a sample: 1 % of the
+     * time); then let go: R3 C1, 22 ms */
+    for (i = 0; i < (uint32_t)(MS_FS * 0.1); i++) {
+        v = ms20_esp_env(st, 10.f);
+        for (j = 0; j < 16u; j++) c = env_ref(c, 10, dt);
+        if (!t63 && v > 0.632 * 9.061) t63 = (i + 1) / MS_FS;
+        if (!r63 && c > 0.632 * 9.061) r63 = (i + 1) / MS_FS;
+    }
+    vf = v;
+    for (i = 0; i < (uint32_t)(MS_FS * 0.1); i++) {
+        v = ms20_esp_env(st, 0.f);
+        if (!rel && v < vf * exp(-1)) rel = (i + 1) / MS_FS;
+    }
+    CHECK(fabs(vf / c - 1) < 0.001 && fabs(t63 / r63 - 1) < 0.03 && fabs(rel / 22e-3 - 1) < 0.005,
+          "envelope follower, a 10 V step: C1 settles at %.3f V (%.3f by the circuit), 63 %% in %.3f ms (%.3f); let go: 1 / e in %.2f ms (R3 C1 22 ms)",
+          vf, c, t63 * 1e3, r63 * 1e3, rel * 1e3);
+    /* a low tone (50 Hz, 10 V): C1 tops up at each peak and sags through R3 between: the ripple */
+    st[0] = st[1] = 0; c = 0; lo = rlo = 99; hi = rhi = 0;
+    for (i = 0; i < (uint32_t)(MS_FS * 0.5); i++) {
+        double t = i / MS_FS;
+        v = ms20_esp_env(st, (float)(10 * sin(2 * M_PI * 50 * t)));
+        for (j = 0; j < 16u; j++) c = env_ref(c, 10 * sin(2 * M_PI * 50 * (t + (j + 1) * dt - 1 / MS_FS)), dt);
+        if (t >= 0.4) { if (v < lo) lo = v; if (v > hi) hi = v; if (c < rlo) rlo = c; if (c > rhi) rhi = c; }
+    }
+    CHECK(fabs(hi / rhi - 1) < 0.002 && fabs((hi - lo) / (rhi - rlo) - 1) < 0.02,
+          "envelope follower, 50 Hz at 10 V: %.3f V, %.3f V ripple (%.3f, %.3f by the circuit)", hi, hi - lo, rhi, rhi - rlo);
+    /* ENV OUT's top: IC7 at its rail held, C1 at (13.5 - D4) x 22 / 23; IC1a twice that stops at 13.5 V: 6.75 V */
+    st[0] = st[1] = 0;
+    for (i = 0; i < (uint32_t)(MS_FS * 0.5); i++) v = ms20_esp_env(st, 13.5f);
+    top = 2 * v > 13.5 ? 6.75 : v;
+    CHECK(fabs(v - 12.40) < 0.01 && top == 6.75, "IC7 held at 13.5 V: C1 %.2f V, ENV OUT %.2f V (the specification's 5 V is not the circuit's top)", v, top);
+    /* the F-V low-pass against the circuit, LOW CUT 0, 5, 10, half to twice its corner (the bilinear transform,
+     * warped), and IC3 at its rail: 15 V in, 13.5 V out; then 0 V in, back down as the circuit comes */
+    worst = 0;
+    for (k = 0; k < 3u; k++) {
+        float kk = k * 0.5f;
+        ms20_espf_t f;
+        double r1, r2, w0, cw;
+        ms20_esp_filters(&f, kk, 0.f);
+        r1 = 10e3 + 100e3 * ms_taper(1.f - kk) + eg_ron(15.f);
+        r2 = 10e3 + 100e3 * ms_taper(1.f - kk);
+        w0 = 1 / (0.056e-6 * sqrt(r1 * r2));
+        cw = w0 / tan(w0 / 2 / MS_FS);
+        for (j = 0; j < 3u; j++) {
+            double hz = w0 / (2 * M_PI) * (j == 0 ? 0.5 : j == 1 ? 1 : 2), wa = cw * tan(M_PI * hz / MS_FS), re = 0, im = 0, want;
+            float sf[2] = {0, 0};
+            uint32_t ns = (uint32_t)(MS_FS * 0.3), nm = (uint32_t)(floor(hz * 0.5) * MS_FS / hz + 0.5);
+            for (i = 0; i < ns + nm; i++) {
+                double ph = 2 * M_PI * hz * i / MS_FS, y = ms20_esp_fv(sf, (float)sin(ph), &f);
+                if (i >= ns) { re += y * sin(ph); im += y * cos(ph); }
+            }
+            want = 1 / sqrt((1 + wa * wa * r1 * r1 * 0.056e-6 * 0.056e-6) * (1 + wa * wa * r2 * r2 * 0.056e-6 * 0.056e-6));
+            if (fabs(dB(2 * sqrt(re * re + im * im) / nm / want)) > worst) worst = fabs(dB(2 * sqrt(re * re + im * im) / nm / want));
+        }
+    }
+    {
+        ms20_espf_t f;
+        float sf[2] = {0, 0}, o = 0;
+        double c11 = 0, c6 = 0, r1, r2, tm = 0, rm = 0;
+        ms20_esp_filters(&f, 0.5f, 0.f);
+        r1 = 10e3 + 100e3 * ms_taper(0.5f) + eg_ron(15.f);
+        r2 = 10e3 + 100e3 * ms_taper(0.5f);
+        for (i = 0; i < (uint32_t)(MS_FS * 0.2); i++) {
+            o = ms20_esp_fv(sf, 15.f, &f);
+            for (j = 0; j < 16u; j++) fv_ref(&c11, &c6, 15, r1, r2, dt);
+        }
+        top = o;
+        for (i = 0; i < (uint32_t)(MS_FS * 0.05); i++) {
+            o = ms20_esp_fv(sf, 0.f, &f);
+            for (j = 0; j < 16u; j++) fv_ref(&c11, &c6, 0, r1, r2, dt);
+            if (!tm && o < 6.75f) tm = (i + 1) / MS_FS;
+            if (!rm && c6 < 6.75) rm = (i + 1) / MS_FS;
+        }
+        CHECK(worst < 0.001 && top == 13.5f && fabs(tm / rm - 1) < 0.02,
+              "F-V low-pass: within %.4f dB of the circuit (warped); held at 15 V in, IC3 at %.2f V; let go, half way down in %.2f ms (%.2f by the circuit)",
+              worst, top, tm * 1e3, rm * 1e3);
+    }
+}
+
 int main(void)
 {
     test_pitch();
@@ -1234,6 +1472,8 @@ int main(void)
     test_fine();
     test_noise();
     test_fuzz();
+    test_esp();
+    test_esp_env_fv();
     printf("%d checks, %d failed\n", checks, fails);
     return fails != 0;
 }
