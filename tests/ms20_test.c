@@ -1408,17 +1408,18 @@ static void test_esp_env_fv(void)
     double c = 0, vf, t63 = 0, r63 = 0, rel = 0, top, lo, hi, rlo, rhi, worst;
     uint32_t i, j, k;
     const double dt = 1 / MS_FS / 16;
+    const ms_dr_t d4 = ms_d1555_r(ESP_RD4);       /* (D4 and R48 + C1's companion, for ms_d1555t) */
     /* a 10 V step from rest: C1 to 63 % of where it settles (9.061 V), against the circuit (to a sample: 1 % of the
      * time); then let go: R3 C1, 22 ms */
     for (i = 0; i < (uint32_t)(MS_FS * 0.1); i++) {
-        v = ms20_esp_env(st, 10.f);
+        v = ms20_esp_env(st, 10.f, &d4);
         for (j = 0; j < 16u; j++) c = env_ref(c, 10, dt);
         if (!t63 && v > 0.632 * 9.061) t63 = (i + 1) / MS_FS;
         if (!r63 && c > 0.632 * 9.061) r63 = (i + 1) / MS_FS;
     }
     vf = v;
     for (i = 0; i < (uint32_t)(MS_FS * 0.1); i++) {
-        v = ms20_esp_env(st, 0.f);
+        v = ms20_esp_env(st, 0.f, &d4);
         if (!rel && v < vf * exp(-1)) rel = (i + 1) / MS_FS;
     }
     CHECK(fabs(vf / c - 1) < 0.001 && fabs(t63 / r63 - 1) < 0.03 && fabs(rel / 22e-3 - 1) < 0.005,
@@ -1428,7 +1429,7 @@ static void test_esp_env_fv(void)
     st[0] = st[1] = 0; c = 0; lo = rlo = 99; hi = rhi = 0;
     for (i = 0; i < (uint32_t)(MS_FS * 0.5); i++) {
         double t = i / MS_FS;
-        v = ms20_esp_env(st, (float)(10 * sin(2 * M_PI * 50 * t)));
+        v = ms20_esp_env(st, (float)(10 * sin(2 * M_PI * 50 * t)), &d4);
         for (j = 0; j < 16u; j++) c = env_ref(c, 10 * sin(2 * M_PI * 50 * (t + (j + 1) * dt - 1 / MS_FS)), dt);
         if (t >= 0.4) { if (v < lo) lo = v; if (v > hi) hi = v; if (c < rlo) rlo = c; if (c > rhi) rhi = c; }
     }
@@ -1436,7 +1437,7 @@ static void test_esp_env_fv(void)
           "envelope follower, 50 Hz at 10 V: %.3f V, %.3f V ripple (%.3f, %.3f by the circuit)", hi, hi - lo, rhi, rhi - rlo);
     /* ENV OUT's top: IC7 at its rail held, C1 at (13.5 - D4) x 22 / 23; IC1a twice that stops at 13.5 V: 6.75 V */
     st[0] = st[1] = 0;
-    for (i = 0; i < (uint32_t)(MS_FS * 0.5); i++) v = ms20_esp_env(st, 13.5f);
+    for (i = 0; i < (uint32_t)(MS_FS * 0.5); i++) v = ms20_esp_env(st, 13.5f, &d4);
     top = 2 * v > 13.5 ? 6.75 : v;
     CHECK(fabs(v - 12.40) < 0.01 && top == 6.75, "IC7 held at 13.5 V: C1 %.2f V, ENV OUT %.2f V (the specification's 5 V is not the circuit's top)", v, top);
     /* the F-V low-pass against the circuit, LOW CUT 0, 5, 10, half to twice its corner (the bilinear transform,
