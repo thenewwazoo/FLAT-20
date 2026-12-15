@@ -45,11 +45,15 @@
  *                   LINK_HIST_BASE, LINK_HIST_WIDTH). No reply. Added within version 3: firmware before it lets it be
  *                   (and before the window, lets one with the window be, starting nothing over).
  *   TYPE 6, DIAG    (FM-1 -> host; only a FLAT20_DIAG build sends it, every second) (n2 n1 n0  min_hi min_lo  max_hi max_lo
- *                   s3 s2 s1 s0) x 2: an event's time from where it arrives to the render reading it (us: app_audio's
- *                   start, where ms20_render takes ctl), since the last CPU message: the key scan seeing a key change
- *                   (the timer interrupt), then a USB MIDI note on or off taken from the USB (usb.c); n events, min,
- *                   max, s their sum (28 bits). Then the page the screen shows, the flash saves since boot (0..127)
- *                   and the longest of them (s2 s1 s0, us: the interrupts are off for most of it).
+ *                   s3 s2 s1 s0) x 3: an event's way from its arrival to the frame it is played at, in frames (flat20.c
+ *                   EV_L every time unless it was late), since the last CPU message: the keys (the key scan's stamp,
+ *                   the timer interrupt), MIDI (USB, as usb.c takes it from EP1; the TRS jack), the main loop's own
+ *                   (an encoder, a preset, a cable); n events, min, max, s their sum (28 bits). Then the page the
+ *                   screen shows, the flash saves since boot (0..127) and the longest of them (s2 s1 s0, us: the
+ *                   interrupts are off for most of it); then the half buffers since the last CPU message (h3..h0), how
+ *                   many of them the audio interrupt entered late enough for its clock to carry on (l3..l0: platform.c
+ *                   audio_anchor), and how many halves went by unseen (m1 m0: a flash erase); the audio interrupt's
+ *                   period, measured from its entries (p3..p0, 1/256 of a TIMER4 tick: 24 MHz).
  *
  * All payload bytes are 7-bit clean (knobs 0..127 and 0..15, ASCII name). NPARAM/NSRC/NDST let the host
  * detect schema mismatches. Bump LINK_VERSION on wire format changes. */
@@ -74,7 +78,7 @@
 #define LINK_CABLES_LEN (7u + 2u + 2u * MS_NCABLE + 1u)
 #define LINK_TAKES_CABLES 4u    /* (STATE's flag) */
 #define LINK_STATE_LEN (7u + 3u + 2u * MS_NPARAM + 2u * MS_NCABLE + 3u + 12u + 2u + 13u + 2u * LINK_NHIST + 1u)
-#define LINK_DIAG_LEN (7u + 2u * 11u + 1u + 1u + 3u + 1u)
+#define LINK_DIAG_LEN (7u + 3u * 11u + 1u + 1u + 3u + 4u + 4u + 2u + 4u + 1u)
 #define LINK_LIVE_LEN (7u + 6u + 1u)
 #define LINK_VIEW_LEN (7u + 3u + 1u)
 #define LINK_MAX LINK_STATE_LEN
@@ -99,7 +103,7 @@ typedef struct {                                     /* STATE's CPU report (us),
 } link_cpu_t;
 
 typedef struct {
-    uint32_t n, min, max, sum;                       /* (TYPE 6, DIAG) us */
+    uint32_t n, min, max, sum;                       /* (TYPE 6, DIAG) frames */
 } link_lat_t;
 
 typedef struct {
@@ -173,12 +177,13 @@ static uint32_t link_state(uint8_t *o, const ms20_patch_t *p, const link_meta_t 
     return n;
 }
 
-/* Encode DIAG message into o (LINK_DIAG_LEN bytes); returns byte count. l: the key scan's, then USB MIDI's; the page,
- * the flash saves and the longest (us) */
-static uint32_t link_diag(uint8_t *o, const link_lat_t l[2], uint32_t page, uint32_t saves, uint32_t save_us)
+/* Encode DIAG message into o (LINK_DIAG_LEN bytes); returns byte count. l: the keys', MIDI's, the main loop's; the page,
+ * the flash saves and the longest (us); the halves, the late entries, the halves missed, the period (1/256 tick) */
+static uint32_t link_diag(uint8_t *o, const link_lat_t l[3], uint32_t page, uint32_t saves, uint32_t save_us,
+                          uint32_t halves, uint32_t late, uint32_t missed, uint32_t period)
 {
     uint32_t n = link_head(o, LINK_DIAG), i;
-    for (i = 0; i < 2u; i++) {
+    for (i = 0; i < 3u; i++) {
         n += link_u7n(o + n, l[i].n, 3u);
         n += link_u14(o + n, l[i].n ? l[i].min : 0u);
         n += link_u14(o + n, l[i].max);
@@ -187,6 +192,10 @@ static uint32_t link_diag(uint8_t *o, const link_lat_t l[2], uint32_t page, uint
     o[n++] = (uint8_t)(page & 0x7Fu);
     n += link_u7n(o + n, saves, 1u);
     n += link_u7n(o + n, save_us, 3u);
+    n += link_u7n(o + n, halves, 4u);
+    n += link_u7n(o + n, late, 4u);
+    n += link_u7n(o + n, missed, 2u);
+    n += link_u7n(o + n, period, 4u);
     o[n++] = 0xF7u;
     return n;
 }

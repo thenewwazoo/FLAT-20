@@ -60,6 +60,11 @@ Key MS-20 behaviors that are faithfully modeled:
 - The ESP's `SIGNAL LEVEL`: its amplifiers' gain as the schematic's VR7, R51, R53 and ×22 give it (within 5 %); with `SIGNAL OUT` in it, silent at 0, rising with the knob, `PEAK` (TR5, off the envelope follower) dark at 6 and lit at 7
 - Fine adjustment: a knob without sixteenths reaches the engine exactly as before; one sixteenth of `PITCH` is 1.25 cents
 - VCO 2's `PITCH` lands on intervals: 20 cents a step (the schematic's ±1.115 octaves would be 21.07, which no whole step of lands on a fifth; −12.8 to +12.6 semitones here), and each detent of a coarse turn is a semitone, counted from the middle of the dial
+- Events at the sample: a key, the gate and the switch played at any frame of a call move the circuit from that frame's first sample, and the sound is the same bit for bit however the render is split into calls; a knob moved inside a call glides from its frame
+
+### Timing
+
+Every key, MIDI message (USB or the TRS jack), knob, cable and preset change is played a constant time after it arrived: it is stamped where it arrives, in an interrupt (the key scan; USB, polled at 2 kHz even while the sound is being computed; the TRS jack), and the audio interrupt plays it exactly 514 frames (11.65 ms) after the frame it arrived at, to the sample, whatever the screen, the USB or a save is doing. Measured on the FM-1 (`tools/fm1_latency.py` on a `FLAT20_DIAG` build, 420 USB notes at random times): every note played 514 frames after its arrival, with the screen idle and redrawing; seen from the Mac, the spread left is the Mac's and USB's own (std 0.16 ms, was 1.75 ms). A flash save still stops everything for up to 30 ms: what arrives meanwhile is late, and counted. `tests/event_test.py` checks the same through the firmware on the computer. How it works: docs/RULES.md, "Events".
 
 ### Reference recordings
 

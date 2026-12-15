@@ -12,6 +12,8 @@
                                             the whole patch panel, one cable each (none: every cable out)
   fm1_patch.py preset 7                     load a preset (1..27, as on the screen)
   fm1_patch.py names                        every knob and jack, by name
+  fm1_patch.py diag --reset --seconds 60    a FLAT20_DIAG build: every event's way from its arrival (the key scan, USB,
+                                            the TRS jack, the main loop) to the frame it was played at, in frames
   --port NAME (default: the first port with FM-1 in its name), --ports to list them
 
 Names: a knob is its section's title and its own label, as on the panel and the FM-1's screen ("VOLTAGE CONTROLLED
@@ -182,16 +184,19 @@ def parse_state(data):
     return st
 
 def parse_diag(data):
-    """a DIAG SysEx (FLAT20_DIAG builds; data without F0 / F7) -> {"key": {n, min, max, mean}, "usb": ..., "page", "saves",
-    "save_us"}, or None"""
+    """a DIAG SysEx (FLAT20_DIAG builds; data without F0 / F7) -> {"key": {n, min, max, mean}, "midi": ..., "main": ...
+    (from an event's arrival to the frame it was played at, in frames: flat20.c EV_L unless late), "page", "saves",
+    "save_us", "halves", "late" (the audio interrupt's entries late enough for its clock to carry on), "missed" (halves
+    gone by unseen), "period" (the audio interrupt's, in TIMER4 ticks: 139264 if the I2S frame is 544 of them)}, or None"""
     d = list(data)
-    if d[:5] != HEAD or len(d) < 33 or d[5] != DIAG: return None
-    out = {"page": d[28], "saves": d[29], "save_us": d[30] << 14 | d[31] << 7 | d[32]}
-    for i, k in enumerate(("key", "usb")):
+    if d[:5] != HEAD or len(d) < 58 or d[5] != DIAG: return None
+    u = lambda b, k: sum(d[b + i] << 7 * (k - 1 - i) for i in range(k))
+    out = {"page": d[39], "saves": d[40], "save_us": u(41, 3), "halves": u(44, 4), "late": u(48, 4), "missed": u(52, 2),
+           "period": u(54, 4) / 256.0}
+    for i, k in enumerate(("key", "midi", "main")):
         b = 6 + 11 * i
-        n = d[b] << 14 | d[b + 1] << 7 | d[b + 2]
-        s = d[b + 7] << 21 | d[b + 8] << 14 | d[b + 9] << 7 | d[b + 10]
-        out[k] = {"n": n, "min": d[b + 3] << 7 | d[b + 4], "max": d[b + 5] << 7 | d[b + 6], "mean": s / n if n else None}
+        n = u(b, 3)
+        out[k] = {"n": n, "min": u(b + 3, 2), "max": u(b + 5, 2), "mean": u(b + 7, 4) / n if n else None}
     return out
 
 def cpu_pct(st):
@@ -339,6 +344,9 @@ def main():
     c = sub.add_parser("cables"); c.add_argument("pairs", nargs="*")
     p = sub.add_parser("preset"); p.add_argument("n", type=int)
     sub.add_parser("names")
+    dg = sub.add_parser("diag", help="a FLAT20_DIAG build's DIAG: each event's arrival to the frame it was played at")
+    dg.add_argument("--seconds", type=float, default=30.0); dg.add_argument("--reset", action="store_true",
+                                                                           help="from now (a CPU message starts it over)")
     a = ap.parse_args()
     try:
         if a.ports:
@@ -369,6 +377,7 @@ def main():
                 cab.append((jack_id(x), jack_id(y)))
             check_cables(cab)
         elif a.cmd == "preset" and not 1 <= a.n <= NPRESET: raise ValueError("presets 1..%d" % NPRESET)
+        elif a.cmd == "diag": knobs = cab = None
     except ValueError as e:
         raise SystemExit("fm1_patch.py: %s" % e)
     fm = FM1(a.port)
@@ -386,7 +395,20 @@ def main():
         if a.out:
             open(a.out, "w").write(json.dumps(j, indent=1) + "\n"); print("kept in %s" % a.out)
     elif a.cmd == "preset": show(fm.apply(preset=a.n - 1))
-    else: fm.apply(knobs, cab)
+    elif a.cmd == "diag":
+        if a.reset:
+            time.sleep(0.5); fm.cpu_reset()                # (a message sent as the port opens may be lost)
+        t_end, last = time.time() + a.seconds, None
+        print("listening %.0f s for DIAG (a FLAT20_DIAG build sends it every second): play the keys, send MIDI" % a.seconds)
+        while time.time() < t_end:
+            m = fm.inp.poll()
+            if m is None: time.sleep(0.01); continue
+            d = parse_diag(m.data) if m.type == "sysex" else None
+            if not d or d == last: continue
+            last = d
+            print("  " + "   ".join("%s n %d frames %s" % (k, d[k]["n"], ("%d .. %d" % (d[k]["min"], d[k]["max"])) if d[k]["n"] else "-")
+                                    for k in ("key", "midi", "main")) + "   halves %d late %d missed %d period %.2f ticks" % (d["halves"], d["late"], d["missed"], d["period"]))
+        if last is None: raise SystemExit("no DIAG from the FM-1: is it a FLAT20_DIAG build (FLAT20_DEFS=-DFLAT20_DIAG ./build.sh)?")
 
 if __name__ == "__main__":
     main()

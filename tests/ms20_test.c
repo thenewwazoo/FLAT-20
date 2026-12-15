@@ -1488,6 +1488,101 @@ static void test_esp_env_fv(void)
     }
 }
 
+/* The player a frame at a time (ms20_run): a key, the gate, the switch, the wheel played at frame f move the circuit from
+ * sample 2 f, whatever the calls the render is split into; and a knob moved inside a call glides from its frame */
+static uint32_t ev_fr[8192];
+static float ev_o[2][8192];
+static void ev_run(const ms20_patch_t *p, const uint32_t *fr, uint32_t n, const uint32_t *sz, uint32_t nsz, float *out)
+{
+    uint32_t i = 0, k = 0, m;
+    ms20_init(&syn);
+    while (i < n) {
+        m = sz[k++ % nsz];
+        if (m > n - i) m = n - i;
+        ms20_run(&syn, p, ev_fr + i, out + i, m);
+        i += m;
+    }
+    (void)fr;
+}
+static void test_events(void)
+{
+    static const uint32_t S32[] = {32}, S1[] = {1}, SMIX[] = {7, 13, 1, 64, 32, 5, 256, 3};
+    ms20_patch_t p = init_patch();
+    uint32_t i, f, n = 8192, bad = 0, same;
+    double e, w, x;
+    /* the keys, the gate and the switch at frames that fall anywhere in a call, heard straight from the circuit that
+     * takes them, no filter between (the filters' exponentials are worked out afresh at a call's start: a split moves
+     * their last bits): KBD TRIG OUT into LINE OUT (the keyboard's trigger, then the coupling capacitor); then the
+     * switch into EG1 TRIG IN, EG1 OUT into LINE OUT */
+    for (i = 0; i < n; i++) {                   /* (a key down at 777 for 1500 frames, legato to another at 1901, a
+                                                   higher one at 2500; the switch at 3333 .. 4000 and 5001 .. 5003) */
+        uint32_t g = (i >= 777u && i < 2277u) || (i >= 2500u && i < 6100u), nt = i < 1901u ? 60u : i < 2500u ? 64u : 72u;
+        ev_fr[i] = ms20_frame((int32_t)nt * 256, g, 0, (i >= 3333u && i < 4000u) || (i >= 5001u && i < 5003u));
+    }
+    for (f = 0; f < 2u; f++) {
+        p = init_patch();
+        if (!f) cable(&p, 0, SRC_KBD_TRIG, DST_LINE_OUT);
+        else { cable(&p, 0, SRC_EG1, DST_LINE_OUT); cable(&p, 1, SRC_BUTTON, DST_EG1_TRIG); p.p[P_E1_ATK] = K(0.5); p.p[P_E1_REL] = K(1); }
+        ev_run(&p, ev_fr, n, S32, 1, ev_o[0]);
+        for (i = 0, x = 0; i < n; i++) x = fmax(x, fabs(ev_o[0][i]));
+        bad += x < 0.1;                         /* (something to hear) */
+        ev_run(&p, ev_fr, n, S1, 1, ev_o[1]);
+        for (i = 0; i < n; i++) bad += ev_o[0][i] != ev_o[1][i];
+        ev_run(&p, ev_fr, n, SMIX, 8, ev_o[1]);
+        for (i = 0; i < n; i++) bad += ev_o[0][i] != ev_o[1][i];
+    }
+    CHECK(!bad, "the keys and the gate (KBD TRIG OUT), the switch (EG1 OUT): calls of 32, of 1, of 7, 13, 1, 64, 32, 5, "
+          "256, 3 frames: the same sound bit for bit (%u samples differ)", bad);
+    p = init_patch();
+    cable(&p, 0, SRC_KBD_TRIG, DST_LINE_OUT);
+    /* where it starts: IC13 (KT_VSAT at rest) moves at the gate's frame, not a sample earlier, in any call */
+    for (f = 1; f < 70u; f += 3u) {
+        float before, at;
+        for (i = 0; i < 128u; i++) ev_fr[i] = ms20_frame(60 * 256, i >= f, 0, 0);
+        ms20_init(&syn);
+        ms20_run(&syn, &p, ev_fr, ev_o[0], f);  /* (up to the frame before) */
+        before = syn.kt13;
+        ms20_run(&syn, &p, ev_fr + f, ev_o[0], 1);
+        at = syn.kt13;
+        bad += before != KT_VSAT || at == KT_VSAT;
+        ms20_init(&syn);                        /* the same in one call that holds the frame anywhere: as the split one */
+        ms20_run(&syn, &p, ev_fr, ev_o[1], 128);
+        ms20_init(&syn);
+        ms20_run(&syn, &p, ev_fr, ev_o[0], f);
+        ms20_run(&syn, &p, ev_fr + f, ev_o[0] + f, 128 - f);
+        for (i = 0; i < 128u; i++) bad += ev_o[0][i] != ev_o[1][i];
+    }
+    CHECK(!bad, "a gate at frame f (1 .. 67): IC13 at rest to the frame before, moving from its first sample; one call "
+          "of 128 frames the same as two split at f, bit for bit");
+    /* the wheel: its voltage (slewed, 15 ms) starts at its frame */
+    for (i = 0; i < 64u; i++) ev_fr[i] = ms20_frame(60 * 256, 0, i >= 21u ? 100 : 0, 0);
+    ms20_init(&syn);
+    ms20_run(&syn, &p, ev_fr, ev_o[0], 21);
+    x = syn.wheel;
+    ms20_run(&syn, &p, ev_fr + 21, ev_o[0], 1);
+    CHECK(x == 0. && syn.wheel > 0.f, "the wheel moved at frame 21: its voltage at 0 V to frame 20, moving at 21 (%g V)", syn.wheel);
+    /* a knob moved at frame f of a call (ms20_knob_at): at the call's end where 32 frames of the glide (a frame keeps
+     * (1 - 32 / 900)^(1/32) of its way: a call of 32, 32 / 900 of the way, as ever) put it, f of them to the old place and
+     * the rest to the new */
+    p = init_patch();
+    for (i = 0; i < 64u; i++) ev_fr[i] = ms20_frame(60 * 256, 0, 0, 0);
+    same = 1;
+    for (f = 0; f < 32u; f += 5u) {
+        ms20_init(&syn);
+        p.p[P_LP_CUT] = 30; p.f[P_LP_CUT] = 0;
+        ms20_run(&syn, &p, ev_fr, ev_o[0], 32);
+        x = syn.sm[P_LP_CUT];
+        p.p[P_LP_CUT] = 100;
+        ms20_knob_at(&syn, P_LP_CUT, 30u * MS_FINE, 100u * MS_FINE, f, 32);
+        ms20_run(&syn, &p, ev_fr, ev_o[0], 32);
+        for (w = x, i = 0; i < 32u; i++) w += ((i < f ? 30. : 100.) / 127. - w) * (1. - pow(1. - 32. / 900., 1. / 32.));
+        e = fabs(syn.sm[P_LP_CUT] - w);
+        same &= e < 2e-7;
+        if (e >= 2e-7) printf("  knob moved at frame %u: %.9f, the glide frame by frame %.9f\n", f, syn.sm[P_LP_CUT], w);
+    }
+    CHECK(same, "a knob moved at frame 0, 5 .. 30 of a 32-frame call: where its glide, frame by frame, puts it (to 2e-7)");
+}
+
 int main(void)
 {
     test_pitch();
@@ -1508,6 +1603,7 @@ int main(void)
     test_fuzz();
     test_esp();
     test_esp_env_fv();
+    test_events();
     printf("%d checks, %d failed\n", checks, fails);
     return fails != 0;
 }

@@ -36,7 +36,7 @@ has habits. These are the ones that cost the SLOOP / sloopDX / zp12 people time;
 
 ## The audio interrupt
 
-`app_audio()` has 5.8 ms for 256 frames, and less in practice: the USB and the key scan interrupt it. When it
+`app_audio()` has 5.8 ms for 256 frames (asked for 32 at a time), and less in practice: the USB and the key scan interrupt it. When it
 runs late the sound crackles; when it never ends the watchdog resets the FM-1.
 
 - Do the work per frame that has to be per frame. Envelopes, filters' coefficients, LFOs: once per block of
@@ -46,6 +46,34 @@ runs late the sound crackles; when it never ends the watchdog resets the FM-1.
 - No flash, no screen, no `platform_poll()`, no waiting in it.
 - Share with the main loop through `volatile` variables, one writer each. A 32-bit store is atomic; a struct
   is not: write the parts in an order that is safe to see half-done (Dinghy's own app set the pitch before the gate).
+
+## Events (FLAT-20): only through the rings, stamped, played at a constant latency
+
+Every key, MIDI message, knob, cable and preset change reaches the sound through a ring, stamped where it arrived, and
+is played `EV_L` frames after the frame it arrived at (flat20.c, its "events" comment; 514 frames, 11.65 ms, with
+256-frame halves), whatever the main loop is doing. The rules that keep it so:
+
+- **Nothing writes the patch the render plays (`ap`) or the player (`ev`) but the audio interrupt.** The main loop's
+  `patch` is a view: what the audio side published (`apub`, after every half), with the main loop's own edits on it
+  until they are in. A change from the main loop is an event (`ev_send`: `EVM_KNOB`, `EVM_WHEEL`, `EVM_CABLE`,
+  `EVM_LOAD` through the mailbox), never a write to what plays; SAVE stores the view only when it is what plays.
+- **Stamp at arrival, in the interrupt that sees it.** The key scan's changes: APP_TICK in the timer (`midi_in_put`);
+  USB MIDI: usb.c as EP1 hands it over (polled in the timer at 2 kHz, nested in the render too); the TRS jack:
+  midi_uart.c, the same. The main loop's own events are stamped when the encoder's detent was scanned (`enc_take`) or
+  the program change arrived; handed over later than `EV_L` allows, they are played at the first frame they can be
+  (late: DIAG counts them).
+- **One writer a ring.** The MIDI in ring: the timer interrupt (USB, TRS, APP_TICK: all three in that one interrupt);
+  the main loop's ring: the main loop; the forward ring (what was played, for the screen, the LEDs, MIDI out): the
+  audio interrupt. Write the slot, `RING_PUBLISH()`, then the index.
+- **Constant cost.** The event path in the audio interrupt (`ev_block`, `ev_call`, `ev_publish`) does the same work
+  with no event or with many: a fixed number of slots, everything worked out and selected (`EV_SEL`; no `&&`, `?:` or
+  `if` around work, which the compiler makes a branch). tools/blockcount checks it: the instructions counted at
+  flat20.c's call sites are the same in every block of every scenario.
+- **The render takes the player a frame at a time** (`ms20_run`: a word a frame, ms20_frame), so a key, the gate,
+  the switch and the wheel's voltage move at their sample whatever the call; a knob's glide starts at its frame
+  (`ms20_knob_at`). A cable, a switch's position, a preset (and the wheel's resistance, the six knobs that set a
+  jack's) take effect at the start of the 32-frame call their frame is in: the render works the sets and the block's
+  constants out once a call.
 
 ## The main loop
 

@@ -542,7 +542,8 @@ def main():
                          'w0 = w1 = 9; printf("%d %u %u ", link_cpu_take(b, 6, &w0, &w1), w0, w1); printf("%d ", link_cpu_take(b, 7, &w0, &w1));\n'
                          'printf("%d %u %u ", link_cpu_take(b, 10, &w0, &w1), w0, w1); b[9] = 0; printf("%d %u %u ", link_cpu_take(b, 10, &w0, &w1), w0, w1);\n'
                          'b[4] = LINK_VERSION + 1; printf("%d\\n", link_cpu_take(b, 6, &w0, &w1));\n'
-                         'static link_lat_t l[2] = {{3, 120, 5000, 7000}, {0, 999, 0, 0}}; n = link_diag(b, l, 4, 2, 51234); printf("%u", n);\n'
+                         'static link_lat_t l[3] = {{3, 514, 514, 1542}, {0, 999, 0, 0}, {2, 514, 900, 1414}};\n'
+                         'n = link_diag(b, l, 4, 2, 51234, 300000, 17, 3, 35651584); printf("%u", n);\n'
                          'for (k = 0; k < n; k++) printf(" %u", b[k]); printf("\\n"); return 0; }\n')
     exe = os.path.join(TMP, "cpu")
     subprocess.check_call(["cc", "-O1", "-w", "-I" + os.path.join(ROOT, "firmware/src"), "-o", exe, src, "-lm"])
@@ -556,9 +557,14 @@ def main():
           got[:8] == want, [(g, w) for g, w in zip(got, want) if g != w][:1])
     check("16 link_cpu_take: the CPU message, with a window or without (or width 0: the default); not one byte longer, "
           "not another version", got[8] == "0 %d %d -1 0 1000 40 0 %d %d -1" % (HIST_BASE, HIST_WIDTH, HIST_BASE, HIST_WIDTH), got[8:9])
-    check("16 link_diag: n, min, max, sum for the keys and USB MIDI (min 0 with none), the page, the saves and the longest",
-          got[9] == " ".join(map(str, [35, 0xF0, 0x7D, 0x46, 0x32, 0x30, LINK_VER, 6, 0, 0, 3, 0, 120, 39, 8, 0, 0, 54, 88,
-                                      0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 4, 2, 51234 >> 14, 51234 >> 7 & 127, 51234 & 127, 0xF7])), got[9:10])
+    u28 = lambda v: [v >> 21 & 127, v >> 14 & 127, v >> 7 & 127, v & 127]
+    check("16 link_diag: n, min, max, sum (frames) for the keys, MIDI and the main loop's (min 0 with none), the page, the "
+          "saves and the longest, the halves, the late entries, the halves missed, the period",
+          got[9] == " ".join(map(str, [60, 0xF0, 0x7D, 0x46, 0x32, 0x30, LINK_VER, 6, 0, 0, 3] + u14(514) + u14(514) + u28(1542)
+                                      + [0, 0, 0, 0, 0, 0, 0] + u28(0) + [0, 0, 2] + u14(514) + u14(900) + u28(1414)
+                                      + [4, 2, 51234 >> 14, 51234 >> 7 & 127, 51234 & 127] + u28(300000) + u28(17) + [0, 3] + u28(35651584)
+                                      + [0xF7])),
+          got[9:10])
 
     shutil.rmtree(TMP, ignore_errors=True)
     print("%d checks, %d failed" % (checks, fails))

@@ -30,7 +30,19 @@
 #define APP_VER "0.0"
 #endif
 #define FS 44100u
+#ifndef HALF_FRAMES
 #define HALF_FRAMES 256u
+#endif
+/* the FM-1's clocks, as platform.c has them: TIMER4's ticks (24 MHz there), FRAME_TICKS a frame. Here a tick is a 544th
+ * of a 44.1 kHz frame (the rate the host renders at): 23,990.4 a millisecond */
+#define FRAME_TICKS 544u
+#define HALF_TICKS (HALF_FRAMES * FRAME_TICKS)
+static uint32_t host_t;                         /* now, in ticks (the script's events: their own time, to the microsecond) */
+static uint32_t host_ticks(void) { return host_t; }
+static uint32_t host_ticks_at(uint32_t ms, uint32_t us) { return (uint32_t)(((uint64_t)ms * 1000u + us) * (FS * FRAME_TICKS) / 1000000u); }
+/* the audio interrupt's clock (platform.c): here exact, the moment the half's render is due (its frames' time has come:
+ * the host renders a half when the ms it ends in is reached) */
+static volatile uint32_t audio_anchor, anchor_late, anchor_missed;
 
 static volatile uint32_t fm1_ms;
 #if BOARD_SMK37
@@ -143,15 +155,28 @@ static int blob_save(uint32_t i, const void *p, uint32_t n) { return i < NBLOB ?
 static int slot_load(uint32_t i, void *p, uint32_t n) { return i < NSLOT ? host_load(host_slot[i], SLOT_MAX, p, n) : -1; }
 static int slot_save(uint32_t i, const void *p, uint32_t n) { return i < NSLOT ? host_save(host_slot[i], SLOT_MAX, p, n, "slot", i) : -1; }
 
-static uint8_t mq[64][4];                       /* status, data 1, data 2, source (1 USB, 2 TRS) */
-static uint32_t mq_w, mq_r;
-static int midi_get(uint8_t *st, uint8_t *d1, uint8_t *d2)
+/* the MIDI in ring as usb.c has it: USB-MIDI packets (cable 0 USB, 1 the TRS jack, 2 the app's own: APP_TICK) and each
+ * one's arrival (midi_in_t, ticks) */
+#define MIQ 128u
+static uint32_t midi_in_q[MIQ], midi_in_t[MIQ];
+static volatile uint32_t mi_w, mi_r;
+#define MIDI_IN_STAMP() (midi_in_t[mi_w % MIQ] = host_ticks())
+#define RING_PUBLISH() ((void)0)
+static int midi_in_put(uint32_t pkt)
 {
-    int src;
-    if (mq_r == mq_w) return 0;
-    *st = mq[mq_r % 64u][0]; *d1 = mq[mq_r % 64u][1]; *d2 = mq[mq_r % 64u][2]; src = mq[mq_r % 64u][3] ? mq[mq_r % 64u][3] : 1;
-    mq_r++;
-    return src;
+    if (mi_w - mi_r >= MIQ) return 0;
+    midi_in_q[mi_w % MIQ] = pkt;
+    MIDI_IN_STAMP();
+    mi_w++;
+    return 1;
+}
+static void host_midi(uint8_t st, uint8_t d1, uint8_t d2, int src)   /* (src 1 USB, 2 TRS: cable 0, 1) */
+{
+    if (st >= 0xF0u) {                          /* (clock and transport: as usb.c keeps them; the rest it drops) */
+        if (st == 0xF8u || st == 0xFAu || st == 0xFBu || st == 0xFCu) midi_in_put((src == 2 ? 0x1Fu : 0xFu) | (uint32_t)st << 8);
+        return;
+    }
+    midi_in_put((src == 2 ? 0x10u : 0u) | (uint32_t)st >> 4 | (uint32_t)st << 8 | (uint32_t)d1 << 16 | (uint32_t)d2 << 24);
 }
 static void midi_send(uint32_t st, uint32_t d1, uint32_t d2) { printf("%6u ms  MIDI out %02X %u %u\n", fm1_ms, st, d1, d2); }
 static int host_sysex_full;                     /* (a test can make the queue look full: DINGHY_SYSEX_FULL=1) */
@@ -169,12 +194,15 @@ static int sysex_send(const uint8_t *p, uint32_t n)
 
 static void app_audio(int32_t *out, uint32_t n);
 static void app_main(void);
+#ifdef APP_TICK
+static void APP_TICK(void);
+#endif
 
-/* the script: at t ms, keys down (bit k = key k, 0 = F3), a button edge, a MIDI message. A script file (the second
+/* the script: at t ms (to the microsecond: "1234.567 midi ..."), keys down (bit k = key k, 0 = F3), a button edge, a MIDI message. A script file (the second
  * argument) replaces it, a line each: "T keys MASK" (hex or decimal), "T btn ID", "T midi ST D1 D2" (USB),
  * "T trs ST D1 D2" (the TRS jack), "T clock BPM N" (N MIDI clocks at BPM over USB, from T on), "T enc ID N" (encoder
  * ID turned N detents, + = clockwise), "T btndown ID" / "T btnup ID" (a button held, let go), "T end" */
-typedef struct { uint32_t t, keys; int btn; uint8_t st, d1, d2; int8_t enc, encn; uint8_t smk, sa; uint16_t sb; uint8_t src; uint16_t sx; } host_ev_t;
+typedef struct { uint32_t t, keys; int btn; uint8_t st, d1, d2; int8_t enc, encn; uint8_t smk, sa; uint16_t sb; uint8_t src; uint16_t sx, us; } host_ev_t;
 /* "T sysex F0 .. F7": a SysEx from the computer (USB), as platform.c hands it to the app (APP_SYSEX) */
 static uint8_t host_sx[256][256];             /* (a STATE echoed back is 193 bytes) */
 static uint16_t host_sx_n[256];
@@ -214,20 +242,27 @@ static void read_script(const char *path)
         host_ev_t e = {0, 0, -1, 0, 0, 0, -1, 0, 0, 0, 0, 0};
         unsigned a = 0, b = 0, c = 0;
         int ea = 0, eb = 0;
-        if (line[0] == '#' || sscanf(line, "%u %15s", &e.t, what) != 2) continue;
+        double tt;
+        int used = 0;
+        const char *rest;                       /* (what follows the time and the word) */
+        if (line[0] == '#' || sscanf(line, "%lf %15s%n", &tt, what, &used) != 2) continue;
+        rest = line + used;
+        e.t = (uint32_t)tt;
+        e.us = (uint16_t)((tt - e.t) * 1000.0 + 0.5);
+        if (e.us >= 1000u) { e.t++; e.us = 0; }
         if (!strcmp(what, "end")) { end_ms = e.t; continue; }
-        if (!strcmp(what, "keys")) { sscanf(line, "%*u %*s %i", (int *)&e.keys); }
-        else if (!strcmp(what, "btn")) { sscanf(line, "%*u %*s %d", &e.btn); }          /* a tap */
-        else if (!strcmp(what, "btndown")) { sscanf(line, "%*u %*s %d", &e.btn); e.btn += 100; }   /* held ... */
-        else if (!strcmp(what, "btnup")) { sscanf(line, "%*u %*s %d", &e.btn); e.btn += 200; }     /* ... let go */
-        else if (!strcmp(what, "enc")) { sscanf(line, "%*u %*s %d %d", &ea, &eb); e.enc = (int8_t)ea; e.encn = (int8_t)eb; }
-        else if (!strcmp(what, "vel")) { sscanf(line, "%*u %*s %u", &a); e.smk = HS_VEL; e.sb = (uint16_t)a; }
-        else if (!strcmp(what, "pad")) { sscanf(line, "%*u %*s %u %u", &a, &b); e.smk = HS_PAD; e.sa = (uint8_t)a; e.sb = (uint16_t)b; }
-        else if (!strcmp(what, "fader")) { sscanf(line, "%*u %*s %u %u", &a, &b); e.smk = HS_FADER; e.sa = (uint8_t)a; e.sb = (uint16_t)b; }
-        else if (!strcmp(what, "wheel")) { sscanf(line, "%*u %*s %u %u", &a, &b); e.smk = HS_WHEEL; e.sa = (uint8_t)a; e.sb = (uint16_t)b; }
-        else if (!strcmp(what, "xkey")) { sscanf(line, "%*u %*s %u %u", &a, &b); e.smk = HS_XKEY; e.sa = (uint8_t)a; e.sb = (uint16_t)b; }
+        if (!strcmp(what, "keys")) { sscanf(rest, "%i", (int *)&e.keys); }
+        else if (!strcmp(what, "btn")) { sscanf(rest, "%d", &e.btn); }          /* a tap */
+        else if (!strcmp(what, "btndown")) { sscanf(rest, "%d", &e.btn); e.btn += 100; }   /* held ... */
+        else if (!strcmp(what, "btnup")) { sscanf(rest, "%d", &e.btn); e.btn += 200; }     /* ... let go */
+        else if (!strcmp(what, "enc")) { sscanf(rest, "%d %d", &ea, &eb); e.enc = (int8_t)ea; e.encn = (int8_t)eb; }
+        else if (!strcmp(what, "vel")) { sscanf(rest, "%u", &a); e.smk = HS_VEL; e.sb = (uint16_t)a; }
+        else if (!strcmp(what, "pad")) { sscanf(rest, "%u %u", &a, &b); e.smk = HS_PAD; e.sa = (uint8_t)a; e.sb = (uint16_t)b; }
+        else if (!strcmp(what, "fader")) { sscanf(rest, "%u %u", &a, &b); e.smk = HS_FADER; e.sa = (uint8_t)a; e.sb = (uint16_t)b; }
+        else if (!strcmp(what, "wheel")) { sscanf(rest, "%u %u", &a, &b); e.smk = HS_WHEEL; e.sa = (uint8_t)a; e.sb = (uint16_t)b; }
+        else if (!strcmp(what, "xkey")) { sscanf(rest, "%u %u", &a, &b); e.smk = HS_XKEY; e.sa = (uint8_t)a; e.sb = (uint16_t)b; }
         else if (!strcmp(what, "shot")) e.smk = HS_SHOT;
-        else if (!strcmp(what, "batt")) { sscanf(line, "%*u %*s %u %u", &a, &b); e.smk = HS_BATT; e.sb = (uint16_t)a; e.sa = (uint8_t)b; }
+        else if (!strcmp(what, "batt")) { sscanf(rest, "%u %u", &a, &b); e.smk = HS_BATT; e.sb = (uint16_t)a; e.sa = (uint8_t)b; }
         else if (!strcmp(what, "sysex") && host_nsx < 256u) {   /* the bytes in hex, F0 first and F7 last */
             char *q = strstr(line, "sysex") + 5;
             unsigned b2, k = 0;
@@ -238,11 +273,11 @@ static void read_script(const char *path)
             e.sx = (uint16_t)host_nsx++;
         }   /* (any board: the screen now -> OUT-<ms>.ppm) */
         else if (!strcmp(what, "midi") || !strcmp(what, "trs")) {
-            sscanf(line, "%*u %*s %i %u %u", (int *)&a, &b, &c);
+            sscanf(rest, "%i %u %u", (int *)&a, &b, &c);
             e.st = (uint8_t)a; e.d1 = (uint8_t)b; e.d2 = (uint8_t)c; e.src = what[0] == 't' ? 2 : 1;
         } else if (!strcmp(what, "clock")) {    /* 24 a quarter: one every 2500 / BPM ms */
             uint32_t k;
-            sscanf(line, "%*u %*s %u %u", &bpm, &nclk);
+            sscanf(rest, "%u %u", &bpm, &nclk);
             for (k = 0; k < nclk && n < 65536u && bpm; k++) {
                 host_ev_t c0 = {e.t + k * 2500u / bpm, 0, -1, 0xF8, 0, 0, -1, 0, 0, 0, 0, 1};
                 ev[n++] = c0;
@@ -257,7 +292,7 @@ static void read_script(const char *path)
     for (i = 1; i < n; i++) {                   /* in time order, stable (a clock line adds its own events later on) */
         host_ev_t x = ev[i];
         uint32_t j = i;
-        while (j && ev[j - 1u].t > x.t) { ev[j] = ev[j - 1u]; j--; }
+        while (j && (ev[j - 1u].t > x.t || (ev[j - 1u].t == x.t && ev[j - 1u].us > x.us))) { ev[j] = ev[j - 1u]; j--; }
         ev[j] = x;
     }
     script = ev;
@@ -327,15 +362,43 @@ static void perf_report(void)
                (unsigned long long)(perf_insns / perf_frames), (unsigned long long)perf_frames);
 }
 
-static void platform_poll(void)                 /* one call = one millisecond */
+/* one call = one millisecond: the halves whose time has come rendered (as the audio interrupt would, at its anchor),
+ * then the script's events of this millisecond, each at its own time (the keys and the buttons as APP_TICK sees them) */
+static void platform_poll(void)
 {
-    static uint32_t step, shot, owed, frame;
+    static uint32_t step, shot, owed, frame, nblk;
     static int32_t blk[2u * HALF_FRAMES];
     fm1_ms++;
 #if BOARD_SMK37
     fm1_in.frames++;                            /* (the SMK scans ~625 frames a second; enough for "settled") */
 #endif
+    owed += FS;                                 /* the frames this millisecond is worth, in blocks as the ISR renders */
+    while (owed >= 1000u * HALF_FRAMES) {
+        uint32_t i;
+        owed -= 1000u * HALF_FRAMES;
+        memset(blk, 0, sizeof blk);
+        audio_anchor = ++nblk * HALF_TICKS;     /* (its frames due: (nblk) halves have gone by) */
+#ifdef __linux__
+        if (perf_fd >= 0) { ioctl(perf_fd, PERF_EVENT_IOC_RESET, 0); ioctl(perf_fd, PERF_EVENT_IOC_ENABLE, 0); }
+#endif
+        app_audio(blk, HALF_FRAMES);
+#ifdef __linux__
+        if (perf_fd >= 0) {
+            long long c = 0;
+            ioctl(perf_fd, PERF_EVENT_IOC_DISABLE, 0);
+            if (read(perf_fd, &c, sizeof c) == sizeof c && fm1_ms > 1000u) { perf_insns += (uint64_t)c; perf_frames += HALF_FRAMES; }
+        }
+#endif
+        wav = realloc(wav, (wav_n + HALF_FRAMES) * 4u);
+        for (i = 0; i < 2u * HALF_FRAMES; i++) {
+            int32_t v = blk[i];                 /* (USB audio at the MASTER knob all the way up) */
+            wav[2u * wav_n + i] = (int16_t)(v > 32767 ? 32767 : v < -32767 ? -32767 : v);
+        }
+        wav_n += HALF_FRAMES;
+    }
+    host_t = host_ticks_at(fm1_ms, 0u);
     while (step < script_n && script[step].t <= fm1_ms) {
+        host_t = host_ticks_at(script[step].t, script[step].us);
         if (script[step].smk == HS_SHOT) {
             write_ppm(fm1_ms);
         } else if (script[step].smk == HS_BATT) {
@@ -364,9 +427,7 @@ static void platform_poll(void)                 /* one call = one millisecond */
             fprintf(stderr, "script: an SMK-37 event in an FM-1 build (BOARD_SMK37=0), ignored\n");
 #endif
         } else if (script[step].st) {
-            mq[mq_w % 64u][0] = script[step].st; mq[mq_w % 64u][1] = script[step].d1; mq[mq_w % 64u][2] = script[step].d2;
-            mq[mq_w % 64u][3] = script[step].src;
-            mq_w++;
+            host_midi(script[step].st, script[step].d1, script[step].d2, script[step].src);
         } else if (script[step].btn >= 200) {
             host_rel |= 1u << (script[step].btn - 200);
             fm1_in.buttons &= ~(1u << (script[step].btn - 200));
@@ -376,35 +437,20 @@ static void platform_poll(void)                 /* one call = one millisecond */
         } else if (script[step].btn >= 0) {
             host_edges |= 1u << script[step].btn;
             host_rel_next |= 1u << script[step].btn;
+#ifdef APP_TICK
+            fm1_in.buttons |= 1u << script[step].btn;   /* (a tap: down and up, as the scan would see it) */
+            APP_TICK();
+            fm1_in.buttons &= ~(1u << script[step].btn);
+#endif
         }
         else if (script[step].enc >= 0)
             host_enc[script[step].enc % HOST_NENC] += script[step].encn, host_enc_pos[script[step].enc % HOST_NENC] += script[step].encn;
         else
             fm1_in.notes = script[step].keys;
+#ifdef APP_TICK
+        APP_TICK();
+#endif
         step++;
-    }
-    owed += FS;                                 /* the frames this millisecond is worth, in blocks as the ISR renders */
-    while (owed >= 1000u * HALF_FRAMES) {
-        uint32_t i;
-        owed -= 1000u * HALF_FRAMES;
-        memset(blk, 0, sizeof blk);
-#ifdef __linux__
-        if (perf_fd >= 0) { ioctl(perf_fd, PERF_EVENT_IOC_RESET, 0); ioctl(perf_fd, PERF_EVENT_IOC_ENABLE, 0); }
-#endif
-        app_audio(blk, HALF_FRAMES);
-#ifdef __linux__
-        if (perf_fd >= 0) {
-            long long c = 0;
-            ioctl(perf_fd, PERF_EVENT_IOC_DISABLE, 0);
-            if (read(perf_fd, &c, sizeof c) == sizeof c && fm1_ms > 1000u) { perf_insns += (uint64_t)c; perf_frames += HALF_FRAMES; }
-        }
-#endif
-        wav = realloc(wav, (wav_n + HALF_FRAMES) * 4u);
-        for (i = 0; i < 2u * HALF_FRAMES; i++) {
-            int32_t v = blk[i];                 /* (USB audio at the MASTER knob all the way up) */
-            wav[2u * wav_n + i] = (int16_t)(v > 32767 ? 32767 : v < -32767 ? -32767 : v);
-        }
-        wav_n += HALF_FRAMES;
     }
     if (frame_fps) {                            /* a film: a frame every 1/fps s, as the screen is then, and a log line:
                                                    keys held, key LEDs, button LEDs, the 7 encoder positions */

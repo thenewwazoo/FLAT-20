@@ -19,6 +19,11 @@
  *   static void app_main(void)                        never returns; calls platform_poll() often (every few ms)
  * and may define, before the #include:
  *   LCD_IDLE()        called while the screen's DMA sends a strip (the keys, MIDI: nothing waits for a redraw)
+ *   APP_TICK()        called in the 10 kHz timer interrupt after each key scan step (nested in the render too): the
+ *                     app's own events into the MIDI in ring (midi_in_put), stamped as they happen
+ * The audio interrupt's clock: audio_anchor (TIMER4's ticks) is when the DMA freed the half app_audio is filling now
+ * (its first call of HALF_FRAMES / 32), FRAME_TICKS a frame; the MIDI in ring's packets carry their arrival time
+ * (midi_in_t), so an app can place each one at a frame
  *   FELUCCA_UAC 0     no USB audio (MIDI only)
  */
 /* the panel by name: buttons (fm1_in.buttons, fm1_input_edges, fm1_led_key: bit / id), the encoders
@@ -103,7 +108,15 @@ static volatile uint32_t fm1_ms;                /* milliseconds since power-on (
 #include "gfx.c"
 
 #define FS 44100u                               /* the sample rate */
+#ifndef HALF_FRAMES
 #define HALF_FRAMES 256u                        /* I2S half buffer: 5.8 ms (as sloopDX: the USB audio band is set for it) */
+#endif
+#define FRAME_TICKS 544u                        /* the I2S frame in TIMER4's ticks: 24 MHz / 544 = 44,117.6 Hz (fm1_audio.h) */
+#define HALF_TICKS (HALF_FRAMES * FRAME_TICKS)
+#ifndef MIQ
+#define MIQ 128u                                /* the MIDI in ring (usb.c): two blocks of the busiest USB, and the keys */
+#define MIQ_KEEP 48u                            /* ... of it kept from USB for the TRS jack and APP_TICK's (a chord) */
+#endif
 #define HALF_WORDS (HALF_FRAMES * 2u)
 #define FELUCCA_OTA 1
 #define FELUCCA_CDC 0
@@ -295,18 +308,12 @@ static void smk_trim_read(void)
 #endif
 
 /* ---- MIDI: USB and the TRS jack share one ring of 4-byte USB-MIDI packets (USB cable 0, the jack cable 1) */
-#ifdef FLAT20_DIAG
-static volatile uint32_t midi_got_t;            /* (a measurement's) when usb_poll took the message midi_get gave last */
-#endif
 static int midi_get(uint8_t *st, uint8_t *d1, uint8_t *d2)   /* 1 (USB) or 2 (TRS): a message; 0: none */
 {
     uint32_t pk;
     if (mi_r == mi_w)
         return 0;
-    pk = midi_in_q[mi_r % MQ];
-#ifdef FLAT20_DIAG
-    midi_got_t = midi_in_t[mi_r % MQ];
-#endif
+    pk = midi_in_q[mi_r % MIQ];
     mi_r++;
     *st = (uint8_t)(pk >> 8);
     *d1 = (uint8_t)(pk >> 16);
@@ -347,23 +354,31 @@ static int sysex_send(const uint8_t *p, uint32_t n)
 #endif
 }
 
+/* an event of the app's own into the MIDI in ring (APP_TICK, in this interrupt only: the ring's one writer), stamped as
+ * usb.c stamps USB's; 0 if there is no room */
+static int midi_in_put(uint32_t pkt)
+{
+    if (mi_w - mi_r >= MIQ)
+        return 0;
+    midi_in_q[mi_w % MIQ] = pkt;
+    MIDI_IN_STAMP();
+    RING_PUBLISH();
+    mi_w++;
+    return 1;
+}
+
 /* ---- the timer: 10 kHz key scan, milliseconds, USB at 2 kHz. It outranks the audio ISR; nested in a
- * render it only scans, counts and feeds the USB audio stream (as sloopDX main.c) */
+ * render it scans (APP_TICK: the app's look at the keys), counts, feeds the USB audio stream (as sloopDX main.c) and
+ * takes MIDI in from USB and the TRS jack, so every event is in the ring, stamped, within half a millisecond */
 static volatile uint8_t in_audio;
-#ifdef FLAT20_DIAG
-static volatile uint32_t diag_keys, diag_key_t; /* (a measurement's) the keys at the scan's last change, and when */
-#endif
 void fm1_timer5_irq(void)
 {
     static uint32_t sub, owed, last, acc;
-    uint32_t t0 = fm1_ticks(), usb_due = sub % 5u == 0u;
+    uint32_t t0 = fm1_ticks(), usb_due = sub % 5u == 0u, uart_due = sub % 5u == 2u;
     fm1_timer5_ack();
     fm1_input_tick();
-#ifdef FLAT20_DIAG
-    if (fm1_in.notes != diag_keys) {
-        diag_keys = fm1_in.notes;
-        diag_key_t = fm1_ticks();
-    }
+#ifdef APP_TICK
+    APP_TICK();                                 /* (the keys just scanned: their changes into the ring, stamped) */
 #endif
     acc += t0 - last;
     last = t0;
@@ -374,7 +389,7 @@ void fm1_timer5_irq(void)
     if (usb_due)
         owed |= 1u;
 #if FELUCCA_UART
-    if (sub % 5u == 2u)
+    if (uart_due)
         owed |= 2u;                             /* 2 kHz: <= ~7 bytes per call at 31250 baud */
 #endif
     if (++sub == 10u)
@@ -391,8 +406,16 @@ void fm1_timer5_irq(void)
     return;
 #endif
     if (in_audio) {
-        if (usb_due)
+        if (usb_due) {
             UAC_ONLY(uac_service());
+            usb_rx_poll();                      /* (MIDI in only; usb_poll's other work waits for the render's end) */
+        }
+#if FELUCCA_UART
+        if (uart_due) {
+            uart_midi_poll();
+            owed &= ~2u;
+        }
+#endif
         return;
     }
     if (owed & 1u)
@@ -408,6 +431,20 @@ extern void isr_timer5(void);
 /* ---- the sound: ALNK0 I2S, two halves; the app renders, the MASTER knob scales, Q15 -> 24 bit (-6 dBFS ceiling) */
 static int32_t abuf[2u * HALF_WORDS] __attribute__((aligned(4)));
 static volatile int32_t master_q12 = 2048;
+/* The half buffer's clock (APP_HALF): when the DMA switched halves, as TIMER4 has it. The interrupt's entry is that
+ * time or later (the timer's interrupt, or a critical section, may hold it up), never earlier: so the estimate is the
+ * earliest the entries allow, est = min(entry, last est + HALF_TICKS + ANCHOR_SLACK). A late entry never moves it
+ * (the last estimate carried on, the period a hair long: it creeps late by ANCHOR_SLACK a half at most, until an entry
+ * on time pulls it back). Halves missed (the interrupts held off for a flash erase) are counted out of the gap; an
+ * estimate left early by them (the DMA's halves held up too, so their times moved) cannot be pulled back by the
+ * minimum: when every entry of ANCHOR_WIN halves is late, it moves on by the least of their lateness. */
+#define ANCHOR_SLACK 8u                         /* ticks a half: over the I2S clock's error against TIMER4's (one crystal) */
+static volatile uint32_t audio_anchor, anchor_late, anchor_missed;
+static volatile uint32_t anchor_t1, anchor_tn, anchor_n;   /* (the entries' first and last time, and how many since
+                                                   anchor_n was set to 0: their period, measured) */
+static uint32_t anchor_ok, anchor_wn, anchor_wmin = ~0u;
+#define ANCHOR_WIN 16u                          /* halves (93 ms): one entry on time in them shows the estimate is not
+                                                   early; all late, it moves on by the least of their lateness */
 static volatile uint32_t alnk_us_max, alnk_us_min = ~0u;   /* a half buffer's whole pass, us (from the interrupt's entry
                                                    to its ack: app_audio and the platform's work around it; the timer's
                                                    interrupts within it too): the app reads and restarts them */
@@ -423,7 +460,32 @@ FM1_HOT void fm1_alnk0_irq(void)               /* via isr_alnk0 (hal/fm1_isr.S);
     fm1_audio_ack_aux(p);
     if (p & FM1_AUDIO_HALF) {
         int32_t *o = &abuf[fm1_audio_free_half() * HALF_WORDS];
-        uint32_t i, b;
+        uint32_t i, b, e = audio_anchor + HALF_TICKS + ANCHOR_SLACK, g = t0 - audio_anchor;
+        if (anchor_ok && g >= HALF_TICKS + HALF_TICKS / 2u) {   /* halves gone by unseen: as many periods on */
+            uint32_t m = (g + HALF_TICKS / 2u) / HALF_TICKS;
+            e = audio_anchor + m * HALF_TICKS;
+            anchor_missed += m - 1u;
+        }
+        if (!anchor_ok || (int32_t)(t0 - e) < 0) {
+            e = t0;
+            anchor_wmin = 0;                    /* (an entry on time: the estimate is not early) */
+        } else {
+            anchor_late++;
+            if (t0 - e < anchor_wmin)
+                anchor_wmin = t0 - e;
+        }
+        if (++anchor_wn == ANCHOR_WIN) {        /* every entry of a window late: the estimate is early (the DMA's own
+                                                   time moved, a flash erase holding its half up): on by the least */
+            e += anchor_wmin;
+            anchor_wn = 0;
+            anchor_wmin = ~0u;
+        }
+        audio_anchor = e;
+        anchor_ok = 1;
+        if (!anchor_n)
+            anchor_t1 = t0;
+        anchor_tn = t0;
+        anchor_n++;
         for (i = 0; i < HALF_WORDS; i++)
             o[i] = 0;
         UAC_ONLY(uac_render_start());
@@ -434,6 +496,12 @@ FM1_HOT void fm1_alnk0_irq(void)               /* via isr_alnk0 (hal/fm1_isr.S);
         for (b = 0; b < HALF_FRAMES; b += 32u) {
             int32_t *q = o + 2u * b;
             app_audio(q, 32u);
+#ifdef FLAT20_DIAG
+            int32_t pre[32];                    /* (a measurement's: the computer hears the sound before MASTER, so a
+                                                   measurement runs with the speaker silent) */
+            for (i = 0; i < 32u; i++)
+                pre[i] = q[2u * i] > 32767 ? 32767 : q[2u * i] < -32767 ? -32767 : q[2u * i];
+#endif
             for (i = 0; i < 64u; i++) {
                 int32_t v = (q[i] * master_q12) >> 12;
                 q[i] = v > 32767 ? 32767 : v < -32767 ? -32767 : v;
@@ -445,7 +513,7 @@ FM1_HOT void fm1_alnk0_irq(void)               /* via isr_alnk0 (hal/fm1_isr.S);
                 static uint32_t fc;
                 int32_t u[64];
                 for (i = 0; i < 32u; i++) {
-                    u[2u * i] = q[2u * i];
+                    u[2u * i] = pre[i];
                     u[2u * i + 1u] = (int32_t)(fc++ & 1023u) - 512;
                 }
                 UAC_ONLY(uac_tap(u, 32u));

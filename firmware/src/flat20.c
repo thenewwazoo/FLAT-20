@@ -25,6 +25,8 @@ static void app_idle(void);
 #include <stdint.h>
 static int app_sysex(const uint8_t *p, uint32_t n);
 #define APP_SYSEX app_sysex          /* (platform.c: a SysEx from the computer, F0 and F7 left off) */
+static void app_tick(void);
+#define APP_TICK app_tick            /* (platform.c: the timer interrupt, after each step of the key scan) */
 #define APP_NAME "FLAT-20"
 #include "platform.c"
 #include "ms20.h"
@@ -35,40 +37,265 @@ static int app_sysex(const uint8_t *p, uint32_t n);
 
 /* ---- the sound */
 static ms20_t syn;
-static ms20_patch_t patch;                      /* main-loop working copy; published to audio_patch[] via patch_commit() */
-static ms20_patch_t audio_patch[2];
-static volatile uint32_t audio_patch_idx;
+static ms20_patch_t patch;                      /* the main loop's view of the patch: the audio side's (ap) as it last
+                                                   published it, with the main loop's own edits on it until they are in */
 static struct { uint8_t on, c, end, k, m, j; } bump;   /* the patch page's last plug out of its jack (plug_end) */
-static ms20_ctl_t ctl;
 static volatile uint32_t cpu_peak;              /* the render's time for 256 frames, of 5800 us: the screen's, each 500 ms */
 static volatile uint32_t cpu_link;              /* ... the link's (STATE's cpu): since the computer's last CPU message */
 static volatile uint32_t cpu_min = ~0u, cpu_n;  /* ... the shortest since then, and how many blocks */
 static volatile uint32_t cpu_hist[LINK_NHIST];  /* ... how many in each bin of the window (cpu_hbase, 65536 / cpu_hmul us) */
 static volatile uint32_t cpu_hbase = LINK_HIST_BASE, cpu_hmul = 65536u / LINK_HIST_WIDTH, cpu_hwidth = LINK_HIST_WIDTH;
 #ifdef FLAT20_DIAG
-/* an event's way from where it arrives to the render (ms20_link.h DIAG): the main loop marks what it handed the render
- * (lat_t: when it arrived, fm1_ticks; lat_src: 0 the key scan, 1 USB MIDI), the render times it when it starts the
- * call that reads it */
-static volatile uint32_t lat_t, lat_src, lat_seq;
-static volatile uint32_t lat_n[2], lat_min[2] = {~0u, ~0u}, lat_max[2], lat_sum[2];
 static volatile uint32_t diag_page = ~0u;       /* (CC 3: the page to show, as SELECT would) */
 static volatile uint32_t diag_save, diag_saves, diag_save_us;   /* (CC 9: the settings saved again once quiet, as after a
                                                    preset change: a flash erase to measure against; how many, the longest) */
 #endif
 static uint8_t syn_ok;
 
-static void patch_commit(void)
-{
-    uint32_t next = audio_patch_idx ^ 1u;
-    memcpy(&audio_patch[next], &patch, sizeof patch);
-#ifdef RING_PUBLISH
-    RING_PUBLISH();
+/* ---- events: every key, MIDI message, knob and cable change, at a constant time after it happened, to the sample.
+ *
+ * Where they come from, each stamped with TIMER4's ticks (fm1_ticks) where it arrives, in an interrupt:
+ *   the keys and the PLAY / REC buttons: APP_TICK (app_tick) in the 10 kHz timer, right after the scan sees them change;
+ *   USB MIDI: usb.c, as EP1 hands it over (polled at 2 kHz, nested in the render too); the TRS jack: midi_uart.c (2 kHz).
+ * Those three share the platform's MIDI in ring (midi_in_q, midi_in_t: the timer interrupt its one writer), as USB-MIDI
+ * packets: cable 0 USB, 1 the TRS jack, 2 the FM-1's keys (notes; CC 64: REC, the momentary switch; EV_HOLD: PLAY).
+ * What only the main loop makes (an encoder turned, a cable moved on the patch page or by the computer's CABLES, a
+ * preset loaded) goes into a ring of its own (mr_*: the main loop its one writer; cable 3), stamped when the encoder's
+ * detent was scanned or the program change arrived.
+ *
+ * The audio interrupt owns what the player does (the keys held, the note, the gate, HOLD, the wheel, the switch) and the
+ * patch the render plays (ap): it reads both rings once a half buffer (ev_block, at its first call), and puts each event
+ * at the frame it arrived at plus EV_L: the frame clock is the render's (ev_frame: frames rendered since boot), and the
+ * platform's audio_anchor says when the DMA freed the half being filled (the frame playing then is ev_frame -
+ * HALF_FRAMES, the one rendered a half before). An event that arrived x ticks after that anchor arrived at frame
+ * ev_frame - HALF_FRAMES + floor(x / FRAME_TICKS) and is applied at EV_L frames after.
+ *
+ * EV_L, the smallest that always works: the ring is read at a half's start (the anchor, or the entry if a little
+ * later); an event that just missed that read (it arrived at the anchor of half k, frame R_k - HALF_FRAMES) is read
+ * at the next half's start and can be played no earlier than that half's first frame, R_k + HALF_FRAMES: 2 halves on.
+ * The anchor itself may be late by its slack (platform.c: ANCHOR_SLACK a half, only while every entry is late; a few
+ * ticks), and frames are whole: so 2 HALF_FRAMES + 2 (one for the anchor's error, one for the rounding down). 514
+ * frames: 11.65 ms at 44,117.6 Hz. An event read later than that allows (the main loop's, handed over late; more than
+ * EV_SLOTS in a half; the ring held up by a flash erase) is played at the first frame it can be, and counted (DIAG).
+ *
+ * Constant cost: ev_block works through EV_SLOTS slots every half, an event or none, the same arithmetic either way
+ * (what an event changes is selected, not branched to); each 32-frame call (ev_call) applies EV_OPS patch changes (a
+ * knob, a cable; none: the same work, writing back what was there) and fills the 32 frames of the player's word from
+ * the per-frame changes ev_block left (ev_chg), one select a frame. The render takes the player a frame at a time
+ * (ms20_run). The main loop sees every event after it is played (the forward ring, fq_*: the audio interrupt its one
+ * writer) for the screen, the LEDs, MIDI out (the keys' echo) and `edited`; the patch the render plays is published
+ * after every half (apub[]), and the main loop's view of it (patch) is that copy whenever none of its own events is
+ * still on its way (pub_mr == mr_w): it cannot drift from what plays, and SAVE stores it only then. */
+#define KEY0 53u                                /* key 0 = F3 */
+#define EV_L (2u * HALF_FRAMES + 2u)            /* frames from an event's arrival to the frame it is played at */
+#define EV_SLOTS (HALF_FRAMES / 16u)            /* events a half buffer takes, at most (the work is the same with none):
+                                                   16 in 5.8 ms, 2,750 a second (the TRS jack's fastest is 1,000; a USB
+                                                   burst past that waits a half: late, counted) */
+#define EV_OPS 2u                               /* knob and cable changes a 32-frame call takes, at most (2,750 a second) */
+#define EV_NCALL (HALF_FRAMES / 32u)
+#define EV_CHG 0x80000000u                      /* (ev_chg: the player changed at this frame) */
+#define EV_HOLD 102u                            /* (cable 2, the keys: PLAY pressed, HOLD on or off: a CC no MIDI sends here) */
+enum { EVM_KNOB = 1, EVM_WHEEL, EVM_CABLE, EVM_LOAD };   /* the main loop's (cable 3: kind in the CIN's place, a, b) */
+#define EV_ENUM ((1u << P_V1WAVE) | (1u << P_V1SCALE) | (1u << P_V2WAVE) | (1u << P_V2SCALE))   /* (no sixteenths) */
+_Static_assert(HALF_FRAMES % 32u == 0u && EV_NCALL <= 8u, "a half is whole 32-frame calls");
+_Static_assert(sizeof(ms20_patch_t) == 100u, "the patch is 25 words (ev_call copies it a word at a time)");
+typedef union { ms20_patch_t p; uint32_t w[25]; } ev_patch_t;
+static ev_patch_t ap, apub[2], mbox;            /* the patch the render plays; as published; a preset on its way (EVM_LOAD) */
+static volatile uint32_t apub_i;                /* (apub: the main loop reads [apub_i]) */
+static volatile uint32_t pub_word, pub_last = 255u, pub_hold, pub_mr;   /* the player after the last half (ms20_frame's word;
+                                                   the last note played, 255 none; HOLD); the main ring read up to there */
+#define MRQ 64u
+static uint32_t mr_q[MRQ], mr_t[MRQ];           /* the main loop's events and their stamps */
+static volatile uint32_t mr_w, mr_r;
+#define FQ 128u
+static uint32_t fq_p[FQ + 1u], fq_t[FQ + 1u], fq_f[FQ + 1u];   /* played: the packet, its stamp, its frame ([FQ]: no slot) */
+static volatile uint32_t fq_w, fq_r, fq_lost;
+static volatile uint32_t key_base = KEY0;       /* the note of the lowest key (the octave: the main loop's) */
+static struct {
+    uint32_t held[4], last, hold, gate, wheel, button, nrpn, note;   /* (wheel + 127) */
+    uint32_t frame, pos, cur, rep, late;        /* ev_frame; the next call's in the half; the player's word; EVM_LOAD's calls */
+    uint32_t chg[HALF_FRAMES + 1u];             /* the player's word from each frame on | EV_CHG ([HALF_FRAMES]: no frame) */
+    uint32_t op[EV_NCALL + 1u][EV_OPS + 1u], nop[EV_NCALL + 1u];   /* each call's changes ([.][EV_OPS], [EV_NCALL]: none) */
+} ev = {.last = 255u, .wheel = 127u, .nrpn = 0x3FFFu};
+#ifdef FLAT20_DIAG
+/* from arrival to the frame played, in frames (EV_L, unless late): 0 the keys, 1 MIDI (USB, TRS), 2 the main loop's */
+static volatile uint32_t lat_n[4], lat_min[4] = {~0u, ~0u, ~0u, ~0u}, lat_max[4], lat_sum[4];   /* ([3]: none) */
+static uint32_t diag_f0;                        /* (the frame DIAG counts the halves from: the last CPU message's) */
 #endif
-    audio_patch_idx = next;
+
+#define EV_SEL(c, a, b) ((b) ^ (((a) ^ (b)) & (0u - (uint32_t)(c))))   /* c 0 or 1: a or b, without a branch */
+/* the highest note held (128 bits), without a branch: the highest word with a bit, then its highest bit */
+static inline FM1_HOT __attribute__((always_inline)) uint32_t ev_top(uint32_t h0, uint32_t h1, uint32_t h2, uint32_t h3)
+{
+    uint32_t n3 = h3 != 0u, n2 = (h2 != 0u) | n3, n1 = (h1 != 0u) | n2, b = 32u * (n1 + n2 + n3), m;
+    uint32_t x = EV_SEL(n3, h3, EV_SEL(n2, h2, EV_SEL(n1, h1, h0)));
+    m = (x >> 16 != 0u) << 4; b += m; x >>= m;
+    m = (x >> 8 != 0u) << 3; b += m; x >>= m;
+    m = (x >> 4 != 0u) << 2; b += m; x >>= m;
+    m = (x >> 2 != 0u) << 1; b += m; x >>= m;
+    return b + (x >> 1);
+}
+/* an event's frame, from its stamp, against the half's start (0 its first frame; < 0: late), exactly floor / FRAME_TICKS */
+static inline FM1_HOT __attribute__((always_inline)) int32_t ev_rel(uint32_t t, uint32_t anchor)
+{
+    const int32_t span = (int32_t)(FRAME_TICKS << 16);   /* (+-1.5 s: older is late anyway) */
+    int32_t x = (int32_t)(t - anchor);
+    uint32_t u;
+    x = (int32_t)EV_SEL(x < -span, (uint32_t)-span, EV_SEL(x > span - 1, (uint32_t)(span - 1), (uint32_t)x));
+    u = (uint32_t)(x + span) >> 5;              /* (FRAME_TICKS = 32 x 17; / 17 by its reciprocal, exact for 32 bits) */
+    u = (uint32_t)(((uint64_t)u * 0xF0F0F0F1u) >> 36);
+    return (int32_t)u - (int32_t)(1u << 16) - (int32_t)HALF_FRAMES + (int32_t)EV_L;
+}
+_Static_assert(FRAME_TICKS == 32u * 17u, "ev_rel divides by 32 x 17");
+
+/* The half's events (ev_block: its first call). EV_SLOTS times: the two rings' oldest, the earlier of them, if it falls
+ * in this half; what it does to the player (the notes held, HOLD, the wheel, the switch, NRPN's state) worked out and
+ * selected; the player's word from its frame on (ev_chg); a knob or cable change queued for its call (ev_call); the
+ * event forwarded to the main loop. An event for a later half, or a call with no room for another change, ends it:
+ * the rest wait, in order. */
+static FM1_HOT void ev_block(void)
+{
+    uint32_t anchor = audio_anchor, wt = mi_w, wm = mr_w, rt = mi_r, rm = mr_r, fw = fq_w, fr = fq_r, go = 1, s, k;
+    uint32_t h0 = ev.held[0], h1 = ev.held[1], h2 = ev.held[2], h3 = ev.held[3], ehold = ev.hold, gate = ev.gate;
+    uint32_t wheel = ev.wheel, button = ev.button, nrpn = ev.nrpn, last = ev.last, note = ev.note, lost = 0, late = 0;
+    RING_PUBLISH();                             /* (the slots after the indices) */
+    for (k = 0; k <= EV_NCALL; k++)
+        ev.nop[k] = 0;
+    ev.rep = 0;
+    for (s = 0; s < EV_SLOTS; s++) {
+        /* (all of it worked out every time, then selected: EV_SEL, comparisons as 0 / 1 and'ed together, no && or ?:
+         * around work, which the compiler would make a branch) */
+        uint32_t it = rt % MIQ, im = rm % MRQ, pt = midi_in_q[it], tt = midi_in_t[it], pm = mr_q[im], tm = mr_t[im];
+        uint32_t at = rt != wt, am = rm != wm;  /* (the earlier of the two, by stamp; the other ring's if one is empty) */
+        uint32_t um = am & ((at ^ 1u) | ((int32_t)(tm - tt) < 0)), p = EV_SEL(um, pm, pt), t = EV_SEL(um, tm, tt);
+        int32_t d = (int32_t)EV_SEL(at | am, (uint32_t)ev_rel(t, anchor), 0x7FFFFFFFu), v, wb;
+        uint32_t f = EV_SEL(d < 0, 0u, (uint32_t)d);   /* (late: the first frame it can be) */
+        uint32_t cable = p >> 4 & 15u, cin = p & 15u, st = p >> 8 & 255u, d1 = p >> 16 & 127u, d2 = p >> 24 & 127u;
+        uint32_t a = p >> 8 & 255u, b = p >> 16, mn = cable == 3u, ty = EV_SEL(mn, 0u, st & 0xF0u), nk = nrpn & 127u;
+        uint32_t non = (ty == 0x90u) & (d2 != 0u), nof = (ty == 0x80u) | ((ty == 0x90u) & (d2 == 0u)), cc = ty == 0xB0u;
+        uint32_t kn = cc & (d1 >= 16u) & (d1 < 16u + MS_NPARAM), c123 = cc & (d1 == 123u);
+        uint32_t fine = cc & (d1 == 6u) & (nrpn >> 7 == 1u) & (nk < MS_NPARAM) & ((EV_ENUM >> (nk & 31u) & (nk < 32u)) ^ 1u);
+        uint32_t hold = cc & (d1 == EV_HOLD) & (cable == 2u), bend = ty == 0xE0u;
+        uint32_t mk = mn & (cin == EVM_KNOB), mw = mn & (cin == EVM_WHEEL), mc = mn & (cin == EVM_CABLE), ml = mn & (cin == EVM_LOAD);
+        uint32_t op = kn | fine | mk | mc, take = go & (d < (int32_t)HALF_FRAMES), ci, j, c, w, bit, top, any, nr;
+        ci = EV_SEL(take, f >> 5, EV_NCALL);
+        take &= (op ^ 1u) | (ev.nop[ci] < EV_OPS);
+        go = take;
+        ci = EV_SEL(take, ci, EV_NCALL);
+        /* the keys held: one bit a note (a key down twice is held once; the highest is the one that counts) */
+        w = d1 >> 5; bit = 1u << (d1 & 31u);
+        {
+            uint32_t on = 0u - (take & non), off = 0u - (take & nof), all = ~(0u - (take & c123)), m;
+            m = EV_SEL(w == 0u, bit, 0u); h0 = (h0 | (m & on)) & ~(m & off) & all;
+            m = EV_SEL(w == 1u, bit, 0u); h1 = (h1 | (m & on)) & ~(m & off) & all;
+            m = EV_SEL(w == 2u, bit, 0u); h2 = (h2 | (m & on)) & ~(m & off) & all;
+            m = EV_SEL(w == 3u, bit, 0u); h3 = (h3 | (m & on)) & ~(m & off) & all;
+        }
+        ehold = (ehold ^ (take & hold)) & ((take & c123) ^ 1u);
+        /* the wheel: the bender all of it (-5 .. +5 V, 8192 = 0 V), CC 1 its upper half, CC 2 all of it (64 = 0 V); the
+         * ALGORITHM knob's (the main loop's) */
+        v = (int32_t)(d1 | d2 << 7) - 8192;
+        v = (v * 127 + (4096 - (8192 & (v >> 31)))) / 8191;
+        wb = (int32_t)EV_SEL(bend, (uint32_t)v, EV_SEL(cc & (d1 == 1u), d2, EV_SEL(cc & (d1 == 2u), (uint32_t)(((int32_t)d2 - 64) * 2),
+                                                                                b - 127u)));
+        wb = (int32_t)EV_SEL(wb < -127, (uint32_t)-127, EV_SEL(wb > 127, 127u, (uint32_t)wb));
+        wheel = EV_SEL(take & (bend | (cc & ((d1 == 1u) | (d1 == 2u))) | mw), (uint32_t)(wb + 127), wheel);
+        button = EV_SEL(take & cc & (d1 == 64u), d2 >= 64u, button);
+        /* NRPN 1 / knob: CC 99 1, CC 98 the knob, then CC 6 its sixteenths; an RPN (CC 101 / 100) lets go of it */
+        nr = EV_SEL(d1 == 99u, (nrpn & 127u) | d2 << 7, EV_SEL(d1 == 98u, (nrpn & ~127u) | d2,
+                    EV_SEL((d1 == 101u) | (d1 == 100u), 0x3FFFu, nrpn)));
+        nrpn = EV_SEL(take & cc, nr, nrpn);
+        /* the note and the gate (the MS-20's keyboard: the highest key down; its trigger is "a key is down", so legato
+         * does not start the envelopes again; HOLD keeps the gate after the last key) */
+        top = ev_top(h0, h1, h2, h3);
+        any = (h0 | h1 | h2 | h3) != 0u;
+        last = EV_SEL(any, top, last);
+        gate = any | (ehold & gate);
+        note = EV_SEL(last < 128u, last * 256u, note);
+        ev.chg[EV_SEL(take, f, HALF_FRAMES)] = note | gate << 15 | button << 16 | wheel << MS_FR_WSH | EV_CHG;   /* (ms20_frame's) */
+        /* a knob (its step in sixteenths, or NRPN's sixteenths on its step) or a cable end, for its call; a preset
+         * (EVM_LOAD) from its call's start, what was queued for that call before it overwritten */
+        j = EV_SEL(ev.nop[ci] < EV_OPS, ev.nop[ci], EV_OPS);
+        ev.op[ci][EV_SEL(op, j, EV_OPS)] = EV_SEL(mc, 3u, EV_SEL(fine, 2u, 1u)) | (f & 31u) << 2 |
+                                           EV_SEL(kn, d1 - 16u, EV_SEL(fine, nk, a)) << 8 |
+                                           EV_SEL(kn, d2 * MS_FINE, EV_SEL(fine, EV_SEL(d2 < MS_FINE, d2, MS_FINE - 1u), b)) << 16;
+        ev.nop[ci] = EV_SEL(ml & take, 0u, ev.nop[ci] + (op & take));
+        ev.rep |= (ml & take) << ci;
+        /* the main loop's copy */
+        c = take & (fw - fr < FQ);
+        j = EV_SEL(c, fw % FQ, FQ);
+        fq_p[j] = p; fq_t[j] = t; fq_f[j] = ev.frame + f;
+        fw += c;
+        lost += take & (c ^ 1u);
+        late += take & (d < 0);
+#ifdef FLAT20_DIAG
+        {                                       /* (arrival to frame: EV_L, or more if late) */
+            uint32_t q = EV_SEL(take, EV_SEL(mn, 2u, EV_SEL(cable == 2u, 0u, 1u)), 3u), l = f + EV_L - (uint32_t)d;
+            lat_n[q]++;
+            lat_sum[q] += l;
+            lat_min[q] = EV_SEL(l < lat_min[q], l, lat_min[q]);
+            lat_max[q] = EV_SEL(l > lat_max[q], l, lat_max[q]);
+        }
+#endif
+        rt += take & (um ^ 1u);
+        rm += take & um;
+    }
+    ev.held[0] = h0; ev.held[1] = h1; ev.held[2] = h2; ev.held[3] = h3;
+    ev.hold = ehold; ev.gate = gate; ev.wheel = wheel; ev.button = button; ev.nrpn = nrpn; ev.last = last; ev.note = note;
+    ev.late += late;
+    fq_lost += lost;
+    RING_PUBLISH();
+    mi_r = rt;
+    mr_r = rm;
+    fq_w = fw;
+}
+
+/* A 32-frame call's patch changes and player (ev_call): a preset loaded at it (the whole patch, a word at a time,
+ * selected), then its knob and cable changes in order. A knob's glide starts at its frame (ms20_knob_at); a cable, a
+ * switch's position and a preset take effect at the call's first frame (the render works out the sets and the block's
+ * constants once a call). Then the player's word, frame by frame: from ev_chg where it changed, else the last. */
+static FM1_HOT void ev_call(uint32_t c, uint32_t *fr)
+{
+    const uint32_t *src = ev.rep >> c & 1u ? mbox.w : ap.w;   /* (the patch copied onto itself if none: the same work) */
+    uint32_t i, j;
+    for (i = 0; i < 25u; i++)
+        ap.w[i] = src[i];
+    for (j = 0; j < EV_OPS; j++) {
+        uint32_t o = ev.op[c][j], live = j < ev.nop[c], kind = o & 3u, fo = o >> 2 & 31u, x = o >> 8 & 255u, val = o >> 16;
+        uint32_t knob = live & (kind != 3u), cab = live & (kind == 3u) & (val < MS_NJACK), k = EV_SEL(knob & (x < MS_NPARAM), x, 0u);
+        uint32_t r0 = ms20_knob(&ap.p, k), r1 = EV_SEL(kind == 2u, (uint32_t)ap.p.p[k] * MS_FINE + val, val), cc = x >> 1 & 7u, ce = x & 1u;
+        r1 = EV_SEL(r1 > MS_KNOB_MAX, MS_KNOB_MAX, r1);
+        r1 = EV_SEL(knob, r1, r0);
+        ap.p.p[k] = (uint8_t)(r1 / MS_FINE);
+        ap.p.f[k] = (uint8_t)(r1 % MS_FINE);
+        ms20_knob_at(&syn, k, r0, r1, fo, 32u);
+        ap.p.cable[cc][ce] = (uint8_t)EV_SEL(cab, val, ap.p.cable[cc][ce]);
+    }
+    for (j = 0; j < 32u; j++) {
+        uint32_t w = ev.chg[c * 32u + j], mk = 0u - (w >> 31);
+        ev.cur = (w & mk) | (ev.cur & ~mk);
+        fr[j] = ev.cur & ~EV_CHG;
+        ev.chg[c * 32u + j] = 0;
+    }
+}
+
+/* the half rendered: the patch and the player published for the main loop (a word at a time: no memcpy here) */
+static FM1_HOT void ev_publish(void)
+{
+    uint32_t k = apub_i ^ 1u, i;
+    for (i = 0; i < 25u; i++)
+        apub[k].w[i] = ap.w[i];
+    RING_PUBLISH();
+    apub_i = k;
+    pub_word = ev.cur & ~EV_CHG;
+    pub_last = ev.last;
+    pub_hold = ev.hold;
+    RING_PUBLISH();
+    pub_mr = mr_r;
 }
 
 #ifdef FLAT20_DUMMY_ENGINE
-/* A stand-in for ms20_render of fixed length, to measure what the hardware alone varies by (the interrupts, the caches,
+/* A stand-in for ms20_run of fixed length, to measure what the hardware alone varies by (the interrupts, the caches,
  * the USB): dummy_n rotations of a quadrature oscillator a frame (a dependent chain of float multiplies and adds, no
  * branch but the loops'), a quiet tone out. Patch, keys and knobs are read by nobody. dummy_n: FLAT20_DUMMY_ENGINE, or
  * 4 x CC 4's value (the length tried out without another build) */
@@ -87,57 +314,55 @@ static FM1_HOT void dummy_render(float *out, uint32_t n)
     }
 }
 /* (the engine stays in the image, where it was: the same layout) */
-static void (*volatile dummy_keep)(ms20_t *, const ms20_patch_t *, const ms20_ctl_t *, float *, uint32_t)
-    __attribute__((used)) = ms20_render;
+static void (*volatile dummy_keep)(ms20_t *, const ms20_patch_t *, const uint32_t *, float *, uint32_t)
+    __attribute__((used)) = ms20_run;
 #endif
 
+/* n frames (a multiple of 32: the platform asks for 32 at a time, a half buffer in HALF_FRAMES / 32 calls), the half's
+ * events read at its first */
 static FM1_HOT void app_audio(int32_t *out, uint32_t n)
 {
-    static float buf[256];
-    uint32_t i;
+    static float buf[32];
+    static uint32_t fr[32];
+    uint32_t i, b;
 #ifndef DINGHY_HOST
     uint32_t t0 = fm1_ticks();
 #endif
-    if (n > 256u)
-        n = 256u;
     if (!syn_ok) {
         ms20_init(&syn);
         syn_ok = 1;
     }
-#ifdef FLAT20_DIAG
-    {                                           /* an event handed over: its time from arriving to here */
-        static uint32_t seen;
-        uint32_t q = lat_seq;
-        if (q != seen) {
-            uint32_t k = lat_src & 1u, d = (t0 - lat_t) / FM1_TICKS_PER_US;
-            seen = q;
-            lat_n[k]++;
-            lat_sum[k] += d;
-            if (d < lat_min[k]) lat_min[k] = d;
-            if (d > lat_max[k]) lat_max[k] = d;
-        }
-    }
-#endif
+    for (b = 0; b + 32u <= n; b += 32u, out += 64) {
+        if (!ev.pos)
+            ev_block();
+        ev_call(ev.pos >> 5, fr);
 #ifndef DIAG_NOFLOAT
 #ifdef FLAT20_DUMMY_ENGINE
-    dummy_render(buf, n);
+        dummy_render(buf, 32u);
 #else
-    ms20_render(&syn, &audio_patch[audio_patch_idx], &ctl, buf, n);
+        ms20_run(&syn, &ap.p, fr, buf, 32u);
 #endif
 #endif
-    for (i = 0; i < n; i++) {
+        for (i = 0; i < 32u; i++) {
 #ifndef DIAG_NOFLOAT
-        float x = buf[i] * 30000.f;               /* +-2.5 V at SIGNAL OUT: 0.92 of full scale */
-        int32_t v = (int32_t)(x > 32767.f ? 32767.f : x < -32767.f ? -32767.f : x);
+            float x = buf[i] * 30000.f;           /* +-2.5 V at SIGNAL OUT: 0.92 of full scale */
+            int32_t v = (int32_t)(x > 32767.f ? 32767.f : x < -32767.f ? -32767.f : x);
 #else
-        int32_t v = 0;
+            int32_t v = 0;
 #endif
-        out[2u * i] += v;
+            out[2u * i] += v;
 #ifdef DIAG_TONE                                /* a 1 kHz integer triangle on the right: is a glitch the engine's or the block's? */
-        { static uint32_t tph; int32_t tv; tph += 97391549u; tv = (int32_t)tph >> 17; out[2u * i + 1u] += (tv < 0 ? -tv : tv) - 8192; }
+            { static uint32_t tph; int32_t tv; tph += 97391549u; tv = (int32_t)tph >> 17; out[2u * i + 1u] += (tv < 0 ? -tv : tv) - 8192; }
 #else
-        out[2u * i + 1u] += v;
+            out[2u * i + 1u] += v;
 #endif
+        }
+        ev.pos += 32u;
+        if (ev.pos == HALF_FRAMES) {
+            ev_publish();
+            ev.pos = 0;
+            ev.frame += HALF_FRAMES;
+        }
     }
 #ifndef DINGHY_HOST
     {                                           /* (the platform asks for 32 frames at a time: 8 calls are a half buffer) */
@@ -145,7 +370,7 @@ static FM1_HOT void app_audio(int32_t *out, uint32_t n)
         acc_t += fm1_ticks() - t0;              /* (ticks: one rounding a block, not eight) */
         acc_n += n;
         if (acc_n >= 256u) {                    /* a block: the same few integer steps whatever it took */
-            uint32_t us = acc_t / FM1_TICKS_PER_US, d, b;
+            uint32_t us = acc_t / FM1_TICKS_PER_US, d, b2;
             if (us > 16383u)
                 us = 16383u;                    /* (STATE's most; and d * cpu_hmul stays in 32 bits) */
             if (us > cpu_peak)
@@ -157,13 +382,136 @@ static FM1_HOT void app_audio(int32_t *out, uint32_t n)
             cpu_n++;
             d = us - cpu_hbase;
             d &= ~(uint32_t)((int32_t)d >> 31); /* (under the window: bin 0) */
-            b = d * cpu_hmul >> 16;
-            b = b < LINK_NHIST - 1u ? b : LINK_NHIST - 1u;
-            cpu_hist[b] += cpu_hist[b] < 16383u;
+            b2 = d * cpu_hmul >> 16;
+            b2 = b2 < LINK_NHIST - 1u ? b2 : LINK_NHIST - 1u;
+            cpu_hist[b2] += cpu_hist[b2] < 16383u;
             acc_t = acc_n = 0;
         }
     }
 #endif
+}
+
+/* APP_TICK (platform.c: the timer interrupt, 10 kHz, right after a step of the key scan): the keys and the PLAY / REC
+ * buttons as they change, into the MIDI in ring as cable 2 (a note at key_base, the octave as the main loop has it when
+ * the key goes down: its release lets go of that note), stamped now; the encoders' last detents' times (enc_t: the
+ * main loop's stamps). A change the ring has no room for is tried again on the next tick. */
+#ifndef DINGHY_HOST
+static volatile uint32_t enc_t[7];
+#endif
+static void app_tick(void)
+{
+    static uint32_t pn, pb;
+    static uint8_t kn[27];
+    uint32_t n = fm1_in.notes, bt = fm1_in.buttons, x = n ^ pn, k;
+    for (k = 0; x && k < 27u; k++) {
+        if (!(x >> k & 1u))
+            continue;
+        if (n >> k & 1u) {
+            uint32_t nt = key_base + k;
+            if (nt < 128u && !midi_in_put(0x29u | 0x90u << 8 | nt << 16 | 100u << 24))
+                continue;
+            kn[k] = (uint8_t)nt;                /* (255: no note there; nothing to let go of) */
+        } else if (kn[k] < 128u && !midi_in_put(0x28u | 0x80u << 8 | (uint32_t)kn[k] << 16)) {
+            continue;
+        }
+        pn ^= 1u << k;
+    }
+    x = bt ^ pb;
+    if ((x >> BTN_REC & 1u) && midi_in_put(0x2Bu | 0xB0u << 8 | 64u << 16 | (bt >> BTN_REC & 1u) * 127u << 24))
+        pb ^= 1u << BTN_REC;
+    if ((x >> BTN_PLAY & 1u) && (!(bt >> BTN_PLAY & 1u) || midi_in_put(0x2Bu | 0xB0u << 8 | EV_HOLD << 16 | 127u << 24)))
+        pb ^= 1u << BTN_PLAY;
+#ifndef DINGHY_HOST
+    {
+        static int16_t es[7];
+        for (k = 0; k < 7u; k++)
+            if (fm1_in.enc_steps[k] != es[k]) {
+                es[k] = fm1_in.enc_steps[k];
+                enc_t[k] = fm1_ticks();
+            }
+    }
+#endif
+}
+
+/* ---- the main loop's side of the events */
+static uint32_t ev_now(void)                    /* (the main loop's own events' stamp when nothing earlier says when) */
+{
+#ifdef DINGHY_HOST
+    return host_ticks();
+#else
+    return fm1_ticks();
+#endif
+}
+/* an encoder's detents and when the last of them was scanned */
+static int32_t enc_take(uint32_t e, uint32_t *t)
+{
+    int32_t v;
+#ifdef DINGHY_HOST
+    v = fm1_enc_take(e);
+    *t = host_ticks();
+#else
+    uint32_t f = irq_save();
+    v = fm1_enc_take(e);
+    *t = enc_t[e];
+    irq_restore(f);
+#endif
+    return v;
+}
+/* one of the main loop's events to the audio side (EVM_*), arrived at t; -1: the ring is full (the change is lost: the
+ * main loop's view goes back to what plays when its events are all in, view_sync) */
+static int ev_send(uint32_t kind, uint32_t a, uint32_t b, uint32_t t)
+{
+    if (mr_w - mr_r >= MRQ)
+        return -1;
+    mr_q[mr_w % MRQ] = 0x30u | kind | a << 8 | b << 16;
+    mr_t[mr_w % MRQ] = t;
+    RING_PUBLISH();
+    mr_w++;
+    return 0;
+}
+/* a preset to the audio side: the whole patch through the mailbox (mbox), once the last one is in */
+static uint32_t load_at = ~0u, load_pend, load_pt;   /* (the main ring's index of the last EVM_LOAD; one waiting, its stamp) */
+static int load_send(uint32_t t)
+{
+    if (load_at != ~0u && (int32_t)(pub_mr - load_at) <= 0)
+        return -1;                              /* (the last is not in yet: the mailbox is still its) */
+    memcpy(&mbox.p, &patch, sizeof patch);
+    RING_PUBLISH();
+    load_at = mr_w;
+    if (ev_send(EVM_LOAD, 0u, 0u, t)) {
+        load_at = ~0u;
+        return -1;
+    }
+    return 0;
+}
+/* the main loop's view of the patch: what plays (apub), whenever its own changes are all in (else its own, ahead); the
+ * wheel the same */
+static int32_t wheel_view;
+static int view_synced(void) { return pub_mr == mr_w && !load_pend; }
+static void view_sync(void)
+{
+    uint32_t k;
+    if (!view_synced())
+        return;
+    do {
+        k = apub_i;
+        RING_PUBLISH();
+        memcpy(&patch, &apub[k].p, sizeof patch);
+        RING_PUBLISH();
+    } while (k != apub_i);                      /* (published again meanwhile: once more) */
+    wheel_view = (int32_t)(pub_word >> MS_FR_WSH & 255u) - 127;
+}
+static void knob_send(uint32_t pi, uint32_t t)  /* knob pi as the view has it now */
+{
+    ev_send(EVM_KNOB, pi, ms20_knob(&patch, pi), t);
+}
+static void cables_send(const uint8_t old[MS_NCABLE][2], uint32_t t)   /* the cable ends the view has moved */
+{
+    uint32_t c, e;
+    for (c = 0; c < MS_NCABLE; c++)
+        for (e = 0; e < 2u; e++)
+            if (patch.cable[c][e] != old[c][e])
+                ev_send(EVM_CABLE, c * 2u + e, patch.cable[c][e], t);
 }
 
 /* ---- the controls: what the screen calls them and how it shows them */
@@ -462,84 +810,21 @@ static void bank_save(void)
 
 static uint32_t eg_shown[2];                    /* the span EG1's and EG2's graphs show (eg_span); 0: start afresh */
 
-static void load_preset(uint32_t i)
+static void load_preset(uint32_t i, uint32_t t)   /* (t: when it was asked for) */
 {
     memcpy(&patch, &bank[i % NPRESET], sizeof patch);
     bump.on = 0;
-    patch_commit();
+    if (load_send(t)) {                         /* (the last preset not in yet: this one goes when it is) */
+        load_pend = 1;
+        load_pt = t;
+    }
     eg_shown[0] = eg_shown[1] = 0;              /* (another patch: its envelopes' own spans, no hysteresis) */
 }
 
-/* ---- notes (main loop). The MS-20's keyboard is a chain of resistors read from its top end: the highest key held
- * is the one that counts, and its trigger is "a key is down", so playing legato does not start the envelopes again. */
-#define NHELD 16u
-static uint8_t held[NHELD], nheld, hold_on;
-static uint32_t last_note = 255;
-
-static void notes_update(void)
-{
-    uint32_t i;
-    if (nheld) {
-        last_note = held[0];
-        for (i = 1; i < nheld; i++)
-            if (held[i] > last_note)
-                last_note = held[i];
-        ctl.note = (int32_t)last_note * 256;
-        ctl.gate = 1;
-    } else {
-        if (last_note < 128u)
-            ctl.note = (int32_t)last_note * 256;
-        if (!hold_on)
-            ctl.gate = 0;
-    }
-}
-static void play(uint32_t note)
-{
-    uint32_t i, j;
-    if (note > 127u)
-        return;
-    for (i = j = 0; i < nheld; i++)             /* (the same key again: to the top) */
-        if (held[i] != note)
-            held[j++] = held[i];
-    nheld = (uint8_t)j;
-    if (nheld == NHELD) {
-        for (i = 1; i < NHELD; i++)
-            held[i - 1u] = held[i];
-        nheld--;
-    }
-    held[nheld++] = (uint8_t)note;
-    notes_update();
-}
-static void stop(uint32_t note)
-{
-    uint32_t i, j;
-    for (i = j = 0; i < nheld; i++)
-        if (held[i] != note)
-            held[j++] = held[i];
-    nheld = (uint8_t)j;
-    notes_update();
-}
-static int quiet(void) { return !ctl.gate && !syn.e2_st; }
-/* a key or a MIDI note: play / stop; in a FLAT20_DIAG build also marked for the render to time (src 0: the key scan, 1:
- * USB MIDI, t when it arrived; 2: not timed), with the interrupts held so it sees the note and its mark together */
-static void note_event(uint32_t note, int on, uint32_t src, uint32_t t)
-{
-#ifdef FLAT20_DIAG
-    uint32_t f = irq_save();
-#endif
-    if (on) play(note);
-    else stop(note);
-#ifdef FLAT20_DIAG
-    if (src < 2u) {
-        lat_t = t;
-        lat_src = src;
-        lat_seq++;
-    }
-    irq_restore(f);
-#else
-    (void)src; (void)t;
-#endif
-}
+/* ---- the player as the audio side last played it (ev_publish): the LEDs, the screen, the link */
+static uint32_t pl_gate(void) { return (pub_word & MS_FR_GATE) != 0u; }
+static uint32_t pl_button(void) { return (pub_word & MS_FR_BTN) != 0u; }
+static int quiet(void) { return !pl_gate() && !syn.e2_st; }
 
 /* ---- the screen: a piece of the MS-20's front panel. White print on black, sections ruled off with their titles, a
  * knob with its scale for each of the FM-1's four knobs, red lamps. The pictures and the lettering are drawn ahead
@@ -1341,73 +1626,57 @@ static void draw_status(uint32_t lamps, uint32_t pct)
     text_c(215, 2, &FONT_NUM, "WHEEL", C_INK);
     for (i = -2; i <= 2; i++) vline(215 + i * 9, i ? 18 : 16, i ? 3 : 5, C_INK2);
     hline(197, 20, 37, C_RULE);
-    wx = 215 + ctl.wheel * 18 / 127;
+    wx = 215 + wheel_view * 18 / 127;
     cv_rect(wx < 215 ? wx : 215, 13, (wx < 215 ? 215 - wx : wx - 215) + 1, 2, C_INK);
     cv_rect(wx - 1, 11, 3, 6, C_INK);
     cv_oy = 0;
     cv_blit(0, STATUS_Y - 1u);
 }
 
-/* ---- MIDI in */
+/* ---- what the audio side has played, for the main loop (the forward ring): the keys' echo on MIDI out, the screen,
+ * `edited`, a program change (the preset loaded, stamped with the change's arrival), the measurements' CCs */
 static uint32_t idle_ok, edited, midi_edit;
-
-/* CC 16..51 set a knob's step (its sixteenths to 0), as ever. The sixteenths: NRPN 1 / knob (CC 99 = 1, CC 98 = the
- * knob in ms20.h's order, then CC 6 = 0..15; CC 38, data entry's LSB, is E1 DELAY's CC). An RPN (CC 101 / 100: a
- * host setting the bend range with CC 6) or NRPN 127 / 127 lets go of it. */
-static uint32_t nrpn = 0x3FFFu;                 /* CC 99 << 7 | CC 98 */
-static void midi_fine(uint32_t v)
+static uint32_t pc_t;                           /* (a program change's arrival: its preset's stamp) */
+static void fwd_in(void)
 {
-    uint32_t i = nrpn & 127u;
-    if (nrpn >> 7 != 1u || i >= MS_NPARAM || PINFO[i].kind == K_ENUM)
-        return;
-    ms20_set_knob(&patch, i, (int32_t)(patch.p[i] * MS_FINE + (v < MS_FINE ? v : MS_FINE - 1u)));
-    patch_commit();
-    midi_edit = (midi_edit & 0x100u) | 1u;
-}
-static void midi_in(void)
-{
-    uint8_t st, d1, d2;
-    int from;
-    while ((from = midi_get(&st, &d1, &d2)) != 0) {
-        uint32_t ty = st & 0xF0u, src = from == 1 ? 1u : 2u, t = 0;
-#ifdef FLAT20_DIAG
-        t = midi_got_t;
+    static uint32_t nrpn = 0x3FFFu;             /* (as ev_block follows it: whether a CC 6 moved a knob) */
+    while (fq_r != fq_w) {
+        uint32_t i = fq_r % FQ, p, t, st, ty, d1, d2, cable;
+        RING_PUBLISH();
+        p = fq_p[i];
+        t = fq_t[i];
+#ifdef DINGHY_HOST
+        if (getenv("DINGHY_EVLOG"))             /* (tests/event_test.py: each event's stamp and the frame it was played at) */
+            printf("%6u ms  played %08X stamp %u frame %u\n", fm1_ms, p, t, fq_f[i]);
 #endif
-        if (st >= 0xF0u)
+        RING_PUBLISH();
+        fq_r++;
+        cable = p >> 4 & 15u; st = p >> 8 & 255u; d1 = p >> 16 & 127u; d2 = p >> 24 & 127u; ty = st & 0xF0u;
+        if (cable == 3u)
+            continue;                           /* (the main loop's own) */
+        if (cable == 2u && (ty == 0x90u || ty == 0x80u)) {   /* a key: as a MIDI keyboard sends it */
+            midi_send(ty, d1, ty == 0x90u ? 100u : 0u);
             continue;
-        if (ty == 0x90u && d2) note_event(d1, 1, src, t);
-        else if (ty == 0x80u || ty == 0x90u) note_event(d1, 0, src, t);
-        else if (ty == 0xE0u) {                  /* the bender: the MS-20's wheel, all of it (-5 .. +5 V, 0 V where it
-                                                   springs back to); it has no bender of its own, so a bend is the WHEEL
-                                                   jack patched somewhere (to FREQ: the pitch), as on its panel */
-            int32_t v = (int32_t)(d1 | (uint32_t)d2 << 7) - 8192;
-            v = (v * 127 + (v < 0 ? -4096 : 4096)) / 8191;
-            ctl.wheel = v < -127 ? -127 : v > 127 ? 127 : v;
-            midi_edit |= 0x100u;
-        } else if (ty == 0xB0u) {
-            if (d1 == 1u) { ctl.wheel = d2; midi_edit |= 0x100u; }
-            else if (d1 == 2u) { ctl.wheel = ((int32_t)d2 - 64) * 2; midi_edit |= 0x100u; }   /* CC 2: the whole wheel, 64 = 0 V */
-            else if (d1 == 64u) ctl.button = d2 >= 64u;
-            else if (d1 >= 16u && d1 < 16u + MS_NPARAM) {
-                patch.p[d1 - 16u] = d2 & 127u;
-                patch.f[d1 - 16u] = 0;
-                patch_commit();
-                midi_edit = (midi_edit & 0x100u) | 1u;
-            }
-            else if (d1 == 99u) nrpn = (nrpn & 127u) | (uint32_t)d2 << 7;
+        }
+        if (ty == 0xE0u || (ty == 0xB0u && (d1 == 1u || d1 == 2u)))
+            midi_edit |= 0x100u;                /* (the wheel: the status line) */
+        else if (ty == 0xB0u) {
+            if (d1 >= 16u && d1 < 16u + MS_NPARAM) midi_edit = (midi_edit & 0x100u) | 1u;   /* a knob */
+            else if (d1 == 99u) nrpn = (nrpn & 127u) | d2 << 7;
             else if (d1 == 98u) nrpn = (nrpn & ~127u) | d2;
             else if (d1 == 101u || d1 == 100u) nrpn = 0x3FFFu;
-            else if (d1 == 6u) midi_fine(d2);
-            else if (d1 == 123u) { nheld = 0; hold_on = 0; notes_update(); }
+            else if (d1 == 6u && nrpn >> 7 == 1u && (nrpn & 127u) < MS_NPARAM && PINFO[nrpn & 127u].kind != K_ENUM)
+                midi_edit = (midi_edit & 0x100u) | 1u;
 #ifdef FLAT20_DIAG
-            else if (d1 == 3u) diag_page = d2;  /* (a measurement's: the screen's page from the computer) */
-            else if (d1 == 9u) diag_save = 1;   /* (... and a save of the settings, unchanged) */
+            else if (d1 == 3u && cable < 2u) diag_page = d2;   /* (a measurement's: the screen's page from the computer) */
+            else if (d1 == 9u && cable < 2u) diag_save = 1;    /* (... and a save of the settings, unchanged) */
 #endif
 #ifdef FLAT20_DUMMY_ENGINE
-            else if (d1 == 4u) dummy_n = d2 ? 4u * d2 : FLAT20_DUMMY_ENGINE;   /* (the stand-in's length) */
+            else if (d1 == 4u && cable < 2u) dummy_n = d2 ? 4u * d2 : FLAT20_DUMMY_ENGINE;   /* (the stand-in's length) */
 #endif
         } else if (ty == 0xC0u && d1 < NPRESET) {
             midi_edit = (midi_edit & 0x100u) | (2u + d1);   /* a program change: the preset */
+            pc_t = t;
         }
     }
 }
@@ -1432,10 +1701,12 @@ static void cpu_restart(uint32_t base, uint32_t width)
     alnk_us_min = ~0u;
 #endif
 #ifdef FLAT20_DIAG
-    for (i = 0; i < 2u; i++) {
+    for (i = 0; i < 3u; i++) {
         lat_n[i] = lat_max[i] = lat_sum[i] = 0;
         lat_min[i] = ~0u;
     }
+    diag_f0 = ev.frame;
+    anchor_late = anchor_missed = anchor_n = 0;
 #endif
 #ifndef DINGHY_HOST
     irq_restore(f);
@@ -1476,20 +1747,25 @@ static int app_sysex(const uint8_t *p, uint32_t n)
     }
     if (n < 6u || p[0] != LINK_ID || p[5] != LINK_CABLES)
         return 0;                               /* not ours: the update code's, or nobody's */
-    if (!link_cables_take(p, n, patch.cable)) {
-        bump.on = 0;
-        patch_commit();
-        midi_edit = (midi_edit & 0x100u) | 1u;  /* (the main loop redraws and marks the sound edited) */
+    {
+        uint8_t old[MS_NCABLE][2];
+        memcpy(old, patch.cable, sizeof old);
+        if (!link_cables_take(p, n, patch.cable)) {
+            bump.on = 0;
+            cables_send(old, ev_now());
+            midi_edit = (midi_edit & 0x100u) | 1u;   /* (the main loop redraws and marks the sound edited) */
+        }
     }
     return 1;
 }
 static void app_idle(void)
 {
     if (idle_ok)
-        midi_in();
+        fwd_in();
 }
 
-static void turn(uint32_t pi, int32_t e, int fine)   /* a knob: e detents; fine (SEL held): a sixteenth of a step each */
+static void turn(uint32_t pi, int32_t e, int fine, uint32_t t)   /* a knob: e detents; fine (SEL held): a sixteenth of a
+                                                   step each; t: when the last detent was turned */
 {
     int32_t v = patch.p[pi];
     if (PINFO[pi].kind == K_ENUM) {
@@ -1521,7 +1797,7 @@ static void turn(uint32_t pi, int32_t e, int fine)   /* a knob: e detents; fine 
         }
         ms20_set_knob(&patch, pi, n + e * s);
     }
-    patch_commit();
+    knob_send(pi, t);
 }
 
 /* ---- the panel link (ms20_link.h): the patch to a computer, one way. STATE when something changes (at most every
@@ -1542,12 +1818,12 @@ static void link_service(uint32_t now, uint32_t page, uint32_t sel, uint32_t fin
     link_view_t v;
     link_cpu_t c;
     m.preset = set.preset;
-    m.flags = (uint8_t)((hold_on ? 1u : 0u) | (edited ? 2u : 0u) | LINK_TAKES_CABLES);
+    m.flags = (uint8_t)((pub_hold ? 1u : 0u) | (edited ? 2u : 0u) | LINK_TAKES_CABLES);
     m.octave = (uint8_t)((int8_t)set.oct + 3);
-    l.gate = (uint8_t)(ctl.gate != 0u);
-    l.note = (uint8_t)(last_note < 128u ? last_note : 127u);
-    l.wheel = ctl.wheel;
-    l.button = (uint8_t)(ctl.button != 0u);
+    l.gate = (uint8_t)pl_gate();
+    l.note = (uint8_t)(pub_last < 128u ? pub_last : 127u);
+    l.wheel = wheel_view;
+    l.button = (uint8_t)pl_button();
     l.lamps = syn.lamp;
     if (!primed || memcmp(&sent, &patch, sizeof patch) || memcmp(&sent_m, &m, sizeof m)) {
         if ((!primed || now - t_state >= 30u) && (cpu_report(&c), !sysex_send(b, link_state(b, &patch, &m, &c)))) {
@@ -1583,16 +1859,19 @@ static void link_service(uint32_t now, uint32_t page, uint32_t sel, uint32_t fin
     {
         static uint32_t beat_diag;
         if (now - beat_diag >= 1000u) {
-            link_lat_t d[2];
-            uint32_t i, f = irq_save();
-            for (i = 0; i < 2u; i++) {
+            link_lat_t d[3];
+            uint32_t i, f = irq_save(), halves = (ev.frame - diag_f0) / HALF_FRAMES, late = anchor_late, missed = anchor_missed;
+            uint32_t span = anchor_tn - anchor_t1, nh = anchor_n > 1u ? anchor_n - 1u : 1u, per;
+            for (i = 0; i < 3u; i++) {
                 d[i].n = lat_n[i];
                 d[i].min = lat_min[i];
                 d[i].max = lat_max[i];
                 d[i].sum = lat_sum[i];
             }
             irq_restore(f);
-            if (!sysex_send(b, link_diag(b, d, page, diag_saves, diag_save_us)))
+            per = span / nh * 256u + span % nh * 256u / nh;   /* (the entries' period, 1/256 tick: HALF_TICKS if the
+                                                   I2S clock is TIMER4's / FRAME_TICKS) */
+            if (!sysex_send(b, link_diag(b, d, page, diag_saves, diag_save_us, halves, late, missed, per)))
                 beat_diag = now;
         }
     }
@@ -1620,7 +1899,6 @@ static void plug_end(uint32_t c, uint32_t end, int32_t e)
                 bump.on = 1; bump.c = (uint8_t)c; bump.end = (uint8_t)end;
                 bump.k = (uint8_t)k; bump.m = (uint8_t)m; bump.j = (uint8_t)j;
             }
-    patch_commit();
 }
 
 /* the splash (assets/splash.png through tools/gen_panel_art.py): runs of a palette colour, drawn 48 rows at a time */
@@ -1639,75 +1917,60 @@ static void draw_splash(void)
     }
 }
 
-#define KEY0 53u                                /* key 0 = F3 */
 static void app_main(void)
 {
-    uint32_t prev = 0, k, page = 4, sel = 0, redraw = 7, t_change = 0, set_dirty = 0, bank_dirty = 0, t_cpu = 0, pct_drawn = ~0u;
+    uint32_t k, page = 4, sel = 0, redraw = 7, t_change = 0, set_dirty = 0, bank_dirty = 0, t_cpu = 0, pct_drawn = ~0u;
     uint32_t lamps_drawn = ~0u, lamps, pct = 0, t_graph = 0, flash_until = 0;
     const char *flash = 0;                      /* the preset's name over the graph for a moment: why ("PROGRAM", "SAVED") */
     /* the splash stays 1.5 s, or until something is played or turned; only the screen waits: the sound, MIDI and the
      * panel link run from the start */
     uint32_t splash = 1, t_boot, page0, preset0;
     int32_t wheel0;
-    uint32_t rec_midi = 0;
-    uint8_t key_note[27] = {0};
+    uint32_t save_req = 0;                      /* (SAVE pressed: stored once the view is what plays) */
     if (settings_load(&set, sizeof set) || (int8_t)set.oct < -3 || (int8_t)set.oct > 3 || set.preset >= NPRESET)
         set.oct = 0, set.preset = 1;
     if (bank_load()) {                          /* a new firmware (or none saved): the factory presets, settings as at a first start */
         memcpy(bank, FACTORY, sizeof bank);
         set.oct = 0, set.preset = 1;
     }
-    load_preset(set.preset);
+    key_base = (uint32_t)((int32_t)KEY0 + 12 * (int8_t)set.oct);
+    load_preset(set.preset, ev_now());
     draw_splash();                              /* (it stays until the main loop's first draw: see `splash` below) */
     t_boot = fm1_ms;                            /* (after the saved settings: their preset is not a change) */
     page0 = page;
     preset0 = set.preset;
-    wheel0 = ctl.wheel;
+    wheel0 = wheel_view;
 
     for (;;) {
-        uint32_t keys, down, up, rel, b, fine;
+        uint32_t keys, rel, b, fine, te;
         int32_t oct = (int8_t)set.oct, e;
         uint32_t base = (uint32_t)((int32_t)KEY0 + 12 * oct);
-        uint32_t t_keys = 0;
         platform_poll();
-
-#ifdef FLAT20_DIAG
-        {
-            uint32_t f = irq_save();            /* (the keys and when the scan saw them change, together) */
-            keys = fm1_in.notes;
-            t_keys = diag_key_t;
-            irq_restore(f);
-        }
-#else
-        keys = fm1_in.notes;
-#endif
-        down = keys & ~prev;
-        up = prev & ~keys;
-        prev = keys;
-        for (k = 0; k < 27u; k++) {
-            if (down >> k & 1u) { key_note[k] = (uint8_t)(base + k); note_event(key_note[k], 1, 0u, t_keys); midi_send(0x90u, key_note[k], 100); }
-            if (up >> k & 1u) { note_event(key_note[k], 0, 0u, t_keys); midi_send(0x80u, key_note[k], 0); }
-        }
+        if (load_pend && !load_send(load_pt))   /* (a preset waiting for the last to be in) */
+            load_pend = 0;
+        view_sync();                            /* (what plays, unless the main loop's own changes are on their way) */
+        keys = fm1_in.notes;                    /* (the keys themselves: APP_TICK; this only ends the splash) */
 
         b = fm1_input_edges(&rel);
         if (b & (1u << BTN_OCT_DOWN) && oct > -3) { set.oct = (uint8_t)(oct - 1); set_dirty = 1; t_change = fm1_ms; redraw |= 8u; }
         if (b & (1u << BTN_OCT_UP) && oct < 3) { set.oct = (uint8_t)(oct + 1); set_dirty = 1; t_change = fm1_ms; redraw |= 8u; }
+        key_base = (uint32_t)((int32_t)KEY0 + 12 * (int8_t)set.oct);   /* (the keys pressed from now: APP_TICK) */
         if (b & (1u << BTN_HOME)) { page = page == 0u ? 1u : page == 1u ? 2u : 0u; redraw |= 3u; }
         if (b & (1u << BTN_FX)) { page = page == 4u ? 3u : 4u; redraw |= 3u; }
         if (b & (1u << BTN_ENV)) { page = page == 6u ? 7u : 6u; redraw |= 3u; }
         if (b & (1u << BTN_LFO)) { page = 5u; redraw |= 3u; }
         if (b & (1u << BTN_EDIT)) { page = page == PG_PATCH ? 8u : PG_PATCH; redraw |= 3u; }
-        if (b & (1u << BTN_PLAY)) { hold_on = !hold_on; notes_update(); }
-        if (b & (1u << BTN_SAVE)) {
+        (void)rel;                              /* (PLAY and REC: APP_TICK, as the keys) */
+        if (b & (1u << BTN_SAVE))
+            save_req = 1;
+        if (save_req && view_synced()) {        /* (what plays: the main loop's changes all in) */
+            save_req = 0;
             memcpy(&bank[set.preset], &patch, sizeof patch);
             bank_dirty = 1;
             edited = 0;
             t_change = fm1_ms;
             flash = "SAVED"; flash_until = fm1_ms + 1500u; redraw |= 16u;
         }
-        if ((b | rel) & (1u << BTN_REC))        /* (CC 64 does the same from outside) */
-            ctl.button = (fm1_in.buttons >> BTN_REC) & 1u;
-        (void)rec_midi;
 
         if ((e = fm1_enc_take(ENC_SELECT)) != 0) {
             page = (uint32_t)((int32_t)page + e + 4 * (int32_t)NPAGE) % NPAGE;
@@ -1724,34 +1987,38 @@ static void app_main(void)
             t_change = fm1_ms - 2001u;
         }
 #endif
-        e = fm1_enc_take(ENC_PRESETS);
-        if ((midi_edit & 0xFFu) >= 2u) {         /* a program change */
+        e = enc_take(ENC_PRESETS, &te);
+        if ((midi_edit & 0xFFu) >= 2u) {         /* a program change: at its arrival's stamp */
             e = (int32_t)((midi_edit & 0xFFu) - 2u) - (int32_t)set.preset;
-            if (!e) { load_preset(set.preset); edited = 0; flash = "PROGRAM"; flash_until = fm1_ms + 1500u; redraw |= 2u; }
+            te = pc_t;
+            if (!e) { load_preset(set.preset, te); edited = 0; flash = "PROGRAM"; flash_until = fm1_ms + 1500u; redraw |= 2u; }
             midi_edit &= 0x100u;
         }
         if (e != 0) {
             int32_t p = (int32_t)set.preset + e;
             set.preset = (uint8_t)(p < 0 ? 0 : p >= (int32_t)NPRESET ? (int32_t)NPRESET - 1 : p);
-            load_preset(set.preset);
+            load_preset(set.preset, te);
             edited = 0;
             set_dirty = 1;
             t_change = fm1_ms;
             flash = "PROGRAM"; flash_until = fm1_ms + 1500u; redraw |= 2u;
         }
-        if ((e = fm1_enc_take(ENC_ALGORITHM)) != 0) {   /* the wheel: -5 .. +5 V */
-            int32_t wv = ctl.wheel + e * (e > 1 || e < -1 ? 8 : 4);   /* 32 detents each way; a fast turn goes further */
-            ctl.wheel = wv < -127 ? -127 : wv > 127 ? 127 : wv;
+        if ((e = enc_take(ENC_ALGORITHM, &te)) != 0) {   /* the wheel: -5 .. +5 V */
+            int32_t wv = wheel_view + e * (e > 1 || e < -1 ? 8 : 4);   /* 32 detents each way; a fast turn goes further */
+            wheel_view = wv < -127 ? -127 : wv > 127 ? 127 : wv;
+            ev_send(EVM_WHEEL, 0u, (uint32_t)(wheel_view + 127), te);
             redraw |= 8u;
         }
         if (page != PG_PATCH) bump.on = 0;      /* (off the patch panel: a plug bumped there stays out) */
         fine = (fm1_in.buttons >> BTN_SEL & 1u) && page != PG_PATCH;   /* SEL held: the knobs fine (its lamp lit) */
         if (fine != fine_view) { fine_view = fine; redraw |= 15u << 8; }   /* (the readings in three decimals, or one) */
         for (k = 0; k < 4u; k++) {
-            if ((e = fm1_enc_take(ENC_KNOB1 + k)) == 0)
+            uint8_t old[MS_NCABLE][2];
+            if ((e = enc_take(ENC_KNOB1 + k, &te)) == 0)
                 continue;
+            memcpy(old, patch.cable, sizeof old);
             if (page != PG_PATCH) {
-                turn(PAGE[page].p[k], e, (int)fine);
+                turn(PAGE[page].p[k], e, (int)fine, te);
                 flash = 0;                      /* (on with the work: the name gives way to the graph) */
                 edited = 1;
                 t_turn = fm1_ms; turn_settle = 1;
@@ -1769,15 +2036,15 @@ static void app_main(void)
             } else if (e < 0) {
                 bump.on = 0;
                 patch.cable[sel][0] = patch.cable[sel][1] = 0;
-                patch_commit();
             } else {
                 continue;
             }
+            cables_send(old, te);
             edited = 1;
             redraw |= 2u;
         }
 
-        midi_in();
+        fwd_in();
         if (midi_edit & 0x100u) { midi_edit &= ~0x100u; redraw |= 8u; }
         if (midi_edit == 1u) {                   /* a CC moved a knob */
             midi_edit = 0;
@@ -1788,7 +2055,7 @@ static void app_main(void)
         if (turn_settle && fm1_ms - t_turn >= EG_SETTLE_MS) { turn_settle = 0; redraw |= 16u; }   /* (a span may shrink) */
 
         for (k = 0; k < 27u; k++)
-            fm1_led_key(KEY_LED(k), ctl.gate && last_note == base + k);
+            fm1_led_key(KEY_LED(k), pl_gate() && pub_last == base + k);
         fm1_led_key(BTN_OCT_DOWN, oct < 0);
         fm1_led_key(BTN_OCT_UP, oct > 0);
         fm1_led_key(BTN_HOME, page < 3u);
@@ -1796,8 +2063,8 @@ static void app_main(void)
         fm1_led_key(BTN_LFO, page == 5u);
         fm1_led_key(BTN_ENV, page == 6u || page == 7u);
         fm1_led_key(BTN_EDIT, page >= 8u);
-        fm1_led_key(BTN_PLAY, hold_on);
-        fm1_led_key(BTN_REC, ctl.button);
+        fm1_led_key(BTN_PLAY, pub_hold != 0u);
+        fm1_led_key(BTN_REC, pl_button());
         fm1_led_key(BTN_SAVE, edited);
         fm1_led_key(BTN_SEL, (int)fine);
 
@@ -1806,7 +2073,7 @@ static void app_main(void)
         syn.scope_src[0] = page == PG_PATCH ? 0u : SCOPE[page].src[0];
         syn.scope_trig = (uint8_t)scope_trig(page);
         if (splash && (fm1_ms - t_boot >= 1500u || keys || b || page != page0 || set.preset != preset0 ||
-                       ctl.wheel != wheel0 || edited)) {
+                       wheel_view != wheel0 || edited)) {
             splash = 0;
             lcd_fill(0, 0, 240, 240, C_BLACK);
             redraw |= 0x1Fu;
@@ -1824,7 +2091,7 @@ static void app_main(void)
         if (!flash && SCOPE[page].src[0] && fm1_ms - t_graph >= 80u) redraw |= 16u;   /* a scope: some 12 a second */
         if (redraw & 16u) { draw_graph(page, flash); t_graph = fm1_ms; }
         if ((k = batt_now()) != batt_shown) { batt_shown = k; draw_batt(); }
-        lamps = (syn.lamp & 15u) | (hold_on ? 16u : 0u) | (edited ? 32u : 0u);
+        lamps = (syn.lamp & 15u) | (pub_hold ? 16u : 0u) | (edited ? 32u : 0u);
         if (fm1_ms - t_cpu > 500u) {             /* the render's worst time in the last half second, of its 5.8 ms */
             pct = cpu_peak / 58u;
             cpu_peak = 0;

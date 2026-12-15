@@ -9,18 +9,19 @@
  *   blocks N            how many 256-frame blocks to render
  *   warm N              the first N are the warm-up (rendered, counted, marked w in COUNTS); blocks are numbered from
  *                       its end (the warm-up's: -N .. -1), in COUNTS and DUMP and here
- *   patch P0..P35 F0..F35 A0 B0 .. A7 B7    the working patch (knobs in steps and sixteenths, the cables), committed
- *                       before the first call (patch_commit, as the main loop loads a preset)
+ *   patch P0..P35 F0..F35 A0 B0 .. A7 B7    the patch (knobs in steps and sixteenths, the cables), loaded at frame 0
+ *                       (as the main loop loads a preset: the mailbox, flat20.c load_send)
  *   dump B              keep block B's per-basic-block counts for DUMP (as well as the lowest and highest block's)
- *   @C OP ...           before 32-frame call C (block C / 8, call C % 8):
- *      midi ST D1 D2      a MIDI message from USB, through the firmware's midi_in (play / stop, CCs, NRPN)
- *      cables A0 B0 .. A7 B7   the cables, committed (as the link's CABLES SysEx does)
- *      knob I N           knob I set to N sixteenths in the working patch, committed (as an encoder would)
+ *   @C OP ...           at the first frame of 32-frame call C (block C / 8, call C % 8):
+ *      midi ST D1 D2      a MIDI message from USB, into the MIDI in ring (notes, CCs, NRPN, the bender: ev_block)
+ *      cables A0 B0 .. A7 B7   the cables (each end that moved, as the patch page and the link's CABLES send them)
+ *      knob I N           knob I set to N sixteenths (as an encoder sends it)
  *      nan FIELD          a state variable made NaN before the call: out_lp (what the NaN reset tests), lp, hp
  *                         (the filters' first state)
  *      scope A B TRIG DIV the screen's scope (syn.scope_src, scope_trig, scope_div), as the main loop sets them
- * Events take effect at the 32-frame call boundaries: where the firmware's main loop can act between two calls of
- * the audio interrupt.
+ * Events are stamped so that they are played at that frame (the firmware's EV_L after their arrival: bc_latency), and
+ * handed to the rings before the half that plays them: the audio side reads them at the half's first call, as on the
+ * FM-1. (Every frame would do; the scenarios keep to the calls' first.)
  *
  * COUNTS: "B TOTAL" a line per block (TOTAL: the instructions retired in the 8 calls), "w" after it in the warm-up;
  * the last line "hash H": FNV-1a of every sample app_audio wrote (the instrumented and the plain build must agree).
@@ -36,10 +37,13 @@
 
 extern void (*const bc_audio)(int32_t *, uint32_t);
 extern ms20_t *const bc_syn;
-extern ms20_ctl_t *const bc_ctl;
-extern ms20_patch_t *const bc_patch;
-extern void bc_commit(void);
-extern void bc_midi(uint8_t st, uint8_t d1, uint8_t d2);
+extern const uint32_t bc_frame_ticks, bc_half, bc_latency;
+extern void bc_anchor(uint32_t t);
+extern void bc_midi(uint8_t st, uint8_t d1, uint8_t d2, uint32_t t);
+extern int bc_knob(uint32_t i, uint32_t v, uint32_t t);
+extern int bc_cable(uint32_t c, uint32_t end, uint32_t jack, uint32_t t);
+extern int bc_load(const ms20_patch_t *p, uint32_t t);
+extern void bc_drain(void);
 extern uint64_t __bc_cnt[];
 extern const uint32_t __bc_nbb;
 extern const uint32_t __bc_ninstr[];
@@ -49,14 +53,25 @@ typedef struct { uint32_t call; int op; int32_t a[16]; } ev_t;
 
 static void die(const char *m) { fprintf(stderr, "driver: %s\n", m); exit(2); }
 
-static void set_cables(const int32_t *c)
+/* the stamp that has an event played at the first frame of call C: half b = C / calls a half, its anchor (b + 1)
+ * halves' ticks (as tests/host.c has it); bc_latency frames before, the middle of the frame */
+static uint32_t stamp(uint32_t call)
 {
-    uint32_t k;
-    for (k = 0; k < MS_NCABLE; k++) {
-        bc_patch->cable[k][0] = (uint8_t)c[2 * k];
-        bc_patch->cable[k][1] = (uint8_t)c[2 * k + 1];
-    }
-    bc_commit();
+    uint32_t calls = bc_half / 32u, b = call / calls, f = (call % calls) * 32u;
+    return (b + 1u) * bc_half * bc_frame_ticks + (uint32_t)(((int32_t)f + (int32_t)bc_half - (int32_t)bc_latency) * (int32_t)bc_frame_ticks)
+           + bc_frame_ticks / 2u;
+}
+
+static uint8_t cur_cab[MS_NCABLE][2];
+static void set_cables(const int32_t *c, uint32_t t)
+{
+    uint32_t k, e;
+    for (k = 0; k < MS_NCABLE; k++)
+        for (e = 0; e < 2u; e++)
+            if (cur_cab[k][e] != (uint8_t)c[2 * k + e]) {
+                cur_cab[k][e] = (uint8_t)c[2 * k + e];
+                if (bc_cable(k, e, cur_cab[k][e], t)) die("the main loop's ring is full");
+            }
 }
 
 typedef struct { int64_t block; uint64_t total; uint64_t *runs; } snap_t;
@@ -139,9 +154,14 @@ int main(int argc, char **argv)
     for (i = 0; i < ndump; i++) ds[i].block = 0, ds[i].runs = 0;
 
     if (have_patch) {
-        for (k = 0; k < MS_NPARAM; k++) { bc_patch->p[k] = (uint8_t)pk[k]; bc_patch->f[k] = (uint8_t)pk[MS_NPARAM + k]; }
-        memcpy(bc_patch->name, "BLOCKCOUNT", 11);
-        set_cables(pk + 2 * MS_NPARAM);
+        static ms20_patch_t p;
+        for (k = 0; k < MS_NPARAM; k++) { p.p[k] = (uint8_t)pk[k]; p.f[k] = (uint8_t)pk[MS_NPARAM + k]; }
+        memcpy(p.name, "BLOCKCOUNT", 11);
+        for (k = 0; k < MS_NCABLE; k++) {
+            p.cable[k][0] = cur_cab[k][0] = (uint8_t)pk[2 * MS_NPARAM + 2 * k];
+            p.cable[k][1] = cur_cab[k][1] = (uint8_t)pk[2 * MS_NPARAM + 2 * k + 1];
+        }
+        if (bc_load(&p, stamp(0))) die("the preset's mailbox is busy");
     }
     prev = calloc(nbb + 1u, sizeof *prev);
     delta = calloc(nbb + 1u, sizeof *delta);
@@ -150,19 +170,29 @@ int main(int argc, char **argv)
         int32_t rel;
         memcpy(prev, __bc_cnt, (nbb + 1u) * sizeof *prev);
         memset(out, 0, sizeof out);                 /* (platform.c: the half buffer zeroed, then 8 calls of 32) */
+        {                                           /* the half's events into the rings (the main loop's: what the
+                                                       render does not count), its clock */
+            uint64_t t0 = __bc_cnt[0];
+            uint32_t ej;
+            for (ej = ei; ej < nev && ev[ej].call < (b + 1u) * 8u; ej++) {
+                const ev_t *e = &ev[ej];
+                uint32_t t = stamp(e->call);
+                switch (e->op) {
+                case E_MIDI: bc_midi((uint8_t)e->a[0], (uint8_t)e->a[1], (uint8_t)e->a[2], t); break;
+                case E_CABLES: set_cables(e->a, t); break;
+                case E_KNOB: if (bc_knob((uint32_t)e->a[0], (uint32_t)e->a[1], t)) die("the main loop's ring is full"); break;
+                }
+            }
+            bc_drain();
+            bc_anchor((b + 1u) * bc_half * bc_frame_ticks);
+            if (__bc_cnt[0] != t0) die("the main loop's work was counted: it reaches code the render runs");
+        }
         for (c = 0; c < 8u; c++) {
             uint32_t call = b * 8u + c;
             uint64_t t0 = __bc_cnt[0];
             while (ei < nev && ev[ei].call <= call) {
                 const ev_t *e = &ev[ei++];
                 switch (e->op) {
-                case E_MIDI: bc_midi((uint8_t)e->a[0], (uint8_t)e->a[1], (uint8_t)e->a[2]); break;
-                case E_CABLES: set_cables(e->a); break;
-                case E_KNOB:
-                    bc_patch->p[e->a[0]] = (uint8_t)(e->a[1] / (int32_t)MS_FINE);
-                    bc_patch->f[e->a[0]] = (uint8_t)(e->a[1] % (int32_t)MS_FINE);
-                    bc_commit();
-                    break;
                 case E_NAN:
                     if (e->a[0] == 1) bc_syn->lp.s1 = NAN;
                     else if (e->a[0] == 2) bc_syn->hp.s1 = NAN;

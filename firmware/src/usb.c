@@ -141,6 +141,7 @@ static struct {
     volatile uint8_t uboot_req;
     volatile uint8_t ota_req;    /* F0 22 24 35 7F F7: M-UPGRADE upgrade command (FELUCCA_OTA) */
     uint8_t rx_pend;             /* EP1 OUT packet seen, not yet taken (the MIDI ring was too full) */
+    uint8_t ir_kept;             /* INTRRX1 as usb_rx_poll read it (the read clears it): for usb_poll */
     uint32_t rx_held, rx_bad;    /* packets held back (NAK) for room, malformed events ignored */
 } usb;
 
@@ -157,12 +158,20 @@ static uint32_t sx_out_q[SXQ];
 static volatile uint32_t so_w, so_r;
 #endif
 
-/* MIDI rings: 4-byte USB-MIDI event packets */
+/* MIDI rings: 4-byte USB-MIDI event packets. The in ring (MIQ, a power of two) has each packet's arrival stamped
+ * (midi_in_t: fm1_ticks when it was put in, in the TIMER5 ISR: its reader places it in time by that); MIQ_KEEP of it
+ * stays for the inputs that cannot wait (the TRS jack, the app's own: EP1_ROOM) */
 #define MQ 64u
-static uint32_t midi_in_q[MQ], midi_out_q[MQ];
-#ifdef FLAT20_DIAG
-static uint32_t midi_in_t[MQ];                          /* (a measurement's) when each came in: fm1_ticks */
-#define MIDI_IN_STAMP() (midi_in_t[mi_w % MQ] = fm1_ticks())
+#ifndef MIQ
+#define MIQ 64u
+#endif
+#ifndef MIQ_KEEP
+#define MIQ_KEEP 8u
+#endif
+static uint32_t midi_in_q[MIQ], midi_out_q[MQ];
+#ifndef FELUCCA_LOADER
+static uint32_t midi_in_t[MIQ];
+#define MIDI_IN_STAMP() (midi_in_t[mi_w % MIQ] = fm1_ticks())
 #else
 #define MIDI_IN_STAMP() ((void)0)
 #endif
@@ -752,8 +761,9 @@ static void midi_in_event(uint32_t pkt)
 #endif
     }
     if (cin == 0xFu && (st == 0xF8u || st == 0xFAu || st == 0xFBu || st == 0xFCu)) {   /* clock, transport */
-        if (mi_w - mi_r < MQ) {
-            midi_in_q[mi_w % MQ] = 0xFu | st << 8;
+        if (mi_w - mi_r < MIQ) {
+            midi_in_q[mi_w % MIQ] = 0xFu | st << 8;
+            MIDI_IN_STAMP();
             RING_PUBLISH();
             mi_w++;
         }
@@ -761,8 +771,8 @@ static void midi_in_event(uint32_t pkt)
     }
     if (cin >= 8u && cin <= 0xEu && (st >> 4) == cin && !((pkt >> 16) & 0x80u) &&
         (cin == 0xCu || cin == 0xDu || !(pkt & 0x80000000u))) {
-        if (mi_w - mi_r < MQ) {
-            midi_in_q[mi_w % MQ] = pkt;
+        if (mi_w - mi_r < MIQ) {
+            midi_in_q[mi_w % MIQ] = pkt;
             MIDI_IN_STAMP();
             RING_PUBLISH();
             mi_w++;
@@ -773,17 +783,17 @@ static void midi_in_event(uint32_t pkt)
         usb.rx_bad++;
 }
 
-/* one EP1 OUT packet (<= 16 events) into the MIDI ring, or 0: fewer than 16 + 8 slots free, so the
+/* one EP1 OUT packet (<= 16 events) into the MIDI ring, or 0: fewer than 16 + MIQ_KEEP slots free, so the
  * packet stays (the host is NAKed) and is taken on a later poll: a burst from a DAW never drops a
- * note-off (0.9 dropped what did not fit: hanging notes), and 8 slots stay for the TRS input, which
- * shares the ring and cannot wait. The update loader never drains the ring: no back-pressure there.
+ * note-off (0.9 dropped what did not fit: hanging notes), and MIQ_KEEP slots stay for the TRS input (and the app's
+ * own), which share the ring and cannot wait. The update loader never drains the ring: no back-pressure there.
  * (After Felucca 1.0.) */
-#define EP1_ROOM (16u + 8u)
+#define EP1_ROOM (16u + MIQ_KEEP)
 static int ep1_take(const uint8_t *b, uint32_t n)
 {
     uint32_t i;
 #ifndef FELUCCA_LOADER
-    if (MQ - (mi_w - mi_r) < EP1_ROOM)
+    if (MIQ - (mi_w - mi_r) < EP1_ROOM)
         return 0;
 #endif
     for (i = 0; i + 3u < n; i += 4u)
@@ -1217,7 +1227,8 @@ static void usb_poll(void)                              /* TIMER5 ISR, 2 kHz */
     ir = sie_rd(S_INTRRX1) | sie_rd(S_INTRRX2) << 8;
 #else
     it = sie_rd(S_INTRTX1);                             /* EP0..7 only: skipping INTR*2 saves */
-    ir = sie_rd(S_INTRRX1);                             /* 2 SIE round trips per poll */
+    ir = sie_rd(S_INTRRX1) | usb.ir_kept;              /* 2 SIE round trips per poll (and what usb_rx_poll read) */
+    usb.ir_kept = 0;
 #endif
     if (iu & 0x01u) {                                   /* suspend: the bus went idle */
         usb.suspends++;
@@ -1239,6 +1250,7 @@ static void usb_poll(void)                              /* TIMER5 ISR, 2 kHz */
         usb.e0_tx = 0;
         usb.has_pend_addr = 0;
         usb.rx_pend = 0;
+        ir = 0;                                         /* (nothing the old host sent) */
 #if FELUCCA_CDC
         cdc.dtr = 0;
         cdc.e0_rx = 0;
@@ -1276,6 +1288,25 @@ static void usb_poll(void)                              /* TIMER5 ISR, 2 kHz */
     uac_service();
 #endif
 }
+
+#ifndef FELUCCA_LOADER
+/* TIMER5, 2 kHz, nested in the render (usb_poll is not: it waits for the render's end): only MIDI in from EP1, so a
+ * note arrives (and is stamped, midi_in_event) within half a millisecond of the host's sending it, whatever the audio
+ * interrupt is doing. Reading INTRRX1 clears it: what it said is kept for usb_poll (EP3's flag too). INDEX is
+ * usb_poll's and uac_service's as well: all three run in this one interrupt, one after the other. */
+static void usb_rx_poll(void)
+{
+    uint32_t ir;
+    if (!usb.up || !usb.config)
+        return;
+    ir = sie_rd(S_INTRRX1);
+    usb.ir_kept |= (uint8_t)ir;
+    if (ir & 0x02u)
+        usb.rx_pend = 1;
+    if (usb.rx_pend)
+        ep1_rx();
+}
+#endif
 
 static void usb_start(void)                             /* boot, or main-loop retry while usb.up == 0 */
 {

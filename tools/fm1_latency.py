@@ -31,11 +31,12 @@ calls took the gate. So the latency is to the moment CoreAudio says the sample w
 USB (a half buffer, 256 frames, and the ring) is in it, as an offset CoreAudio's latency figures may not exactly
 remove. Its spread is the point: the onset's place in the recording against the note's send time.
 
-It prints, over all notes: the latency (send to the step, less the 375 samples the trigger takes: to the render taking
-the gate), its mean, std, min, max; where the onsets land within the render's 32-frame calls and 256-frame blocks (an
-event takes effect at the start of a 32-frame call: its frame within a block shows which call took it); and, from a
-FLAT20_DIAG build, the firmware's own timing of the same notes (DIAG: from USB to the render). The sound the FM-1 had
-goes back at the end."""
+It prints, over all notes: the latency (send to the step, less the 375 samples the trigger takes: to the frame the
+render played the gate at), its mean, std, min, max; where the onsets land within the render's 32-frame calls and
+256-frame blocks (since 0.7 an event is played at its own frame, EV_L after it arrived: anywhere in a call); and, from a
+FLAT20_DIAG build, the firmware's own timing of the same notes (DIAG: from the arrival stamp to the frame played, in
+frames: EV_L every time unless late) and, with that, the latency split into the way to the FM-1 (sent to the arrival
+stamp: the Mac's MIDI, USB's 1 ms frames, the FM-1's 2 kHz poll) and EV_L. The sound the FM-1 had goes back at the end."""
 import argparse, contextlib, io, json, os, random, sys, tempfile, threading, time
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
@@ -320,14 +321,25 @@ def main():
               ph.mean(), ph.std(), ph.min(), ph.max()))
     if "call" in res:
         print("... which of a block's 8 calls took it: %s" % " ".join(str(int(n)) for n in np.bincount(res["call"], minlength=8)))
+    evl = None
     if diag[0]:
         d = diag[0]
-        for k in ("usb", "key"):
+        for k, what in (("midi", "MIDI (USB, TRS)"), ("key", "the keys"), ("main", "the main loop's (encoders, presets)")):
             q = d[k]
             if q["n"]:
-                print("firmware (DIAG): %s to the render: n %d  mean %.0f us  min %d  max %d" % (
-                      "USB MIDI" if k == "usb" else "key scan", q["n"], q["mean"], q["min"], q["max"]))
-        print("firmware (DIAG): page %d; flash saves %d, the longest %.1f ms" % (d["page"], d["saves"], d["save_us"] / 1000.0))
+                print("firmware (DIAG): %s, arrival to the frame played: n %d  mean %.3f frames  min %d  max %d%s" % (
+                      what, q["n"], q["mean"], q["min"], q["max"], "  (every one the same)" if q["min"] == q["max"] else ""))
+        if d["midi"]["n"] and d["midi"]["min"] == d["midi"]["max"]:
+            evl = d["midi"]["min"]
+        print("firmware (DIAG): page %d; flash saves %d, the longest %.1f ms; %d halves, the audio interrupt late enough "
+              "for its clock to carry on at %d of them, %d gone by unseen" % (d["page"], d["saves"], d["save_us"] / 1000.0,
+                                                                              d["halves"], d["late"], d["missed"]))
+    if s and evl is not None:
+        # the firmware plays each note EV_L frames after its arrival (DIAG: every one): the rest is the way to it, the
+        # Mac's MIDI and USB (its 1 ms frames) and the FM-1's poll of EP1 (0.5 ms), plus CoreAudio's own offset
+        frame = 1.0 / res["clock"]["rate_hz"] if res["clock"]["by"] == "frame code" else 1.0 / FS
+        part = [None if v is None else v - evl * frame for v in lat]
+        print("sent to the firmware's arrival stamp (latency less EV_L = %d frames, %.3f ms): %s" % (evl, 1e3 * evl * frame, ms(stats(part))))
     if a.json:
         open(a.json, "w").write(json.dumps({"args": vars(a), "sends": sends, "offset_s": off, "stats": s, "diag": diag[0],
                                             "flags": flags, **res}, indent=1) + "\n")

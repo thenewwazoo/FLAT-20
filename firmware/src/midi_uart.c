@@ -1,7 +1,7 @@
 /* SPDX-License-Identifier: GPL-3.0-only
  * Copyright (C) 2026 Leo Kuroshita (@kurogedelic), Hügelton Instruments */
 /* MIDI IN on the TRS jack: PH8 -> input channel 1 -> UART1 RX, 31250 baud,
- * RX DMA into a 128-byte ring, polled from the TIMER5 ISR (no UART IRQ).
+ * RX DMA into a 128-byte ring, polled from the TIMER5 ISR at 2 kHz (no UART IRQ), nested in the render too.
  * Built only with FELUCCA_UART=1. Channel messages, clock and transport (F8 FA FB FC) go into midi_in_q next to
  * USB, as USB-MIDI packets with cable 1 (CIN = status >> 4), so midi_get tells the jack from USB (2, not 1);
  * other realtime, system common and SysEx are dropped.
@@ -39,8 +39,9 @@ static uint32_t um_len(uint32_t s)                 /* data bytes of a channel st
 static void um_byte(uint32_t b)
 {
     if (b >= 0xF8u) {                              /* realtime: the state is kept; clock and transport */
-        if ((b == 0xF8u || b == 0xFAu || b == 0xFBu || b == 0xFCu) && mi_w - mi_r < MQ) {
-            midi_in_q[mi_w % MQ] = 0x1Fu | b << 8; /* (cable 1: from the TRS jack) */
+        if ((b == 0xF8u || b == 0xFAu || b == 0xFBu || b == 0xFCu) && mi_w - mi_r < MIQ) {
+            midi_in_q[mi_w % MIQ] = 0x1Fu | b << 8;   /* (cable 1: from the TRS jack) */
+            MIDI_IN_STAMP();
             RING_PUBLISH();
             mi_w++;
         }
@@ -64,8 +65,9 @@ static void um_byte(uint32_t b)
         uint32_t d1 = um.need == 2u ? um.d0 : b, d2 = um.need == 2u ? b : 0u;
         uint32_t pkt = 0x10u | (um.st >> 4) | (uint32_t)um.st << 8 | d1 << 16 | d2 << 24;   /* (cable 1) */
         um.got = 0;
-        if (mi_w - mi_r < MQ) {
-            midi_in_q[mi_w % MQ] = pkt;
+        if (mi_w - mi_r < MIQ) {
+            midi_in_q[mi_w % MIQ] = pkt;
+            MIDI_IN_STAMP();                       /* (the poll's time: the message ended since the last, 0.5 ms) */
             RING_PUBLISH();
             mi_w++;
             um.msgs++;

@@ -266,7 +266,7 @@ def check(img, syms, dis, rt):
     if cross:
         errors.append(f"direct calls between .ram_code and the rest: {cross[:4]}")
     if RAMCODE:
-        for fn in ("fm1_alnk0_irq", "ms20_render"):
+        for fn in ("fm1_alnk0_irq", "ms20_run"):
             if not rc0 <= sym(fn) < rc1:
                 errors.append(f"{fn} is not in .ram_code (FLAT20_RAMCODE=1)")
     rro = sym("_rro_end") - sym("_rro_start")

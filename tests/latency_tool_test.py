@@ -82,10 +82,14 @@ check("the figures: n, mean, std, min, max", s["n"] == 80 and abs(s["mean"] - np
 
 # DIAG as ms20_link.h encodes it (tests/link_test.py checks the encoder): read back
 u14 = lambda v: [v >> 7, v & 127]
-dg = T.HEAD + [6] + [0, 0, 3] + u14(120) + u14(5120) + [0, 0, 54, 88] + [0, 1, 0] + u14(900) + u14(4100) + [0, 0, 7, 104] + [7, 2, 3, 16, 34]
+u28 = lambda v: [v >> 21 & 127, v >> 14 & 127, v >> 7 & 127, v & 127]
+dg = (T.HEAD + [6] + [0, 0, 3] + u14(514) + u14(514) + u28(1542) + [0, 1, 0] + u14(514) + u14(600) + u28(65878)
+      + [0, 0, 0, 0, 0, 0, 0] + u28(0) + [7, 2, 3, 16, 34] + u28(300000) + u28(17) + [0, 3] + u28(139264 * 256 + 64))
 q = T.parse_diag(dg)
-check("DIAG read: the keys' and USB MIDI's n, min, max, mean; the page, the saves, the longest",
-      q == {"page": 7, "saves": 2, "save_us": 3 << 14 | 16 << 7 | 34, "key": {"n": 3, "min": 120, "max": 5120, "mean": 7000 / 3},
-            "usb": {"n": 128, "min": 900, "max": 4100, "mean": 1000 / 128}}, q)
+check("DIAG read: the keys', MIDI's and the main loop's n, min, max, mean (frames); the page, the saves, the longest; the "
+      "halves, the late entries, the missed halves, the period",
+      q == {"page": 7, "saves": 2, "save_us": 3 << 14 | 16 << 7 | 34, "halves": 300000, "late": 17, "missed": 3, "period": 139264.25,
+            "key": {"n": 3, "min": 514, "max": 514, "mean": 514.0}, "midi": {"n": 128, "min": 514, "max": 600, "mean": 65878 / 128},
+            "main": {"n": 0, "min": 0, "max": 0, "mean": None}}, q)
 print("%d checks, %d failed" % (checks, fails))
 sys.exit(1 if fails else 0)

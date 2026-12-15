@@ -137,7 +137,7 @@ static void app_idle(void);
 #define LCD_IDLE app_idle
 #include "platform.c"
 ...
-static void app_idle(void) { if (idle_ok) midi_in(); }   /* idle_ok: set only around your own drawing */
+static void app_idle(void) { if (idle_ok) fwd_in(); }   /* idle_ok: set only around your own drawing */
 ```
 
 Guard it with a flag of your own: the platform draws too (the update and crash screens), and the function must not
@@ -149,7 +149,10 @@ run inside itself.
 static void app_audio(int32_t *out, uint32_t n)
 ```
 
-- Runs in the audio interrupt, every 5.8 ms, with `n` = 256 frames at **44.1 kHz** (`FS`).
+- Runs in the audio interrupt, every 5.8 ms, a half buffer (`HALF_FRAMES`, 256) at **44.1 kHz** (`FS`), asked for
+  32 frames at a time (`n` = 32: each piece goes to the USB audio as soon as it is there). The half's first call can
+  tell which it is (count the frames); `audio_anchor` is when the DMA freed that half, in TIMER4's ticks, and
+  `FRAME_TICKS` (544) a frame: so an event stamped with `fm1_ticks()` can be placed at its frame (below, MIDI).
 - `out` is `L R L R ...`, **already zero**: add your sound to it. Full scale is **±32767** (Q15); more is clipped.
 - After you: the MASTER knob, the clip, the USB audio stream (the computer records exactly this), the DAC.
   The DAC gets it 6 dB under its full scale, so the FM-1's output stage does not distort.
@@ -162,7 +165,13 @@ Pitch: a 32-bit phase that wraps is an oscillator with no division at run time: 
 ## MIDI
 
 USB-MIDI (class compliant) and, on the FM-1, the **TRS MIDI IN** jack (31250 baud, polled at 2 kHz: sloopDX's parser,
-with Felucca Salt's fix for the ring). Both land in one queue.
+with Felucca Salt's fix for the ring). Both land in one queue, in the timer interrupt at 2 kHz (nested in the audio
+interrupt too: a message is in the queue within half a millisecond of arriving, whatever the render is doing), each
+with its arrival in `fm1_ticks()` (`midi_in_t[]`, next to `midi_in_q[]`: a USB-MIDI packet, cable 0 USB, 1 the TRS
+jack). `APP_TICK()`, if the app defines it, runs in the timer interrupt after each step of the key scan: the app's own
+events go into the same queue there (`midi_in_put`, stamped the same; FLAT-20: the keys, PLAY and REC as cable 2).
+FLAT-20 reads the queue in the audio interrupt and plays every event a constant time after its stamp (RULES.md,
+"Events"); an app may instead read it from the main loop:
 
 | | |
 | --- | --- |
@@ -231,16 +240,19 @@ simply finds its own magic missing and starts fresh. To store elsewhere, change 
 `./build.sh` takes `--release X.Y`. `FLAT20_DEFS="-DFELUCCA_UAC=0" ./build.sh` adds defines for a test build, and
 `FLAT20_CPU` replaces the CPU flags (`-mcpu=r3 -mfprev1 -ffp-contract=off`).
 `FLAT20_RAMCODE=0` keeps the audio interrupt's code in flash (default 1: `FM1_HOT`, hal/fm1_cc.h, puts `fm1_alnk0_irq`,
-`app_audio`, `ms20_render` and their helpers in RAM, `.ram_code`, copied there at boot); the tables they read (`FM1_HOTDATA`) go in RAM too unless `FLAT20_RAMDATA=0`
+`app_audio`, `ms20_run` and their helpers in RAM, `.ram_code`, copied there at boot); the tables they read (`FM1_HOTDATA`) go in RAM too unless `FLAT20_RAMDATA=0`
 (measured on the FM-1: the worst torture patch 98.2 % from flash, 94.9 % code in RAM, 93.3 % with the tables). Code in `.ram_code` calls only `.ram_code` and is entered from flash only
 through a pointer (a direct call does not reach that far): the build checks both.
+`-DHALF_FRAMES=128` halves the half buffer (2.9 ms; the events' latency `EV_L` with it: 258 frames, 5.85 ms; the
+USB audio ring keeps its band). An evaluation, not the default (README, "Timing").
 Two switches for measuring (FLAT20_DEFS; neither for a release):
-`-DFLAT20_DUMMY_ENGINE=N` renders, in place of `ms20_render`, N rotations of a quadrature oscillator a frame (a fixed
+`-DFLAT20_DUMMY_ENGINE=N` renders, in place of `ms20_run`, N rotations of a quadrature oscillator a frame (a fixed
 chain of float work, a quiet 440 Hz tone; the engine stays in the image, where it was): a block of constant work, so what
-its time still varies by is the hardware's (the timer's interrupts, the caches, the USB). `-DFLAT20_DIAG` times events
-from where they arrive to the render: the key scan's change (the timer interrupt) and a USB MIDI note (usb.c) are
-stamped (`fm1_ticks`), the main loop hands the stamp over with the note, and `app_audio` times it when it starts the call
-that reads it; the figures go out in a DIAG SysEx every second ([ms20_link.h](../firmware/src/ms20_link.h)). It also
+its time still varies by is the hardware's (the timer's interrupts, the caches, the USB). `-DFLAT20_DIAG` counts, for
+every event, the frames from its arrival (its stamp) to the frame it was played at (`EV_L`, unless it was late), for
+the keys, MIDI and the main loop's own, and the audio interrupt's clock (its late entries, the halves missed, its
+period measured); the figures go out in a DIAG SysEx every second ([ms20_link.h](../firmware/src/ms20_link.h);
+`tools/fm1_patch.py diag` prints them). It also
 takes CC 3 (the page to show) and CC 9 (save the settings, unchanged, once quiet: a flash erase to measure against), and
 puts a frame count on the USB audio's right channel (frame % 1024 - 512, in place of the sound) so a recording knows
 each sample's frame (tools/fm1_latency.py).

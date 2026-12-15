@@ -94,13 +94,27 @@ static inline __attribute__((always_inline)) void ms20_set_knob(ms20_patch_t *pt
     pt->f[i] = (uint8_t)((uint32_t)v % MS_FINE);
 }
 
-typedef struct {                                    /* what the player does (the main loop writes, the engine reads) */
-    volatile int32_t note;                          /* MIDI note * 256 (with the bend); 48 = the keyboard's lowest C, 1 V */
-    volatile uint32_t gate;                         /* a key is down */
-    volatile int32_t wheel;                         /* -127..127: -5 V .. +5 V */
-    volatile uint32_t button;                       /* the momentary switch (closes to ground) */
+typedef struct {                                    /* what the player does, held (ms20_render: every frame of a call the same) */
+    int32_t note;                                   /* MIDI note * 256; 48 = the keyboard's lowest C, 1 V */
+    uint32_t gate;                                  /* a key is down */
+    int32_t wheel;                                  /* -127..127: -5 V .. +5 V */
+    uint32_t button;                                /* the momentary switch (closes to ground) */
 } ms20_ctl_t;
+/* What the player does, a frame at a time (ms20_run takes one word a frame, so a key, the wheel or the switch moves at
+ * the sample it was played at, whatever the call): the note * 256 (0 .. 32767: MIDI note 127 is 32512), the gate, the
+ * switch, the wheel + 127 (0 .. 254) */
+#define MS_FR_NOTE 0x7FFFu
+#define MS_FR_GATE 0x8000u
+#define MS_FR_BTN (1u << 16)
+#define MS_FR_WSH 17u
+static inline __attribute__((always_inline)) uint32_t ms20_frame(int32_t note, uint32_t gate, int32_t wheel, uint32_t button)
+{
+    note = note < 0 ? 0 : note > (int32_t)MS_FR_NOTE ? (int32_t)MS_FR_NOTE : note;
+    wheel = wheel < -127 ? -127 : wheel > 127 ? 127 : wheel;
+    return (uint32_t)note | (gate ? MS_FR_GATE : 0u) | (button ? MS_FR_BTN : 0u) | (uint32_t)(wheel + 127) << MS_FR_WSH;
+}
 
+#define MS_GLIDE_L2 (-0.00163218621f)              /* log2 (1 - 32 / 900) / 32: the knobs' glide a frame (ms20_run) */
 typedef struct { float s1, s2, x, va, vb, e; } ms20_k35_t;   /* (ms20_k35; e: exp x, 1 at rest) */
 typedef struct { float lg, lr, lql, lqs, le, lie, lig, lir, hr, hk, fk, fir1, fr2, fql, fqs; } ms20_espf_t;   /* ms20_esp_filters */
 typedef struct { float r, lr, tr; } ms_dr_t;      /* a diode's series resistance for ms_d1555t: r; ln rho; ln rho + rho */
@@ -125,27 +139,29 @@ typedef struct {
     uint8_t nnet, n1, nout[MS_NCABLE * 2 + 1], out[MS_NCABLE * 2 + 1][MS_NCABLE * 2];
     float c[MS_NCABLE * 2 + 1], w[MS_NCABLE * 2 + 1][MS_NCABLE * 2];
 } ms20_nets_t;
-/* The three diode outputs (D11 KBD TRIG OUT, D14 MG OUT's rectangle, D1 ESP TRIG OUT; bits 1, 2, 4 of a state): a
- * diode turning changes its output's resistance, so the shares of the set it is in and of no other. ms20_nets_mk works
- * those sets out for every state of the diodes whose jacks are patched (mask; 2^3 at most) when the patch changes, and
- * a diode turning selects its state's (ms20_nets_sel), however often it turns. What the sets were made from (the
- * cables, the knobs and contacts that set a jack's resistance) is kept, to see whether they are still the patch's.
+/* The three diode outputs (D11 KBD TRIG OUT, D14 MG OUT's rectangle, D1 ESP TRIG OUT; bits 1, 2, 4 of a state) and
+ * the momentary switch (SW1 at its jack, a contact to ground: bit 8): a diode turning, or the switch, changes a jack's
+ * resistance, so the shares of the set it is in and of no other. ms20_nets_mk works those sets out for every state of
+ * the diodes and the switch whose jacks are patched (mask; 2^4 at most) when the patch changes, and a diode turning or
+ * the switch pressed selects its state's (ms20_nets_sel), however often, at the sample it happens. What the sets were
+ * made from (the cables, the knobs and contacts that set a jack's resistance) is kept, to see whether they are still
+ * the patch's.
  * jnet, g, cr: each jack's set (255: none), its conductance (an output with its diode off; gd: on) and each set's
- * constant part before it is divided through, for the diodes' sets (row) to be summed again in the same order.
+ * constant part before it is divided through, for the switched sets (row) to be summed again in the same order.
  * dvo, dj0, dsv: each diode's last solve (ms20_dout): its op-amp's volts and its set's volts without it (bit for bit),
  * and the jack's volts they gave; dok: which are good (none once the sets change); dr: each patched diode's resistance as
  * its solve sees it in each state, dr0 an empty jack's (ms20_dsolve, ms_d1555_r) */
 typedef struct {
-    uint8_t ok, btn, mask, cur, nrow, dok;
+    uint8_t ok, mask, cur, nrow, dok;
     uint8_t cable[MS_NCABLE][2], kp[6], kf[6];
     uint32_t wheel;
-    uint8_t dnet[3], dq[3], drow[3], row[3];
+    uint8_t dnet[3], dq[3], drow[3], row[4];
     uint8_t jnet[MS_NJACK];
     float g[MS_NJACK], gd[3], cr[MS_NCABLE * 2 + 1];
-    float c[8][3], w[8][3][MS_NCABLE * 2], dw[8][3];
+    float c[16][4], w[16][4][MS_NCABLE * 2], dw[16][3];
     uint32_t dvo[3], dj0[3];
     float dsv[3];
-    ms_dr_t dr[8][3], dr0[3];
+    ms_dr_t dr[16][3], dr0[3];
 } ms20_nsw_t;
 
 #define MS_SCOPE_N 1024u
@@ -178,6 +194,8 @@ typedef struct {
                                                        not worked out again */
     ms_dr_t d22_r;
     float sm[MS_NPARAM];                            /* the knobs, smoothed (0..1) */
+    float kcor[MS_NPARAM];                          /* what a knob moved inside the next call takes off its glide's end (ms20_knob_at) */
+    float ga[33];                                   /* the glide's a^m, m frames (ms20_glide) */
     float esp_v1, esp_c, esp_e[2], esp_fv[2], esp_t, esp_b;  /* esp_e: C1's volts and current (ms20_esp_env); esp_fv: the F-V low-pass's capacitors (ms20_esp_fv);  esp_v1: the first amplifier's output; esp_t: the F-V pulse (samples left); esp_b: last sample's band-passed signal */
     float esp_lc[4], esp_hc[4], esp_ic1;            /* LOW CUT's capacitors, volts and current each; HIGH CUT's one-poles (ms20_esp_lc, _hc); IC1b's output (TRIG) */
     float blk_k[4], blk_v[2];                       /* the block's knobs some constants were last worked out for (MG FREQUENCY and
@@ -935,6 +953,11 @@ static inline FM1_HOT float eg2_step(float *e2, uint8_t *st, uint32_t l, uint32_
     return vw;
 }
 
+/* The keyboard: a ladder of 1 % resistors, a semitone a step, so its voltage is proportional to the frequency. 1 V at
+ * the lowest C (C3 at 8'), 8 V at the highest (the specifications; the adjustment procedure halves it an octave down).
+ * MIDI note 48 is that lowest C: 2^((note - 48) / 12) V, by whole notes (ms_kb_hi) times by 256ths of one (ms_kb_lo),
+ * worked out by ms_exp2 once (ms20_init): a whole note's is ms_exp2's own, bit for bit; a frame's costs two loads */
+static float ms_kb_hi[128], ms_kb_lo[256];
 static FM1_HOT void ms20_init(ms20_t *s)
 {
     uint32_t i;
@@ -954,6 +977,9 @@ static FM1_HOT void ms20_init(ms20_t *s)
     s->hp_f = s->lp_f = s->vca_vx = s->mvca_c = s->d22_a = s->d22_rg = -1e30f;   /* (none yet) */
     for (i = 0; i < 4u; i++) s->blk_k[i] = -1e30f;
     s->esp_ic1 = KT_VSAT;                           /* the ESP at rest: IC1b high (TRIG OUT +5 V) */
+    for (i = 0; i <= 32u; i++) s->ga[i] = ms_exp2((float)i * MS_GLIDE_L2);   /* (ms20_glide) */
+    for (i = 0; i < 128u; i++) ms_kb_hi[i] = ms_exp2(((float)(i * 256u) * (1.f / 256.f) - 48.f) * (1.f / 12.f));
+    for (i = 0; i < 256u; i++) ms_kb_lo[i] = ms_exp2((float)i * (1.f / 256.f) * (1.f / 12.f));
 }
 
 /* ---- The modulation generator (KLM-127, page 3).
@@ -1437,8 +1463,8 @@ static FM1_HOT void ms20_nets(ms20_nets_t *nt, ms20_nsw_t *sw, const ms20_patch_
         for (i = 1; i < MS_NDST; i++) if (nt->plug[i]) nt->net[i] = nid[nt->net[i]];
     }
 }
-/* set k with the diodes in state d (bits 1 D11, 2 D14, 4 D1): its constant part *c and its w[], summed as ms20_nets
- * sums them (the jacks in order: the same numbers, the same result) */
+/* set k with the diodes in state d (bits 1 D11, 2 D14, 4 D1) and the switch closed or not (btn): its constant part *c
+ * and its w[], summed as ms20_nets sums them (the jacks in order: the same numbers, the same result) */
 static FM1_HOT void ms20_nets_row(const ms20_nets_t *nt, const ms20_nsw_t *sw, uint32_t k, uint32_t btn, uint32_t d, float *c, float *w)
 {
     uint32_t i, n, q = 1;
@@ -1456,17 +1482,18 @@ static FM1_HOT void ms20_nets_row(const ms20_nets_t *nt, const ms20_nsw_t *sw, u
     w[0] = gs;
     for (q = 1; q <= nt->nout[k]; q++) w[q] *= inv;
 }
-/* the diodes' state d into the sets the render uses: their sets' rows for it (a copy, whatever the patch), and their
- * solves (ms20_dout) no longer good: the set's shares are another's */
+/* the diodes' and the switch's state d into the sets the render uses: their sets' rows for it (a copy, whatever the
+ * patch), and the diodes' solves (ms20_dout) no longer good: the set's shares are another's */
 static FM1_HOT void ms20_nets_sel(ms20_t *s, uint32_t d)
 {
     ms20_nets_t *nt = &s->nets;
     ms20_nsw_t *sw = &s->nsw;
     uint32_t j, q;
-    d &= sw->mask;                                  /* (a diode whose jack is empty is in no set: its state is no matter) */
+    d &= sw->mask;                                  /* (a diode or the switch whose jack is empty is in no set: its state is
+                                                       no matter) */
     if (d == sw->cur) return;
     sw->cur = (uint8_t)d;
-    sw->dok &= (uint8_t)~sw->mask;
+    sw->dok &= (uint8_t)~(sw->mask & 7u);
     for (j = 0; j < sw->nrow; j++) {
         uint32_t m = sw->row[j];
         nt->c[m] = sw->c[d][j];
@@ -1474,9 +1501,10 @@ static FM1_HOT void ms20_nets_sel(ms20_t *s, uint32_t d)
     }
 }
 /* the sets for the patch: made again when what they depend on is not what they were made from (a cable; a knob that
- * sets a jack's resistance, ms20_rout and ms20_rterm; the momentary switch or the wheel, in a set), each patched diode
- * output's sets with them, for every state; then the diodes' state d. Returns whether they were made again */
-static FM1_HOT uint32_t ms20_nets_mk(ms20_t *s, const ms20_patch_t *pt, uint32_t btn, float wheel_v, uint32_t d)
+ * sets a jack's resistance, ms20_rout and ms20_rterm; the wheel, in a set), each patched diode output's and the
+ * switch's sets with them, for every state; then the state d (bit 8: the switch closed). Returns whether they were made
+ * again */
+static FM1_HOT uint32_t ms20_nets_mk(ms20_t *s, const ms20_patch_t *pt, float wheel_v, uint32_t d)
 {
     static FM1_HOTDATA const uint8_t K[6] = {P_ESP_CV, P_VOLUME, P_ESP_LEVEL, P_FM_EG, P_HP_EG, P_LP_EG};
     ms20_nets_t *nt = &s->nets;
@@ -1486,13 +1514,11 @@ static FM1_HOT uint32_t ms20_nets_mk(ms20_t *s, const ms20_patch_t *pt, uint32_t
     wb.f = wheel_v;
     for (i = 0; i < MS_NCABLE && same; i++) same = sw->cable[i][0] == pt->cable[i][0] && sw->cable[i][1] == pt->cable[i][1];
     for (i = 0; i < 6u && same; i++) same = sw->kp[i] == pt->p[K[i]] && sw->kf[i] == pt->f[K[i]];
-    if (same && sw->jnet[SRC_BUTTON] != 255u) same = sw->btn == (btn != 0u);
     if (same && sw->jnet[SRC_WHEEL] != 255u) same = sw->wheel == wb.u;
     if (!same) {
-        ms20_nets(nt, sw, pt, btn, wheel_v);
+        ms20_nets(nt, sw, pt, 0u, wheel_v);        /* (the switch open: its state is a row, as a diode's) */
         for (i = 0; i < MS_NCABLE; i++) { sw->cable[i][0] = pt->cable[i][0]; sw->cable[i][1] = pt->cable[i][1]; }
         for (i = 0; i < 6u; i++) { sw->kp[i] = pt->p[K[i]]; sw->kf[i] = pt->f[K[i]]; }
-        sw->btn = (uint8_t)(btn != 0u);
         sw->wheel = wb.u;
         sw->mask = sw->nrow = 0;
         for (i = 0; i < 3u; i++) {                  /* the patched diode outputs, their sets, where they are in them */
@@ -1507,9 +1533,15 @@ static FM1_HOT uint32_t ms20_nets_mk(ms20_t *s, const ms20_patch_t *pt, uint32_t
             for (q = 1; nt->out[m][q] != MS_DSRC[i]; q++) ;
             sw->dq[i] = (uint8_t)q;
         }
-        for (i = 0; i < 8u; i++) {                  /* each state of them: their sets' rows, each one's share */
+        if (sw->jnet[SRC_BUTTON] != 255u) {         /* the switch's set: a row of its own, or a diode's */
+            uint32_t m = sw->jnet[SRC_BUTTON];
+            sw->mask |= 8u;
+            for (j = 0; j < sw->nrow && sw->row[j] != m; j++) ;
+            if (j == sw->nrow) sw->row[sw->nrow++] = (uint8_t)m;
+        }
+        for (i = 0; i < 16u; i++) {                 /* each state of them: their sets' rows, each one's share */
             if (i & ~(uint32_t)sw->mask) continue;
-            for (j = 0; j < sw->nrow; j++) ms20_nets_row(nt, sw, sw->row[j], btn, i, &sw->c[i][j], sw->w[i][j]);
+            for (j = 0; j < sw->nrow; j++) ms20_nets_row(nt, sw, sw->row[j], i >> 3 & 1u, i, &sw->c[i][j], sw->w[i][j]);
             for (j = 0; j < 3u; j++)
                 if (sw->mask >> j & 1u) {
                     sw->dw[i][j] = sw->w[i][sw->drow[j]][sw->dq[j]];
@@ -1517,7 +1549,8 @@ static FM1_HOT uint32_t ms20_nets_mk(ms20_t *s, const ms20_patch_t *pt, uint32_t
                 }
         }
         sw->ok = 1;
-        sw->cur = 255;                              /* (nt has every diode off: ms20_nets_sel puts the state's rows in) */
+        sw->cur = 255;                              /* (nt has every diode off and the switch open: ms20_nets_sel puts the
+                                                       state's rows in) */
         sw->dok = 0;
     }
     ms20_nets_sel(s, d);
@@ -1747,36 +1780,53 @@ static FM1_HOT void ms20_bk(ms20_t *s, const ms20_patch_t *pt, uint32_t w1, uint
 }
 #undef MS_KM
 
-/* n mono samples at 44.1 kHz into out: what reaches the mixer, LINE OUT (SIGNAL OUT unless a plug is in it), / MS_VFS */
-static FM1_HOT void ms20_render(ms20_t *s, const ms20_patch_t *pt, const ms20_ctl_t *ctl, float *out, uint32_t n)
+/* The knobs glide to their places (a detent would be a step otherwise): each frame a knob's smoothed value
+ * keeps a^(1/32) of its way to where the patch has it (MS_GLIDE_L2: a = 1 - 32 / 900, so a call of 32 frames goes 32 / 900
+ * of the way, as the glide has always gone a call; 20 ms to 1 / e). The render works out
+ * a call's n frames at its start, in one: x + (want - x) (1 - a^n), the same as n frames one by one with
+ * the knob where the patch has it all the call. A knob moved inside a call, at frame f (ms20_knob_at), from w0 to w1:
+ * the frames before f went to w0, so the call ends (w1 - w0) (a^(n - f) - a^n) short of the one-by-one figure for w1 */
+static inline FM1_HOT __attribute__((always_inline)) float ms20_glide(const ms20_t *s, uint32_t m)   /* a^m */
+{
+    return m <= 32u ? s->ga[m] : ms_exp2((float)m * MS_GLIDE_L2);   /* (a call of up to 32: the table, ms20_init) */
+}
+static inline FM1_HOT __attribute__((always_inline)) void ms20_knob_at(ms20_t *s, uint32_t i, uint32_t raw0, uint32_t raw1,
+                                                                       uint32_t f, uint32_t n)
+{
+    float d = ((float)raw1 - (float)raw0) * (1.f / (float)MS_KNOB_MAX);
+    s->kcor[i] -= d * (ms20_glide(s, n - f) - ms20_glide(s, n));
+}
+
+/* n mono samples at 44.1 kHz into out: what reaches the mixer, LINE OUT (SIGNAL OUT unless a plug is in it), / MS_VFS.
+ * fr: the player, a word a frame (ms20_frame) */
+static FM1_HOT void ms20_run(ms20_t *s, const ms20_patch_t *pt, const uint32_t *fr, float *out, uint32_t n)
 {
     /* the half-band decimator: 23 taps (Kaiser 7), -0.3 dB at 16 kHz, -50 dB from 30 kHz (what folds below 14 kHz) */
     static FM1_HOTDATA const float HB[6] = {0.3098484f, -0.0830214f, 0.0314702f, -0.0105175f, 0.0024218f, -0.0001716f};
     ms20_nets_t *const nets = &s->nets;
     float *sm = s->sm;
-    float kbd, porta, r_e1a, r_e1r, r_e2a, r_e2d, r_e2r, e1_ga, e1_rp, e2_go, e2_gc, sus, k_freq, k_mvca, k_vcf, mg_su, mg_sd, be_hp, be_lp, vol, vol_k;
+    float kbd = 1.f, kg, porta, r_e1a, r_e1r, r_e2a, r_e2d, r_e2r, e1_ga, e1_rp, e2_go, e2_gc, sus, k_freq, k_mvca, k_vcf, mg_su, mg_sd, be_hp, be_lp, vol, vol_k;
     float c1, c2, e2f, hp_base, lp_base, a_fm_mg, a_fm_eg, a_hp_mg, a_hp_eg, a_lp_mg, a_lp_eg, lv1, lv2, sc = 0.f, sc2 = 0.f, voff1, voff2;
     const ms20_espf_t *const espf = &s->espf;
     eg_dlin_t e1_dl, e2_dl;
     ms_dr_t esp_d4;
     float e2_kw, egw;
-    float vo1s = 0.f, esp_g, esp_k17, esp_vw, esp_kw, esp_adj, wheel_v = (float)ctl->wheel * (5.f / 127.f);
-    uint32_t i, w1 = pt->p[P_V1WAVE] >> 5, w2 = pt->p[P_V2WAVE] >> 5, pw, esp_on, kgate = ctl->gate, btn = ctl->button;
+    float vo1s = 0.f, esp_g, esp_k17, esp_vw, esp_kw, esp_adj, wheel_v = (float)((int32_t)(fr[0] >> MS_FR_WSH & 255u) - 127) * (5.f / 127.f);
+    uint32_t i, w1 = pt->p[P_V1WAVE] >> 5, w2 = pt->p[P_V2WAVE] >> 5, pw, esp_on, kgate, bsw = fr[0] & MS_FR_BTN ? 8u : 0u;
     uint32_t ph1 = s->ph1, ph2 = s->ph2, d11 = s->kt18 > 0.f, d14 = !s->mg_up, d1 = s->esp_ic1 > 0.f, dpm, d1s = 0, wlo, chg, egs, egp, shs;
     uint32_t sca, scb, sct, scd, scn, scw, scwn, scz, v2q, v2i1 = 0, v2i2 = 0, km[2] = {0u, 0u}, kmv[2] = {0u, 0u}, kall;
     uint8_t eg1k, eg2l, eg2g;
     /* C17's step a sample (see KT_VSAT): it sees R85 to IC13 and R84 + R83 to IC18, so e^(-1 / (fs C17 (R85 || 11 M))) */
     const float kt_e = ms_exp2(-1.442695f / (MS_FS * KT_C17 * (KT_R85 * (KT_R84 + KT_R83) / (KT_R85 + KT_R84 + KT_R83))));
-    const float kt13t = (kgate ? KT_LADDER : 0.f) > KT_VREF ? -KT_VSAT : KT_VSAT;   /* where the keys take IC13 */
-    if (s->kt_sg != (kgate != 0u)) s->kt_still = 0;   /* (the keys have moved: the trigger with them) */
+    float kt13t = KT_VSAT;                          /* where the keys take IC13 (each frame's, below) */
 
-    chg = ms20_nets_mk(s, pt, btn, wheel_v, d11 | d14 << 1 | d1 << 2);   /* (the sets: made again only if the patch has changed) */
-    dpm = s->nsw.mask;                              /* (the patched diode outputs) */
+    chg = ms20_nets_mk(s, pt, wheel_v, d11 | d14 << 1 | d1 << 2 | bsw);   /* (the sets: made again only if the patch has
+                                                       changed; the wheel's jack at its place at the call's first frame) */
+    dpm = s->nsw.mask & 7u;                         /* (the patched diode outputs) */
     wlo = nets->onet[SRC_SIGNAL] != 255u && nets->plug[DST_LINE_OUT] && nets->net[DST_LINE_OUT] == nets->onet[SRC_SIGNAL]
        && nets->onet[SRC_PHONES] != nets->onet[SRC_SIGNAL];   /* (LINE OUT on the wiper's set: its sum, unless PHONES moves it) */
-    kbd = (float)n * (1.f / 900.f);                 /* the knobs glide to their places in some 20 ms (a detent is a step otherwise) */
-    if (kbd > 1.f)
-        kbd = 1.f;
+    kg = n == 32u ? 32.f * (1.f / 900.f) : 1.f - ms20_glide(s, n);   /* the knobs' glide over the call (MS_GLIDE_L2; 32 frames:
+                                                       32 / 900 exactly, as before the glide went by the frame) */
     kall = !s->ok || !s->bk_ok || s->kn != n;      /* (a knob that stood still last time, where it was in the patch, stands
                                                        still again with the same step: not worked out) */
     s->kn = (uint16_t)n;
@@ -1784,10 +1834,11 @@ static FM1_HOT void ms20_render(ms20_t *s, const ms20_patch_t *pt, const ms20_ct
         union { float f; uint32_t u; } a, b;
         uint32_t raw = ms20_knob(pt, i), bit = 1u << (i & 31u);
         float want;
-        if (!kall && raw == s->kraw[i] && !(s->kmv[i >> 5] & bit)) continue;
+        if (!kall && raw == s->kraw[i] && !(s->kmv[i >> 5] & bit) && s->kcor[i] == 0.f) continue;
         want = (float)raw * (1.f / (float)MS_KNOB_MAX);   /* (f 0: exactly p / 127, as ever) */
         a.f = sm[i];
-        b.f = s->ok ? sm[i] + (want - sm[i]) * kbd : want;
+        b.f = s->ok ? sm[i] + (want - sm[i]) * kg + s->kcor[i] : want;
+        s->kcor[i] = 0.f;
         if (a.u != b.u) kmv[i >> 5] |= bit;         /* (a knob moving: the block's constants with it, ms20_bk) */
         if (a.u != b.u || raw != s->kraw[i]) km[i >> 5] |= bit;
         sm[i] = b.f;
@@ -1796,10 +1847,6 @@ static FM1_HOT void ms20_render(ms20_t *s, const ms20_patch_t *pt, const ms20_ct
     s->kmv[0] = kmv[0];
     s->kmv[1] = kmv[1];
 
-    /* The keyboard: a ladder of 1 % resistors, a semitone a step, so its voltage is proportional to the frequency.
-     * 1 V at the lowest C (C3 at 8'), 8 V at the highest (the specifications; the adjustment procedure halves it an
-     * octave down). MIDI note 48 is that lowest C. */
-    kbd = ms_exp2(((float)ctl->note * (1.f / 256.f) - 48.f) * (1.f / 12.f));
     s->ok = 1;
     if (chg || km[0] || km[1] || kall) ms20_bk(s, pt, w1, w2, km, chg, kall);   /* (the knobs or the sets have moved) */
     {
@@ -1883,6 +1930,20 @@ static FM1_HOT void ms20_render(ms20_t *s, const ms20_patch_t *pt, const ms20_ct
         float v_tb, v_freq, cv, cv2, fm, o1, o2, sq1, x, y, g, e1v, vw, white, pink, f, u, vx, v, wv;
         uint32_t inc1, inc2, g1, g2;
 
+        /* the player at this frame (both its samples): the keys, the wheel, the switch */
+        if (!(i & 1u)) {
+            uint32_t w = fr[i >> 1], b = w & MS_FR_BTN ? 8u : 0u;
+            kgate = (w & MS_FR_GATE) != 0u;
+            kt13t = (kgate ? KT_LADDER : 0.f) > KT_VREF ? -KT_VSAT : KT_VSAT;
+            if (s->kt_sg != kgate) s->kt_still = 0;   /* (the keys have moved: the trigger with them) */
+            kbd = ms_kb_hi[(w & MS_FR_NOTE) >> 8] * ms_kb_lo[w & 255u];   /* the keyboard's volts (ms_kb_hi) */
+            wheel_v = (float)((int32_t)(w >> MS_FR_WSH & 255u) - 127) * (5.f / 127.f);
+            if (b != bsw) {                         /* the switch, closed or opened: its set's row (if it is patched) */
+                bsw = b;
+                ms20_nets_sel(s, d11 | d14 << 1 | d1 << 2 | bsw);
+            }
+        }
+
         /* the modulation generator */
         if (s->mg_up) {
             s->mg += mg_su;
@@ -1893,7 +1954,7 @@ static FM1_HOT void ms20_render(ms20_t *s, const ms20_patch_t *pt, const ms20_ct
         }
         if ((s->mg_up == 0u) != d14) {             /* IC15a turns: D14 with it, J7's resistance, the set it is in */
             d14 = !d14;
-            ms20_nets_sel(s, d11 | d14 << 1 | d1 << 2);
+            ms20_nets_sel(s, d11 | d14 << 1 | d1 << 2 | bsw);
         }
 
         /* The noise generator (ms20_noise: TR3's junction through TR2 and IC4, 5 V p-p at W.NOISE). "Pink" is IC4's
@@ -1918,7 +1979,7 @@ static FM1_HOT void ms20_render(ms20_t *s, const ms20_patch_t *pt, const ms20_ct
                 s->kt18 = v18 + ms_clamp(t - v18, -KT_SLEW, KT_SLEW);
                 if ((s->kt18 > 0.f) != d11) {
                     d11 = !d11;
-                    ms20_nets_sel(s, d11 | d14 << 1 | d1 << 2);
+                    ms20_nets_sel(s, d11 | d14 << 1 | d1 << 2 | bsw);
                 }
             } else {
                 b17.f = s->kt17;
@@ -1938,7 +1999,7 @@ static FM1_HOT void ms20_render(ms20_t *s, const ms20_patch_t *pt, const ms20_ct
             s->kt18 = v18 + ms_clamp(t - v18, -KT_SLEW, KT_SLEW);
             if ((s->kt18 > 0.f) != d11) {           /* D11 turns: TRIG OUT's resistance changes, so does the set it is in */
                 d11 = !d11;
-                ms20_nets_sel(s, d11 | d14 << 1 | d1 << 2);
+                ms20_nets_sel(s, d11 | d14 << 1 | d1 << 2 | bsw);
             }
             b13.f = s->kt13;
             b17.f = s->kt17;
@@ -2128,7 +2189,7 @@ static FM1_HOT void ms20_render(ms20_t *s, const ms20_patch_t *pt, const ms20_ct
                 s->esp_gate = s->esp_ic1 < 0.f;     /* (its lamp: lit while pin 7 is low) */
                 if ((s->esp_ic1 > 0.f) != d1) {     /* D1 turns: TRIG OUT's resistance changes, so does the set it is in */
                     d1 = !d1;
-                    ms20_nets_sel(s, d11 | d14 << 1 | d1 << 2);
+                    ms20_nets_sel(s, d11 | d14 << 1 | d1 << 2 | bsw);
                 }
             }
             s->esp_pk = r > ESP_PEAK;               /* PEAK: TR5 (see ESP_R9) */
@@ -2368,5 +2429,20 @@ static FM1_HOT void ms20_render(ms20_t *s, const ms20_patch_t *pt, const ms20_ct
     s->scope_n = (uint16_t)scn;
     s->scope_w = scw;
     s->scope_wn = scwn;
+}
+
+/* ms20_run with the player held as ctl has it, every frame alike (the tests, tools/render.c: a key, the wheel and the
+ * switch move only between calls) */
+static inline void ms20_render(ms20_t *s, const ms20_patch_t *pt, const ms20_ctl_t *ctl, float *out, uint32_t n)
+{
+    uint32_t fr[256], i, k, w = ms20_frame(ctl->note, ctl->gate, ctl->wheel, ctl->button);
+    fr[0] = w;
+    do {
+        k = n > 256u ? 256u : n;
+        for (i = 0; i < k; i++) fr[i] = w;
+        ms20_run(s, pt, fr, out, k);
+        out += k;
+        n -= k;
+    } while (n);
 }
 #endif

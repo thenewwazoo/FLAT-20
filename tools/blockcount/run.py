@@ -75,6 +75,7 @@ def build(force=False):
     srcs = [os.path.join(HERE, f) for f in ("engine.c", "driver.c", "instrument.py", "run.py")]
     srcs += [p for d in ("firmware/src", "firmware/hal", "firmware/gen") for p in glob.glob(os.path.join(ROOT, d, "*"))
              if os.path.isfile(p)]
+    srcs.append(os.path.join(ROOT, "tests", "host.c"))   # (platform.c includes it on the host: it is built in too)
     stamp = os.path.join(BUILD, "stamp")
     key = " ".join(CFLAGS) + " | " + CC
     bins = [os.path.join(BUILD, b) for b in ("bc_count", "bc_plain")]
@@ -481,7 +482,7 @@ def selftest():
     dis = run(["otool", "-tv", os.path.join(BUILD, "engine_plain.o")]).stdout.split("\n")
     per, cur = {}, None
     for l in dis:
-        m = re.match(r"^(_\w+):$", l)
+        m = re.match(r"^(_[\w.$]+):$", l)          # (clang's split-off parts: _f.cold.1)
         if m: cur = m.group(1); per[cur] = 0; continue
         if cur and re.match(r"^[0-9a-f]{8,}\s", l): per[cur] += 1
     nb = {}
