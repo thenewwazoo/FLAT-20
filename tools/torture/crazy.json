@@ -1,0 +1,72 @@
+{
+ "name": "CRAZY",
+ "knobs": {
+  "vco 1 wave form": "TRI",
+  "vco 2 wave form": "RING",
+  "vco 1 scale": "16'",
+  "vco 2 scale": "4'",
+  "vco 1 level": "6.9",
+  "vco 2 level": "0.8",
+  "vco 1 pw": "2.6",
+  "esp signal level": "5.0",
+  "esp threshold": "3.3",
+  "esp low cut freq": "9.3",
+  "esp high cut freq": "5.5",
+  "eg 1 delay": "0.3",
+  "eg 2 hold": "0.2",
+  "hp filter peak": "9.4",
+  "lp filter peak": "10.0",
+  "hp filter cutoff": "7.7",
+  "lp filter cutoff": "7.7",
+  "frequency modulation mg": "4.1",
+  "frequency modulation eg1": "2.6",
+  "hp filter mg": "5.4",
+  "hp filter eg2": "5.5",
+  "lp filter mg": "4.4",
+  "lp filter eg2": "5.1",
+  "mg frequency": "3.8",
+  "mg wave form": "1.9",
+  "eg 1 attack": "2.6",
+  "eg 1 release": "1.3",
+  "eg 2 attack": "2.4",
+  "eg 2 decay": "2.4",
+  "eg 2 sustain": "0.6",
+  "eg 2 release": "1.2",
+  "portamento": "0.7",
+  "f-v cv adjust": "-1.7"
+ },
+ "cables": [
+  [
+   "KBD CV OUT",
+   "SIGNAL IN"
+  ],
+  [
+   "MG OUT SQUARE",
+   "INITIAL GAIN"
+  ],
+  [
+   "VCA OUT",
+   "VCA IN"
+  ],
+  [
+   "MG OUT TRIANGLE",
+   "KBD TRIG OUT"
+  ],
+  [
+   "EG 2 REV OUT",
+   "S&H IN"
+  ],
+  [
+   "F-V CV OUT",
+   "VCO 2 CV IN"
+  ],
+  [
+   "PINK",
+   "ESP TRIG OUT"
+  ],
+  [
+   "SIGNAL OUT",
+   "PHONES"
+  ]
+ ]
+}

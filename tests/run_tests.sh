@@ -33,6 +33,11 @@ fi
 if [ "$(uname -s)" = Darwin ] && [ "$(uname -m)" = arm64 ]; then   # (the counter instruments arm64 assembly)
     run "tools/blockcount: the per-block instruction counter (known counts; counted and plain sound the same)" \
         sh -c "${PYTHON:-python3} tools/blockcount/run.py --selftest && ${PYTHON:-python3} tools/blockcount/run.py --scenario idle/INIT --scenario held/DFAM_KICK --scenario 'esp clip/ESP_CLIP' >/dev/null"
+    # (the limit: the FM-1's costliest block is 21.3 + 81.1 % of the budget a million instructions here, within -11 .. +7
+    # points: tools/blockcount/README.md. 1.25 M is 123 % (130 % at the worst residual): the costliest block now, CRAZY
+    # retriggered (1.22 M; 122.1 % on the FM-1), kept from growing. 100 % would be 0.97 M; WORST and CRAZY are over it)
+    run "tools/blockcount: every scenario's costliest block under 1.25 M instructions (the FM-1 at 123 % of its budget)" \
+        sh -c "${PYTHON:-python3} tools/blockcount/run.py --limit 1250000 >/dev/null"
 fi
 ${CC:-cc} -O2 -Wall -Ifirmware/src -o "$OUT/render" tests/render.c
 run "FM-1 app on the host: the default script plays, screens and sound" sh tests/run_host.sh

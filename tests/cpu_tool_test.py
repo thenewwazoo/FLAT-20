@@ -141,7 +141,9 @@ rows = [{"pass": 1, "patch": "A", "column": "no key", "report": dict(rep)}, {"pa
         {"pass": 1, "patch": "B", "column": "key held", "report": dict(rep, max=5800)}]
 sm = C.summary(rows, ["no key", "key held"]).splitlines()
 check("--long's summary: each scenario's shortest and longest over every pass, then the worst", sm[1].split()[1:] == ["56.9", "%", "..", "60.3", "%"]
-      and "longest 100.0 % (B, key held)" in sm[-1] and "1560 blocks" in sm[-1], sm)
+      and "longest 100.0 % (B, key held)" in sm[-2] and "1560 blocks" in sm[-2], sm)
+check("... and the whole audio interrupt's longest pass over the run (the deadline)",
+      sm[-1] == "the whole audio interrupt's longest pass: 3590 us, 61.9 % of the budget (A, no key)", sm[-1])
 
 # 2. INIT under every patch is the firmware's INIT (preset 1), VOLUME aside
 S, _ = run(["300 midi 0xC0 0 0", "1200 end"])

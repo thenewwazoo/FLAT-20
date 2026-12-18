@@ -16,12 +16,14 @@ counter in every basic block of the code it runs. tools/blockcount/README.md say
   --no-check                     skip the plain (uncounted) build's run: by default each scenario also runs without
                                  the counter, and its sound must be the counted run's, bit for bit
   --top N                        lines in a breakdown (default 25)
+  --limit N                      fail (exit 1) if any scenario's costliest block takes more than N instructions
+                                 (tests/run_tests.sh: the budget's limit, from the device calibration in README.md)
 
 Out: build/blockcount/out/NAME.counts (block, instructions; blocks numbered from the end of the warm-up, which is
 -N .. -1, marked w), .dump (the per-basic-block runs of the lowest and highest block), build/blockcount/summary.txt
-(the table, printed too). The device estimate is the previous
-agents' calibration, 110.3 % of the 5800 us budget per million host instructions a block (fit within +-2.7 % on the
-no-key and key-held cases of the torture patches): an ESTIMATE, not a measurement."""
+(the table, printed too). The device estimate: the FM-1's costliest block, % of the 5800 us budget, 21.3 + 81.1 per
+million host instructions of the costliest block here (a line through 32 measured pairs, within -11 .. +7 points of
+it: README.md): an ESTIMATE, not a measurement."""
 import argparse, concurrent.futures as cf, configparser, glob, json, math, os, re, shlex, subprocess, sys
 
 HERE = os.path.dirname(os.path.abspath(__file__))
@@ -35,7 +37,10 @@ OUT = os.path.join(BUILD, "out")
 FS = 44100
 BLOCK = 256
 CALL = 32
-PCT_PER_MINSTR = 110.3          # device % of budget per million host instructions per block (an estimate)
+# the FM-1's costliest block, % of the budget, from the costliest block's count here: a straight line through 32 pairs
+# (the torture patches WORST, DFAM KICK, CRAZY, CRAZY 2, plain and modulated, no key / held / repatch / retrigger;
+# tools/fm1_cpu.py on the FM-1, 2026-12-15): within -11 .. +7 points of it (an estimate, not a measurement)
+EST_A, EST_B = 21.3, 81.1
 CC = os.environ.get("CC", "cc")
 # as the FM-1's build compiles flat20.c (tools/build.py: -Os -fno-builtin -ffp-contract=off), less what is the chip's;
 # no stack protector (the chip's build has none); -g only for the source lines (it does not change the code: --selftest)
@@ -336,12 +341,15 @@ def stats(r):
             "imin": c.index(lo), "imax": c.index(hi)}
 
 
-def est(x): return "%5.1f" % (x / 1e6 * PCT_PER_MINSTR)
+def rmax_count(results): return max(max(r["counts"]) for r in results)
+
+
+def est(x): return "%5.1f" % (EST_A + EST_B * x / 1e6)
 
 
 def table(results):
     lines = ["instructions per 256-frame block (after the warm-up); est %%: the device's load ESTIMATED from them "
-             "(%.1f %% per M; not measured)" % PCT_PER_MINSTR,
+             "(%.1f + %.1f %% per M; not measured)" % (EST_A, EST_B),
              "%-44s %9s %9s %9s %6s %9s  %5s %5s  %s" % ("scenario", "min", "max", "spread", "%", "mean", "est%",
                                                          "est%", "plain"),
              "%-44s %9s %9s %9s %6s %9s  %5s %5s" % ("", "", "", "", "", "", "min", "max")]
@@ -516,6 +524,7 @@ def main():
     ap.add_argument("--no-check", action="store_true")
     ap.add_argument("--rebuild", action="store_true")
     ap.add_argument("--top", type=int, default=25)
+    ap.add_argument("--limit", type=int, metavar="N")
     a = ap.parse_args()
     if a.selftest:
         sys.exit(0 if selftest() else 1)
@@ -558,6 +567,12 @@ def main():
     print(txt)
     open(os.path.join(BUILD, "summary.txt"), "w").write(txt + "\n")
     if any(r["same"] is False for r in results): sys.exit(1)
+    if a.limit is not None:
+        over = [(max(r["counts"]), r["name"]) for r in results if max(r["counts"]) > a.limit]
+        for m, n in sorted(over, reverse=True):
+            print("over the limit: %s, %d instructions (%d over %d)" % (n, m, m - a.limit, a.limit), file=sys.stderr)
+        if over: sys.exit(1)
+        print("every scenario's costliest block under %d instructions (the highest %d, %s)" % (a.limit, rmax_count(results), rmax["name"]))
 
 
 if __name__ == "__main__":

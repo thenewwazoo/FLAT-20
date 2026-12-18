@@ -43,6 +43,12 @@ runs late the sound crackles; when it never ends the watchdog resets the FM-1.
   16 or 32 frames is plenty.
 - Measure: `fm1_ticks()` before and after, divided by `FM1_TICKS_PER_US`. Under half the budget (2.9 ms) leaves
   room.
+- FLAT-20's engine is judged by its costliest block, not its average: on the FM-1 (`tools/fm1_cpu.py`, `--long`, the
+  whole interrupt's `irq` with the USB audio streaming the real deadline) and on the computer (`tools/blockcount`;
+  `tests/run_tests.sh` fails if a scenario's costliest block passes its limit).
+- No call in the per-sample loop of the render: a call costs the FM-1 a dozen registers saved and restored, and the
+  compiler's scheduling across it (the 1S1555's table inline instead of a call took some ten points off the worst
+  block). A helper on that path is `static inline` with `always_inline`, its rare branch (`ms_d1555n`) out of line.
 - No flash, no screen, no `platform_poll()`, no waiting in it.
 - Share with the main loop through `volatile` variables, one writer each. A 32-bit store is atomic; a struct
   is not: write the parts in an order that is safe to see half-done (Dinghy's own app set the pitch before the gate).
@@ -65,10 +71,12 @@ is played `EV_L` frames after the frame it arrived at (flat20.c, its "events" co
 - **One writer a ring.** The MIDI in ring: the timer interrupt (USB, TRS, APP_TICK: all three in that one interrupt);
   the main loop's ring: the main loop; the forward ring (what was played, for the screen, the LEDs, MIDI out): the
   audio interrupt. Write the slot, `RING_PUBLISH()`, then the index.
-- **Constant cost.** The event path in the audio interrupt (`ev_block`, `ev_call`, `ev_publish`) does the same work
-  with no event or with many: a fixed number of slots, everything worked out and selected (`EV_SEL`; no `&&`, `?:` or
-  `if` around work, which the compiler makes a branch). tools/blockcount checks it: the instructions counted at
-  flat20.c's call sites are the same in every block of every scenario.
+- **Bounded cost.** The measure is the costliest block (no block over the budget), not the average. The event path in
+  the audio interrupt (`ev_block`, `ev_call`, `ev_publish`) works a slot for each event there is, `EV_SLOTS` (10) a
+  half at the most, each slot the same arithmetic whatever the event (everything worked out and selected: `EV_SEL`; no
+  `&&`, `?:` or `if` around a slot's work, which the compiler makes a branch); with no event it costs a few hundred
+  instructions a half. More events than that in a half wait in their ring for the next (played late, counted). A
+  burst's cost is `tools/blockcount`'s `worst burst` scenario.
 - **The render takes the player a frame at a time** (`ms20_run`: a word a frame, ms20_frame), so a key, the gate,
   the switch and the wheel's voltage move at their sample whatever the call; a knob's glide starts at its frame
   (`ms20_knob_at`). A cable, a switch's position, a preset (and the wheel's resistance, the six knobs that set a

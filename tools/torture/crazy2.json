@@ -1,0 +1,72 @@
+{
+ "name": "CRAZY 2",
+ "knobs": {
+  "vco 1 wave form": "TRI",
+  "vco 2 wave form": "RING",
+  "vco 1 scale": "8'",
+  "vco 2 scale": "8'",
+  "vco 1 level": "5.1",
+  "vco 2 level": "2.1",
+  "vco 1 pw": "0.9",
+  "esp signal level": "7.4",
+  "esp threshold": "5.4",
+  "esp low cut freq": "0.5",
+  "esp high cut freq": "0.8",
+  "eg 1 delay": "0.4",
+  "eg 2 hold": "2.7",
+  "hp filter peak": "9.7",
+  "lp filter peak": "9.6",
+  "hp filter cutoff": "7.9",
+  "lp filter cutoff": "9.3",
+  "frequency modulation mg": "4.1",
+  "frequency modulation eg1": "1.6",
+  "hp filter mg": "0.2",
+  "hp filter eg2": "5.9",
+  "lp filter mg": "0.4",
+  "lp filter eg2": "5.6",
+  "mg frequency": "0.8",
+  "mg wave form": "7.5",
+  "eg 1 attack": "1.7",
+  "eg 1 release": "2.6",
+  "eg 2 attack": "1.9",
+  "eg 2 decay": "2.1",
+  "eg 2 sustain": "1.2",
+  "eg 2 release": "2.5",
+  "portamento": "2.7",
+  "f-v cv adjust": "2.8"
+ },
+ "cables": [
+  [
+   "EG 1 REV OUT",
+   "S&H IN"
+  ],
+  [
+   "KBD TRIG OUT",
+   "SIGNAL IN"
+  ],
+  [
+   "PHONES",
+   "EG 2 REV OUT"
+  ],
+  [
+   "VCO 1 *",
+   "KBD CV OUT"
+  ],
+  [
+   "MG OUT SQUARE",
+   "EG 1 TRIG IN"
+  ],
+  [
+   "EG 1 OUT",
+   "TRIG IN"
+  ],
+  [
+   "ENV OUT",
+   "INITIAL GAIN"
+  ],
+  [
+   "VCA OUT",
+   "VCA IN"
+  ]
+ ]
+}

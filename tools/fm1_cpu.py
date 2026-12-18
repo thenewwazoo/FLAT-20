@@ -19,6 +19,10 @@ held, and more, silently (VOLUME at 0: the load does not depend on it).
   --hist BASE WIDTH  the histogram's window, us (default: from a first second of each measurement, see below)
   --json FILE   every measurement as JSON (the histograms whole)
   --list        the patches as they are written (nothing sent)
+  --note N      the key the columns play (MIDI note, default 48: VCO 1 at 130.8 Hz at 8'). The screen's scope records
+                every sample from about 184 Hz up (flat20.c sets its divider from the pitch: --note 60 for 1)
+  --usb-audio [RATE]  the FM-1's USB audio streaming to this computer all the while (recorded and thrown away; RATE
+                default 48000; needs sounddevice): what the USB's service adds to the whole audio interrupt (irq)
   --port NAME   (default: the first port with FM-1 in its name)
 
 For each patch: every knob is written (a knob the patch does not name: as INIT has it), the cables, VOLUME 0; then
@@ -175,7 +179,7 @@ def line(rep):
 
 class Bench:
     def __init__(self, fm, seconds, hist=None):
-        self.fm, self.seconds, self.hist, self.note_on = fm, seconds, hist, False
+        self.fm, self.seconds, self.hist, self.note_on, self.note = fm, seconds, hist, False, NOTE
         self.windows = {}                                  # (patch, column): a window from before (--long)
 
     def put(self, knobs, cab):
@@ -184,7 +188,7 @@ class Bench:
 
     def key(self, on):
         M = self.fm.mido.Message
-        self.fm.out.send(M("note_on", note=NOTE, velocity=100) if on else M("note_off", note=NOTE, velocity=0))
+        self.fm.out.send(M("note_on", note=self.note, velocity=100) if on else M("note_off", note=self.note, velocity=0))
         self.note_on = on
 
     def read(self, during=None, timeout=3.0):
@@ -296,12 +300,15 @@ def main():
     ap.add_argument("--hist", type=int, nargs=2, metavar=("BASE", "WIDTH"))
     ap.add_argument("--json", metavar="FILE")
     ap.add_argument("--list", action="store_true")
+    ap.add_argument("--note", type=int, default=NOTE)
+    ap.add_argument("--usb-audio", type=int, nargs="?", const=48000, metavar="RATE")
     a = ap.parse_args()
     if a.long:
         a.builtin = a.modulated = a.repatch = a.retrigger = True
         a.patch = sorted(glob.glob(os.path.join(TORTURE, "*.json"))) + [p for p in a.patch if os.path.abspath(p) not in
                                                                          {os.path.abspath(q) for q in glob.glob(os.path.join(TORTURE, "*.json"))}]
     if a.hist and not 1 <= a.hist[1] <= 16383: raise SystemExit("fm1_cpu.py: --hist WIDTH 1..16383 us")
+    if not 0 <= a.note <= 127: raise SystemExit("fm1_cpu.py: --note 0..127")
     try:
         specs = BUILTIN if a.builtin or not a.patch else []
         specs = specs + [load(f) for f in a.patch]
@@ -325,11 +332,13 @@ def main():
         raise SystemExit("this FM-1's firmware does not report its CPU load (STATE has no cpu): update it")
     kept = os.path.join(tempfile.gettempdir(), "flat20-sound-%s.json" % time.strftime("%Y%m%d-%H%M%S"))
     open(kept, "w").write(json.dumps(fp.to_json(st0), indent=1) + "\n")
-    print("the sound now: %02d %s%s (kept in %s); %.0f s a measurement, note %d%s" %
-          (st0["preset"] + 1, st0["name"], " *" if st0["edited"] else "", kept, a.seconds, NOTE,
-           "; for %.0f minutes" % a.long if a.long else ""), flush=True)
+    print("the sound now: %02d %s%s (kept in %s); %.0f s a measurement, note %d%s%s" %
+          (st0["preset"] + 1, st0["name"], " *" if st0["edited"] else "", kept, a.seconds, a.note,
+           "; for %.0f minutes" % a.long if a.long else "",
+           "; USB audio streaming at %d Hz" % a.usb_audio if a.usb_audio else ""), flush=True)
     bench = Bench(fm, a.seconds, tuple(a.hist) if a.hist else None)
-    bench.repatch_ms = a.repatch_ms
+    bench.repatch_ms, bench.note = a.repatch_ms, a.note
+    rec = usb_audio(a.usb_audio) if a.usb_audio else None
     rows, t_end, npass = [], time.time() + 60.0 * (a.long or 0), 0
     try:
         while True:
@@ -344,6 +353,7 @@ def main():
     except KeyboardInterrupt:
         print("\n(stopped)")
     finally:
+        if rec: rec.stop(); rec.close()
         try:
             if bench.note_on: bench.key(False)
             same = lambda s: s["n"] == st0["n"] and s["cab"] == st0["cab"] and s["preset"] == st0["preset"]
@@ -362,16 +372,32 @@ def main():
         except (KeyboardInterrupt, SystemExit) as e:
             print("the sound was not put back (%s): python3 tools/fm1_patch.py write %s" % (e, kept))
     if a.json:
-        open(a.json, "w").write(json.dumps({"seconds": a.seconds, "note": NOTE, "rows": rows}, indent=1) + "\n")
+        open(a.json, "w").write(json.dumps({"seconds": a.seconds, "note": a.note, "usb_audio": a.usb_audio, "rows": rows},
+                                           indent=1) + "\n")
     if rows:
         print(summary(rows, cols))
 
 
+def usb_audio(rate):
+    """the FM-1's USB audio (its input on this computer: "Felucca") recorded and thrown away, so that it streams"""
+    try:
+        import sounddevice as sd
+    except ImportError:
+        raise SystemExit("fm1_cpu.py: --usb-audio needs sounddevice (pip install sounddevice)")
+    dev = [i for i, d in enumerate(sd.query_devices()) if "felucca" in d["name"].lower() and d["max_input_channels"]]
+    if not dev: raise SystemExit("fm1_cpu.py: --usb-audio: no FM-1 (Felucca) audio input on this computer")
+    s = sd.InputStream(device=dev[0], samplerate=rate, channels=2, dtype="int16", blocksize=256, callback=lambda *x: None)
+    s.start()
+    time.sleep(0.5)
+    return s
+
+
 def summary(rows, cols):
-    """each patch's shortest and longest block over every pass, a column each; then the worst"""
+    """each patch's shortest and longest block over every pass, a column each; then the worst, and the whole audio
+    interrupt's longest pass (the real deadline: the render and the platform's work around it, USB audio included)"""
     names = list(dict.fromkeys(r["patch"] for r in rows))
     out = [("%-14s %s" % ("over the run", "".join("%-24s" % c for c in cols))).rstrip()]
-    agg = {}
+    agg, irq = {}, []
     for r in rows:
         c = r["report"]
         if c is None: continue
@@ -380,6 +406,7 @@ def summary(rows, cols):
         a[0] = lo if a[0] is None else (a[0] if lo is None else min(a[0], lo))
         a[1] = c["max"] if a[1] is None else max(a[1], c["max"])
         a[2] += c.get("n") or 0
+        if c.get("n") and c.get("irq_max") is not None: irq.append((c["irq_max"], r["patch"], r["column"]))
     for n in names:
         cells = []
         for col in cols:
@@ -390,6 +417,9 @@ def summary(rows, cols):
     worst = max(agg.items(), key=lambda kv: kv[1][1])
     out.append("all: shortest %s, longest %s (%s, %s); %d blocks" % (pct(min(lo)).strip() if lo else "?", pct(worst[1][1]).strip(),
                                                                     worst[0][0], worst[0][1], sum(v[2] for v in agg.values())))
+    if irq:
+        m = max(irq, key=lambda x: x[0])          # (the first, if several)
+        out.append("the whole audio interrupt's longest pass: %d us, %s of the budget (%s, %s)" % (m[0], pct(m[0]).strip(), m[1], m[2]))
     return "\n".join(out)
 
 

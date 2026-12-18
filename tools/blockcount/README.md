@@ -17,6 +17,7 @@ python3 tools/blockcount/run.py --list                 # the scenarios, expanded
 python3 tools/blockcount/run.py --breakdown held/DFAM_KICK          # its costliest block against its cheapest
 python3 tools/blockcount/run.py --compare idle/INIT:100 held/INIT:100   # any two blocks (numbered from the warm-up's end)
 python3 tools/blockcount/run.py --selftest             # the counter checked
+python3 tools/blockcount/run.py --limit 1250000        # fail if any scenario's costliest block takes more (tests/run_tests.sh)
 ```
 
 Needs: macOS on arm64 (Apple Silicon), Xcode's command-line tools (`cc`, `otool`), python3 (standard library only).
@@ -29,10 +30,13 @@ the spread (highest less lowest, and as a percentage of the highest), the mean; 
 all, which scenario and block each was; then the breakdown of the difference between those two blocks (below).
 `plain` says whether the counted build's sound was the plain build's, bit for bit (`same`): see "Checks".
 
-`est%` is the FM-1's load **estimated** from the count: the previous agents' calibration, 110.3 % of the 5800 us budget
-per million instructions a block, fit within +-2.7 % on the no-key and key-held cases of the torture patches (device
-measurements of commit e215b49, an earlier engine). It is not a measurement; the device has interrupts, caches and a
-different instruction set. Calibrate again against `tools/fm1_cpu.py` before trusting it to a few percent.
+`est%` is the FM-1's load **estimated** from the count: 21.3 % + 81.1 % per million instructions a block, a straight
+line through 32 pairs (the costliest block of `tools/fm1_cpu.py` on the FM-1 against the costliest block here, for
+WORST, DFAM KICK, CRAZY and CRAZY 2, plain and modulated, with no key, a key held, repatching and retriggering; the
+engine of 2026-12-15). The pairs lie within -11 .. +7 points of the line: 100 % of the budget is 0.97 M by the line,
+0.88 M by its worst residual. It is not a measurement: the FM-1 is another instruction set, its float operations,
+loads and calls cost it differently (a call that saves a dozen registers costs it far more than it costs this Mac),
+and interrupts come into its blocks. The device decides; calibrate again with `tools/fm1_cpu.py` after a change.
 
 Per scenario, in `build/blockcount/out/`: `NAME.counts` (a line per block: its number and its instructions; the warm-up
 numbered -N .. -1 and marked `w`; the last line the sound's hash), `NAME.events` (what the driver was told),
@@ -103,6 +107,15 @@ S&H's clock), the ESP clipping with TRIG OUT switching every cycle (`ESP CLIP`: 
 LINE OUT and counting its sign changes: 65 a second on a 32.7 Hz tone; `fm1_cpu.py`'s `ESP TRIG` switches once in 3 s
 on the host), both filters singing (PEAK 10), silence (VOLUME 0; everything quiet), the scope, NaN in a filter, the
 pitch (low to high notes), the four-way switches turned.
+`worst.ini`: the costliest blocks there are. WORST (`tools/torture/worst.json`): every circuit the engine can skip
+made busy at once (the ESP in and out, the modulation VCA, INITIAL GAIN, the three diode outputs patched, the S&H
+moving, SIGNAL OUT in a set, VCO 1 PULSE and VCO 2 RING), held, retriggered, with the scope recording every sample; a
+burst of keys (every 0.4 ms: more than `EV_SLOTS` a half), of knob CCs (nine knobs every 0.5 ms) and of cables (the
+repatch cycle every 10 ms, the sets made again most calls). Every scenario of `perform.ini` also plays CRAZY and
+CRAZY 2 (`tools/torture/crazy.json`, `crazy2.json`): the costliest patches a random search found (some 3,000 patches
+of eight cables, any jack to any jack, the costly knobs at random, then a hill climb on the costliest block here):
+outputs driving the diode outputs, the VCA's and the S&H's outputs fed back, INITIAL GAIN, the trigger inputs and the
+FM all moving every sample. They are over the FM-1's budget (README.md: the CPU)
 
 ## How it works
 

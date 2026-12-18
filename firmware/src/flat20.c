@@ -78,20 +78,27 @@ static uint8_t syn_ok;
  * frames: 11.65 ms at 44,117.6 Hz. An event read later than that allows (the main loop's, handed over late; more than
  * EV_SLOTS in a half; the ring held up by a flash erase) is played at the first frame it can be, and counted (DIAG).
  *
- * Constant cost: ev_block works through EV_SLOTS slots every half, an event or none, the same arithmetic either way
- * (what an event changes is selected, not branched to); each 32-frame call (ev_call) applies EV_OPS patch changes (a
- * knob, a cable; none: the same work, writing back what was there) and fills the 32 frames of the player's word from
- * the per-frame changes ev_block left (ev_chg), one select a frame. The render takes the player a frame at a time
- * (ms20_run). The main loop sees every event after it is played (the forward ring, fq_*: the audio interrupt its one
- * writer) for the screen, the LEDs, MIDI out (the keys' echo) and `edited`; the patch the render plays is published
- * after every half (apub[]), and the main loop's view of it (patch) is that copy whenever none of its own events is
- * still on its way (pub_mr == mr_w): it cannot drift from what plays, and SAVE stores it only then. */
+ * Cost: what there is to do, bounded (the measure is the costliest block: docs/RULES.md). ev_block works through a slot
+ * an event, EV_SLOTS at most, each slot the same arithmetic whatever the event (what an event changes is selected, not
+ * branched to); each 32-frame call (ev_call) applies its patch changes, EV_OPS at most (a knob, a cable), copies a
+ * preset only at the call it is loaded at, and fills the 32 frames of the player's word from the changes ev_block left
+ * (ev_chg) only in a call that has one (else the word as it was: app_audio's fr already, unless the last call changed
+ * it). With no event, a few hundred instructions a half. The render takes the player a frame at a time (ms20_run,
+ * working it out where the word changes). The main loop sees every event after it is played (the forward ring, fq_*:
+ * the audio interrupt its one writer) for the screen, the LEDs, MIDI out (the keys' echo) and `edited`; the patch the
+ * render plays is published after every half (apub[]), and the main loop's view of it (patch) is that copy whenever
+ * none of its own events is still on its way (pub_mr == mr_w): it cannot drift from what plays, and SAVE stores it only
+ * then. */
 #define KEY0 53u                                /* key 0 = F3 */
 #define EV_L (2u * HALF_FRAMES + 2u)            /* frames from an event's arrival to the frame it is played at */
-#define EV_SLOTS (HALF_FRAMES / 16u)            /* events a half buffer takes, at most (the work is the same with none):
-                                                   16 in 5.8 ms, 2,750 a second (the TRS jack's fastest is 1,000; a USB
-                                                   burst past that waits a half: late, counted) */
-#define EV_OPS 2u                               /* knob and cable changes a 32-frame call takes, at most (2,750 a second) */
+#define EV_SLOTS 10u                            /* events a half buffer takes, at most (ev_block's work: as many slots as
+                                                   there are events, so a burst costs a block EV_SLOTS slots at the most):
+                                                   10 in 5.8 ms, 1,723 a second, so the TRS jack at its fastest (31,250
+                                                   baud: 1,560 a second with running status) is never late. More in a
+                                                   half (a USB burst) wait in their ring (MIQ, MRQ) for the next: played
+                                                   late, at the first frame they can be, and counted (ev.late; DIAG's
+                                                   latencies); lost only if the ring itself fills */
+#define EV_OPS 2u                               /* knob and cable changes a 32-frame call takes, at most */
 #define EV_NCALL (HALF_FRAMES / 32u)
 #define EV_CHG 0x80000000u                      /* (ev_chg: the player changed at this frame) */
 #define EV_HOLD 102u                            /* (cable 2, the keys: PLAY pressed, HOLD on or off: a CC no MIDI sends here) */
@@ -114,6 +121,7 @@ static volatile uint32_t key_base = KEY0;       /* the note of the lowest key (t
 static struct {
     uint32_t held[4], last, hold, gate, wheel, button, nrpn, note;   /* (wheel + 127) */
     uint32_t frame, pos, cur, rep, late;        /* ev_frame; the next call's in the half; the player's word; EVM_LOAD's calls */
+    uint32_t cm, fru;                           /* the calls with a change in ev_chg (a bit each); app_audio's fr all ev.cur */
     uint32_t chg[HALF_FRAMES + 1u];             /* the player's word from each frame on | EV_CHG ([HALF_FRAMES]: no frame) */
     uint32_t op[EV_NCALL + 1u][EV_OPS + 1u], nop[EV_NCALL + 1u];   /* each call's changes ([.][EV_OPS], [EV_NCALL]: none) */
 } ev = {.last = 255u, .wheel = 127u, .nrpn = 0x3FFFu};
@@ -148,11 +156,11 @@ static inline FM1_HOT __attribute__((always_inline)) int32_t ev_rel(uint32_t t, 
 }
 _Static_assert(FRAME_TICKS == 32u * 17u, "ev_rel divides by 32 x 17");
 
-/* The half's events (ev_block: its first call). EV_SLOTS times: the two rings' oldest, the earlier of them, if it falls
- * in this half; what it does to the player (the notes held, HOLD, the wheel, the switch, NRPN's state) worked out and
- * selected; the player's word from its frame on (ev_chg); a knob or cable change queued for its call (ev_call); the
- * event forwarded to the main loop. An event for a later half, or a call with no room for another change, ends it:
- * the rest wait, in order. */
+/* The half's events (ev_block: its first call). For each event there is, EV_SLOTS at most: the two rings' oldest, the
+ * earlier of them, if it falls in this half; what it does to the player (the notes held, HOLD, the wheel, the switch,
+ * NRPN's state) worked out and selected; the player's word from its frame on (ev_chg, its call marked in ev.cm); a knob
+ * or cable change queued for its call (ev_call); the event forwarded to the main loop. An event for a later half, or a
+ * call with no room for another change, ends it: the rest wait, in order. */
 static FM1_HOT void ev_block(void)
 {
     uint32_t anchor = audio_anchor, wt = mi_w, wm = mr_w, rt = mi_r, rm = mr_r, fw = fq_w, fr = fq_r, go = 1, s, k;
@@ -161,8 +169,8 @@ static FM1_HOT void ev_block(void)
     RING_PUBLISH();                             /* (the slots after the indices) */
     for (k = 0; k <= EV_NCALL; k++)
         ev.nop[k] = 0;
-    ev.rep = 0;
-    for (s = 0; s < EV_SLOTS; s++) {
+    ev.rep = ev.cm = 0;
+    for (s = 0; s < EV_SLOTS && go & ((rt != wt) | (rm != wm)); s++) {   /* (the events there are, EV_SLOTS at most) */
         /* (all of it worked out every time, then selected: EV_SEL, comparisons as 0 / 1 and'ed together, no && or ?:
          * around work, which the compiler would make a branch) */
         uint32_t it = rt % MIQ, im = rm % MRQ, pt = midi_in_q[it], tt = midi_in_t[it], pm = mr_q[im], tm = mr_t[im];
@@ -213,6 +221,7 @@ static FM1_HOT void ev_block(void)
         gate = any | (ehold & gate);
         note = EV_SEL(last < 128u, last * 256u, note);
         ev.chg[EV_SEL(take, f, HALF_FRAMES)] = note | gate << 15 | button << 16 | wheel << MS_FR_WSH | EV_CHG;   /* (ms20_frame's) */
+        ev.cm |= take << (f >> 5 & 7u);
         /* a knob (its step in sixteenths, or NRPN's sixteenths on its step) or a cable end, for its call; a preset
          * (EVM_LOAD) from its call's start, what was queued for that call before it overwritten */
         j = EV_SEL(ev.nop[ci] < EV_OPS, ev.nop[ci], EV_OPS);
@@ -256,13 +265,13 @@ static FM1_HOT void ev_block(void)
  * constants once a call). Then the player's word, frame by frame: from ev_chg where it changed, else the last. */
 static FM1_HOT void ev_call(uint32_t c, uint32_t *fr)
 {
-    const uint32_t *src = ev.rep >> c & 1u ? mbox.w : ap.w;   /* (the patch copied onto itself if none: the same work) */
-    uint32_t i, j;
-    for (i = 0; i < 25u; i++)
-        ap.w[i] = src[i];
-    for (j = 0; j < EV_OPS; j++) {
-        uint32_t o = ev.op[c][j], live = j < ev.nop[c], kind = o & 3u, fo = o >> 2 & 31u, x = o >> 8 & 255u, val = o >> 16;
-        uint32_t knob = live & (kind != 3u), cab = live & (kind == 3u) & (val < MS_NJACK), k = EV_SEL(knob & (x < MS_NPARAM), x, 0u);
+    uint32_t i, j, n = ev.nop[c];
+    if (ev.rep >> c & 1u)
+        for (i = 0; i < 25u; i++)
+            ap.w[i] = mbox.w[i];
+    for (j = 0; j < n; j++) {                   /* (EV_OPS at most) */
+        uint32_t o = ev.op[c][j], kind = o & 3u, fo = o >> 2 & 31u, x = o >> 8 & 255u, val = o >> 16;
+        uint32_t knob = kind != 3u, cab = (kind == 3u) & (val < MS_NJACK), k = EV_SEL(knob & (x < MS_NPARAM), x, 0u);
         uint32_t r0 = ms20_knob(&ap.p, k), r1 = EV_SEL(kind == 2u, (uint32_t)ap.p.p[k] * MS_FINE + val, val), cc = x >> 1 & 7u, ce = x & 1u;
         r1 = EV_SEL(r1 > MS_KNOB_MAX, MS_KNOB_MAX, r1);
         r1 = EV_SEL(knob, r1, r0);
@@ -271,11 +280,18 @@ static FM1_HOT void ev_call(uint32_t c, uint32_t *fr)
         ms20_knob_at(&syn, k, r0, r1, fo, 32u);
         ap.p.cable[cc][ce] = (uint8_t)EV_SEL(cab, val, ap.p.cable[cc][ce]);
     }
-    for (j = 0; j < 32u; j++) {
-        uint32_t w = ev.chg[c * 32u + j], mk = 0u - (w >> 31);
-        ev.cur = (w & mk) | (ev.cur & ~mk);
-        fr[j] = ev.cur & ~EV_CHG;
-        ev.chg[c * 32u + j] = 0;
+    if (ev.cm >> c & 1u) {                      /* a change in this call: the word frame by frame */
+        for (j = 0; j < 32u; j++) {
+            uint32_t w = ev.chg[c * 32u + j], mk = 0u - (w >> 31);
+            ev.cur = (w & mk) | (ev.cur & ~mk);
+            fr[j] = ev.cur & ~EV_CHG;
+            ev.chg[c * 32u + j] = 0;
+        }
+        ev.fru = 0;
+    } else if (!ev.fru) {                       /* none: the last word all the call (fr as it is, if it is that already) */
+        for (j = 0; j < 32u; j++)
+            fr[j] = ev.cur & ~EV_CHG;
+        ev.fru = 1;
     }
 }
 
