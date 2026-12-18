@@ -117,7 +117,7 @@ static inline __attribute__((always_inline)) uint32_t ms20_frame(int32_t note, u
 #define MS_GLIDE_L2 (-0.00163218621f)              /* log2 (1 - 32 / 900) / 32: the knobs' glide a frame (ms20_run) */
 typedef struct { float s1, s2, x, va, vb, e; } ms20_k35_t;   /* (ms20_k35; e: exp x, 1 at rest) */
 typedef struct { float lg, lr, lql, lqs, le, lie, lig, lir, ler, hr, hk, fk, fir1, fq, fr2, fql, fqs; } ms20_espf_t;   /* ms20_esp_filters */
-typedef struct { float r, lr, tr; } ms_dr_t;      /* a diode's series resistance for ms_d1555t: r; ln rho; ln rho + rho */
+typedef struct { float r, ir, lr, tr; } ms_dr_t;  /* a diode's series resistance for ms_d1555t: r, 1/r, ln rho, ln rho + rho */
 typedef struct { float ig, il, ul; ms_dr_t d; } eg_dlin_t;   /* (eg_dlin) */
 /* what the render works out from the knobs and the sets for a block (ms20_render: its names), kept while they stand */
 typedef struct {
@@ -136,8 +136,8 @@ typedef struct {
     uint8_t net[MS_NDST];                           /* which set it is in */
     uint8_t npl, pl[MS_NDST];                       /* the inputs with a plug in them (their jv, a sample) */
     uint8_t onet[MS_NSRC];                          /* which set an output is in (255: none) */
-    uint8_t nnet, n1, nout[MS_NCABLE * 2 + 1], out[MS_NCABLE * 2 + 1][MS_NCABLE * 2];
-    float c[MS_NCABLE * 2 + 1], w[MS_NCABLE * 2 + 1][MS_NCABLE * 2];
+    uint8_t nnet, n1, nout[MS_NCABLE * 2 + 1], o1[MS_NCABLE * 2 + 1], out[MS_NCABLE * 2 + 1][MS_NCABLE * 2];
+    float c[MS_NCABLE * 2 + 1], w1[MS_NCABLE * 2 + 1], w[MS_NCABLE * 2 + 1][MS_NCABLE * 2];
 } ms20_nets_t;
 /* The three diode outputs (D11 KBD TRIG OUT, D14 MG OUT's rectangle, D1 ESP TRIG OUT; bits 1, 2, 4 of a state) and
  * the momentary switch (SW1 at its jack, a contact to ground: bit 8): a diode turning, or the switch, changes a jack's
@@ -161,7 +161,8 @@ typedef struct {
     float g[MS_NJACK], gd[3], cr[MS_NCABLE * 2 + 1];
     float c[16][4], w[16][4][MS_NCABLE * 2], dw[16][3];
     uint32_t dvo[3], dj0[3];
-    float dsv[3];
+    float dsv[3], cur_dw[3], cur_r_rd[3];
+    const ms_dr_t *cur_dr[3];
     ms_dr_t dr[16][3], dr0[3];
 } ms20_nsw_t;
 
@@ -184,9 +185,9 @@ typedef struct {
     float kt13, kt17, kt18;                         /* the keyboard's trigger (KLM-127): IC13's output, C17, IC18's output (volts) */
     uint8_t kt_still, kt_sg;                        /* ... standing still (a sample changed none of the three, bit for bit) with
                                                        the keys as kt_sg: the next is the same, not worked out */
-    float nz_g, nz_gp, nz_g8, nz_g6, nz_gk, nz_z[3]; /* the noise generator (ms20_noise_init): its level, its three poles' k / (1 + k), their states; the pink filter's */
+    float nz_z[3];                                  /* the noise generator's three one-pole states (TR2, C8, C6) */
     ms20_k35_t hp, lp;
-    float hp_dc, lp_dc, vca_i, vca_c, vca_ib, vca_vbe, vca_w, d22_i, out_lp, out_dc, line_dc;   /* vca_i: the current into IC11 (C35's); vca_c: Q19's emitter (C35's charge); vca_ib, vca_vbe: its base's current and Vbe; vca_w: its Vce over the rest point; d22_i: D22's current (INITIAL GAIN); out_dc: C33's charge; line_dc: LINE OUT's coupling capacitor */
+    float hp_dc, lp_dc, vca_i, vca_c, vca_ib, vca_vbe, vca_w, vca_e, d22_i, out_lp, out_dc, line_dc;   /* vca_i: the current into IC11 (C35's); vca_c: Q19's emitter (C35's charge); vca_ib, vca_vbe: its base's current and Vbe; vca_w: its Vce over the rest point; vca_e: exp(-vca_w/VT); d22_i: D22's current (INITIAL GAIN); out_dc: C33's charge; line_dc: LINE OUT's coupling capacitor */
     float fm_x, fm_y, hp_t, lp_t, hp_t2, lp_t2;     /* kept between samples: the FM's exponential, the filters' tan(pi f / fs)
                                                        (ms20_k35's P1), and that over MS20_K35_R (its P2) */
     float hp_f, lp_f, vca_vx, mvca_c, mvca_g, d22_a, d22_g, d22_rg;   /* ... and what they were worked out from: the cutoffs'
@@ -243,6 +244,23 @@ static inline FM1_HOT float ms_exp2(float x)
     f = x - (float)i;
     s.u = (uint32_t)(i + 127) << 23;
     return s.f * (1.f + f * (0.693151739f + f * (0.240159272f + f * (0.0558186755f + f * (0.00899099586f + f * 0.00187931827f)))));
+}
+
+/* The knobs glide to their places (a detent would be a step otherwise): each frame a knob's smoothed value
+ * keeps a^(1/32) of its way to where the patch has it (MS_GLIDE_L2: a = 1 - 32 / 900, so a call of 32 frames goes 32 / 900
+ * of the way, as the glide has always gone a call; 20 ms to 1 / e). The render works out
+ * a call's n frames at its start, in one: x + (want - x) (1 - a^n), the same as n frames one by one with
+ * the knob where the patch has it all the call. A knob moved inside a call, at frame f (ms20_knob_at), from w0 to w1:
+ * the frames before f went to w0, so the call ends (w1 - w0) (a^(n - f) - a^n) short of the one-by-one figure for w1 */
+static inline FM1_HOT __attribute__((always_inline)) float ms20_glide(const ms20_t *s, uint32_t m)   /* a^m */
+{
+    return m <= 32u ? s->ga[m] : ms_exp2((float)m * MS_GLIDE_L2);   /* (a call of up to 32: the table, ms20_init) */
+}
+static inline FM1_HOT __attribute__((always_inline)) void ms20_knob_at(ms20_t *s, uint32_t i, uint32_t raw0, uint32_t raw1,
+                                                                       uint32_t f, uint32_t n)
+{
+    float d = ((float)raw1 - (float)raw0) * (1.f / (float)MS_KNOB_MAX);
+    s->kcor[i] -= d * (ms20_glide(s, n - f) - ms20_glide(s, n));
 }
 
 static inline FM1_HOT float ms_log2(float x)                /* x > 0: log2 x, absolute error below 2e-5 */
@@ -344,12 +362,11 @@ static inline FM1_HOT float ms20_peak(float v)
 
 /* Newton on F(x) = al (vB(x) - s2p) - ga x - c, al = k / q2 + m: F and F' times q2 e (e = exp x, both positive) are
  * L (vB(x) e - s2p e) - q2 e (ga x + c) and L (A e + B (e^2 + 1)) - q2 ga e, L = k + m q2, sinh and cosh with no 1 / e
- * and al with no 1 / q2: a division an iteration, the same steps. e is carried with x from step to step and from sample
- * to sample: after a step d, e exp(-d), the exponential as a series while |d| <= 1/8 (to d^5 / 120, by Horner: within
- * 6e-9; past that, or with x at its stop, 2^(x log2 e) again). So that the products' roundings do not wander (each
- * within a last bit), the second step's is worked out afresh at the first sample of a block (fresh): over 64 samples it
- * strays from exp x by 5e-7 on the average, 7e-6 at the most (the torture patches, the demo pieces: ms_exp2's own error
- * is 7.5e-7), which moves y by a few of its last bits.
+ * and al with no 1 / q2: a division an iteration, the same steps (the last step merges 1/D and 1/L into one division).
+ * e is carried with x from step to step and from sample to sample: after a step d, e exp(-d), the exponential as a
+ * series while |d| <= 1/4 (to d^5 / 120, by Horner: within 3.4e-7; past that, or with x at its stop, 2^(x log2 e)
+ * again). So that the products' roundings do not wander, the second step's is worked out afresh at the first sample of
+ * a block (fresh).
  * (Inline in both places: a call costs the FM-1 its registers saved and restored, and hp is then a constant) */
 static inline FM1_HOT __attribute__((always_inline)) float ms20_k35(ms20_k35_t *f, float in, float P1, float P2, float beta, int hp, int fresh)
 {
@@ -374,25 +391,32 @@ static inline FM1_HOT __attribute__((always_inline)) float ms20_k35(ms20_k35_t *
     lq = 1e-9f * q2;                                /* (F' over 1e-9 at the least, as ever: it has been times q2 e) */
 #pragma clang loop unroll(full)                     /* (unrolled: no loop, no test of i) */
     for (i = 0; i < MS20_K35_ITER; i++) {           /* Newton, from the last sample's answer */
-        float be, F, D;
+        float be, F, D, de;
         if (i) {                                    /* (the step's exponential from the last: see above) */
-            if (fresh || d > 0.125f || d < -0.125f) e = ms_exp2(x * 1.442695f);
+            if (fresh || d > 0.25f || d < -0.25f) e = ms_exp2(x * 1.442695f);
             else { float g = -d; e *= 1.f + g * (1.f + g * (0.5f + g * (1.f / 6.f + g * (1.f / 24.f + g * (1.f / 120.f))))); }
         }
         be = lb * (e * e);
         F = e * (la * x - lc) + (be - lb);
         D = e * la + (be + lb);
-        d = ms_clamp(F / (D > lq * e ? D : lq * e), -4.f, 4.f);
-        x -= d;
+        de = D > lq * e ? D : lq * e;
+        if (i == MS20_K35_ITER - 1) {               /* last step: combine 1/de and 1/L into one division */
+            float inv = 1.f / (de * L);
+            d = ms_clamp(F * (L * inv), -4.f, 4.f);
+            x -= d;
+            t = (c + ga * x) * (de * inv);
+        } else {
+            d = ms_clamp(F / de, -4.f, 4.f);
+            x -= d;
+        }
     }
-    if (x > 22.f || x < -22.f || d > 0.125f || d < -0.125f) {
+    if (x > 22.f || x < -22.f || d > 0.25f || d < -0.25f) {
         x = ms_clamp(x, -22.f, 22.f);
         f->e = ms_exp2(x * 1.442695f);
     } else {
         d = -d;
         f->e = e * (1.f + d * (1.f + d * (0.5f + d * (1.f / 6.f + d * (1.f / 24.f + d * (1.f / 120.f))))));
     }
-    t = (c + ga * x) / L;                           /* (the network's equation holds exactly, whatever x's last digit) */
     dv = q2 * t;                                    /* dv = (c + ga x) / al */
     vb = s2p + dv;
     y = vb + K35_NVT * x;
@@ -409,13 +433,12 @@ static inline FM1_HOT __attribute__((always_inline)) float ms20_k35(ms20_k35_t *
 /* ---- oscillators: a 32-bit phase, polyBLEP at the steps */
 static inline FM1_HOT float ms_blep(uint32_t ph, uint32_t inc)   /* the correction around a step at phase 0 */
 {
-    float t, dt = (float)(inc >> 8);
     if (ph < inc) {
-        t = (float)(ph >> 8) / dt;
+        float t = (float)(ph >> 8) / (float)(inc >> 8);
         return t + t - t * t - 1.f;
     }
     if (ph > 0u - inc) {
-        t = ((float)(ph >> 8) - 16777216.f) / dt;
+        float t = ((float)(ph >> 8) - 16777216.f) / (float)(inc >> 8);
         return t * t + t + t + 1.f;
     }
     return 0.f;
@@ -605,6 +628,7 @@ static inline FM1_HOT ms_dr_t ms_d1555_r(float r)
     ms_dr_t d;
     float rho = r * (D1555_IS / D1555_NVT);
     d.r = r;
+    d.ir = 1.f / r;
     d.lr = ms_ln(rho);
     d.tr = d.lr + rho;
     return d;
@@ -622,26 +646,148 @@ static inline FM1_HOT __attribute__((always_inline)) float ms_d1555t(float a, co
     s = q - (float)(int32_t)q;
     return D1555_NVT * (c[0] + s * (c[1] + s * (c[2] + s * c[3])) - d->lr);
 }
-static FM1_HOTDATA const float MS20_VCA[258] = {
-    -40.000f, -25.980f, -23.469f, -21.184f, -18.941f, -16.706f, -14.475f, -12.253f, -10.065f, -8.011f, -6.310f,
-    -5.094f, -4.259f, -3.661f, -3.207f, -2.846f, -2.549f, -2.298f, -2.080f, -1.889f, -1.719f, -1.565f, -1.425f,
-    -1.297f, -1.179f, -1.069f, -0.967f, -0.871f, -0.781f, -0.697f, -0.616f, -0.540f, -0.467f, -0.398f, -0.332f,
-    -0.269f, -0.208f, -0.150f, -0.094f, -0.040f, 0.013f, 0.063f, 0.112f, 0.159f, 0.204f, 0.249f, 0.292f, 0.334f,
-    0.374f, 0.414f, 0.452f, 0.490f, 0.526f, 0.562f, 0.597f, 0.631f, 0.664f, 0.697f, 0.729f, 0.760f, 0.790f, 0.820f,
-    0.849f, 0.878f, 0.906f, 0.934f, 0.961f, 0.987f, 1.014f, 1.039f, 1.065f, 1.089f, 1.114f, 1.138f, 1.161f, 1.184f,
-    1.207f, 1.230f, 1.252f, 1.274f, 1.295f, 1.317f, 1.337f, 1.358f, 1.378f, 1.398f, 1.418f, 1.438f, 1.457f, 1.476f,
-    1.495f, 1.513f, 1.531f, 1.549f, 1.567f, 1.585f, 1.602f, 1.619f, 1.636f, 1.653f, 1.670f, 1.686f, 1.702f, 1.718f,
-    1.734f, 1.750f, 1.766f, 1.781f, 1.796f, 1.811f, 1.826f, 1.841f, 1.855f, 1.870f, 1.884f, 1.898f, 1.912f, 1.926f,
-    1.940f, 1.954f, 1.967f, 1.981f, 1.994f, 2.007f, 2.020f, 2.033f, 2.046f, 2.058f, 2.071f, 2.083f, 2.096f, 2.108f,
-    2.120f, 2.132f, 2.144f, 2.156f, 2.168f, 2.179f, 2.191f, 2.203f, 2.214f, 2.225f, 2.236f, 2.248f, 2.259f, 2.270f,
-    2.280f, 2.291f, 2.302f, 2.313f, 2.323f, 2.334f, 2.344f, 2.354f, 2.365f, 2.375f, 2.385f, 2.395f, 2.405f, 2.415f,
-    2.425f, 2.434f, 2.444f, 2.454f, 2.463f, 2.473f, 2.482f, 2.492f, 2.501f, 2.510f, 2.520f, 2.529f, 2.538f, 2.547f,
-    2.556f, 2.565f, 2.574f, 2.583f, 2.591f, 2.600f, 2.609f, 2.617f, 2.626f, 2.634f, 2.643f, 2.651f, 2.660f, 2.668f,
-    2.676f, 2.684f, 2.693f, 2.701f, 2.709f, 2.717f, 2.725f, 2.733f, 2.741f, 2.749f, 2.756f, 2.764f, 2.772f, 2.780f,
-    2.787f, 2.795f, 2.802f, 2.810f, 2.817f, 2.825f, 2.832f, 2.840f, 2.847f, 2.854f, 2.862f, 2.869f, 2.876f, 2.883f,
-    2.890f, 2.898f, 2.905f, 2.912f, 2.919f, 2.926f, 2.932f, 2.939f, 2.946f, 2.953f, 2.960f, 2.967f, 2.973f, 2.980f,
-    2.987f, 2.993f, 3.000f, 3.007f, 3.013f, 3.020f, 3.026f, 3.033f, 3.039f, 3.045f, 3.052f, 3.058f, 3.064f, 3.071f,
-    3.077f, 3.083f, 3.089f, 3.096f, 3.102f, 3.108f, 3.114f, 3.120f, 3.126f, 3.132f, 3.138f, 3.144f, 3.150f, 3.150f};
+#define MS_CUT_LO -6.47639374f
+#define MS_CUT_HI 6.93464171f
+#define MS_CUT_SC 9.54437861f
+#define MS_CUT_TLO 2.00000003e-04f
+#define MS_CUT_THI 2.57215162f
+static FM1_HOTDATA const float MS20_CUT[512] = { /* tan(pi*g(f)/fs) on [MS_CUT_LO, MS_CUT_HI], 128 Hermite cubics */
+    2.00000009e-4f, 1.45236345e-5f, 5.27062014e-7f, 1.32343478e-8f, 2.15063934e-4f, 1.56174610e-5f, 5.66750600e-7f,
+    1.42305652e-8f, 2.31262369e-4f, 1.67936541e-5f, 6.09426706e-7f, 1.53017208e-8f, 2.48680764e-4f, 1.80584120e-5f,
+    6.55315205e-7f, 1.64534431e-8f, 2.67410942e-4f, 1.94184031e-5f, 7.04657509e-7f, 1.76917911e-8f, 2.87551695e-4f,
+    2.08807942e-5f, 7.57713565e-7f, 1.90232452e-8f, 3.09209223e-4f, 2.24532905e-5f, 8.14762529e-7f, 2.04548130e-8f,
+    3.32497730e-4f, 2.41441794e-5f, 8.76104593e-7f, 2.19940013e-8f, 3.57540004e-4f, 2.59623721e-5f, 9.42062570e-7f,
+    2.36488660e-8f, 3.84468090e-4f, 2.79174437e-5f, 1.01298338e-6f, 2.54281023e-8f, 4.13423957e-4f, 3.00196934e-5f,
+    1.08923996e-6f, 2.73410521e-8f, 4.44560224e-4f, 3.22801970e-5f, 1.17123329e-6f, 2.93977003e-8f, 4.78041038e-4f,
+    3.47108580e-5f, 1.25939437e-6f, 3.16088311e-8f, 5.14042913e-4f, 3.73244729e-5f, 1.35418634e-6f, 3.39859909e-8f,
+    5.52755548e-4f, 4.01348043e-5f, 1.45610727e-6f, 3.65416142e-8f, 5.94382989e-4f, 4.31566441e-5f, 1.56569240e-6f,
+    3.92890662e-8f, 6.39144622e-4f, 4.64058940e-5f, 1.68351676e-6f, 4.22426893e-8f, 6.87276304e-4f, 4.98996560e-5f,
+    1.81019891e-6f, 4.54178917e-8f, 7.39031530e-4f, 5.36563093e-5f, 1.94640324e-6f, 4.88311755e-8f, 7.94683117e-4f,
+    5.76956081e-5f, 2.09284372e-6f, 5.25003863e-8f, 8.54524027e-4f, 6.20387946e-5f, 2.25028793e-6f, 5.64445806e-8f,
+    9.18869569e-4f, 6.67087079e-5f, 2.41956036e-6f, 6.06842363e-8f, 9.88058513e-4f, 7.17298753e-5f, 2.60154707e-6f,
+    6.52413732e-8f, 1.06245524e-3f, 7.71286941e-5f, 2.79720052e-6f, 7.01395990e-8f, 1.14245119e-3f, 8.29335186e-5f,
+    3.00754323e-6f, 7.54042802e-8f, 1.22846768e-3f, 8.91748132e-5f, 3.23367431e-6f, 8.10626233e-8f, 1.32095721e-3f,
+    9.58853489e-5f, 3.47677428e-6f, 8.71438175e-8f, 1.42040651e-3f, 1.03100334e-4f, 3.73811167e-6f, 9.36792262e-8f,
+    1.52733864e-3f, 1.10857596e-4f, 4.01904799e-6f, 1.00702458e-7f, 1.64231600e-3f, 1.19197801e-4f, 4.32104707e-6f,
+    1.08249630e-7f, 1.76594313e-3f, 1.28164640e-4f, 4.64567893e-6f, 1.16359274e-7f, 1.89886976e-3f, 1.37805080e-4f,
+    4.99463158e-6f, 1.25072901e-7f, 2.04179459e-3f, 1.48169565e-4f, 5.36971584e-6f, 1.34435041e-7f, 2.19546817e-3f,
+    1.59312302e-4f, 5.77287665e-6f, 1.44493185e-7f, 2.36069784e-3f, 1.71291525e-4f, 6.20620131e-6f, 1.55298380e-7f,
+    2.53835088e-3f, 1.84169825e-4f, 6.67193035e-6f, 1.66905309e-7f, 2.72935955e-3f, 1.98014401e-4f, 7.17246803e-6f,
+    1.79372478e-7f, 2.93472596e-3f, 2.12897459e-4f, 7.71039413e-6f, 1.92762556e-7f, 3.15552647e-3f, 2.28896533e-4f,
+    8.28847715e-6f, 2.07142676e-7f, 3.39291850e-3f, 2.46094918e-4f, 8.90968477e-6f, 2.22584347e-7f, 3.64814582e-3f,
+    2.64582050e-4f, 9.57720204e-6f, 2.39164279e-7f, 3.92254442e-3f, 2.84453941e-4f, 1.02944423e-5f, 2.56964569e-7f,
+    4.21754969e-3f, 3.05813708e-4f, 1.10650653e-5f, 2.76072655e-7f, 4.53470461e-3f, 3.28772061e-4f, 1.18929929e-5f,
+    2.96582016e-7f, 4.87566600e-3f, 3.53447802e-4f, 1.27824287e-5f, 3.18592726e-7f, 5.24221500e-3f, 3.79968435e-4f,
+    1.37378747e-5f, 3.42210910e-7f, 5.63626317e-3f, 4.08470805e-4f, 1.47641513e-5f, 3.67550456e-7f, 6.05986593e-3f,
+    4.39101772e-4f, 1.58664207e-5f, 3.94731956e-7f, 6.51522866e-3f, 4.72018815e-4f, 1.70502099e-5f, 4.23884615e-7f,
+    7.00472156e-3f, 5.07390883e-4f, 1.83214270e-5f, 4.55144999e-7f, 7.53088901e-3f, 5.45399147e-4f, 1.96863966e-5f,
+    4.88659168e-7f, 8.09646305e-3f, 5.86237933e-4f, 2.11518764e-5f, 5.24581935e-7f, 8.70437734e-3f, 6.30115450e-4f,
+    2.27250912e-5f, 5.63077379e-7f, 9.35778115e-3f, 6.77254866e-4f, 2.44137555e-5f, 6.04320064e-7f, 1.00600543e-2f,
+    7.27895298e-4f, 2.62261092e-5f, 6.48494620e-7f, 1.08148241e-2f, 7.82293035e-4f, 2.81709490e-5f, 6.95796473e-7f,
+    1.16259838e-2f, 8.40722292e-4f, 3.02576500e-5f, 7.46432590e-7f, 1.24977101e-2f, 9.03476903e-4f, 3.24962130e-5f,
+    8.00620967e-7f, 1.34344846e-2f, 9.70871188e-4f, 3.48972972e-5f, 8.58592500e-7f, 1.44411111e-2f, 1.04324159e-3f,
+    3.74722440e-5f, 9.20589514e-7f, 1.55227454e-2f, 1.12094788e-3f, 4.02331316e-5f, 9.86867917e-7f, 1.66849140e-2f,
+    1.20437471e-3f, 4.31927983e-5f, 1.05769618e-6f, 1.79335382e-2f, 1.29393337e-3f, 4.63648903e-5f, 1.13335727e-6f,
+    1.92749705e-2f, 1.39006320e-3f, 4.97639048e-5f, 1.21414587e-6f, 2.07160115e-2f, 1.49323349e-3f, 5.34052233e-5f,
+    1.30037301e-6f, 2.22639497e-2f, 1.60394504e-3f, 5.73051584e-5f, 1.39236329e-6f, 2.39265934e-2f, 1.72273244e-3f,
+    6.14809906e-5f, 1.49045547e-6f, 2.57122964e-2f, 1.85016578e-3f, 6.59510333e-5f, 1.59500394e-6f, 2.76300088e-2f,
+    1.98685285e-3f, 7.07346408e-5f, 1.70637963e-6f, 2.96893027e-2f, 2.13344139e-3f, 7.58522947e-5f, 1.82496774e-6f,
+    3.19004208e-2f, 2.29062070e-3f, 8.13256338e-5f, 1.95117150e-6f, 3.42743173e-2f, 2.45912559e-3f, 8.71774973e-5f,
+    2.08541496e-6f, 3.68227065e-2f, 2.63973675e-3f, 9.34319978e-5f, 2.22813787e-6f, 3.95581052e-2f, 2.83328514e-3f,
+    1.00114579e-4f, 2.37980430e-6f, 4.24938835e-2f, 3.04065389e-3f, 1.07252061e-4f, 2.54090310e-6f, 4.56443317e-2f,
+    3.26278061e-3f, 1.14872724e-4f, 2.71195040e-6f, 4.90246974e-2f, 3.50066181e-3f, 1.23006423e-4f, 2.89349759e-6f,
+    5.26512563e-2f, 3.75535525e-3f, 1.31684646e-4f, 3.08613585e-6f, 5.65413833e-2f, 4.02798317e-3f, 1.40940640e-4f,
+    3.29050317e-6f, 6.07135966e-2f, 4.31973580e-3f, 1.50809588e-4f, 3.50730420e-6f, 6.51876479e-2f, 4.63187695e-3f,
+    1.61328775e-4f, 3.73730927e-6f, 6.99845925e-2f, 4.96574631e-3f, 1.72537795e-4f, 3.98138718e-6f, 7.51268566e-2f,
+    5.32276602e-3f, 1.84478835e-4f, 4.24052814e-6f, 8.06383416e-2f, 5.70444530e-3f, 1.97197049e-4f, 4.51586084e-6f,
+    8.65445063e-2f, 6.11238694e-3f, 2.10740967e-4f, 4.80869903e-6f, 9.28724408e-2f, 6.54829480e-3f, 2.25163079e-4f,
+    5.12059432e-6f, 9.96510163e-2f, 7.01398309e-3f, 2.40520472e-4f, 5.45337662e-6f, 1.06910974e-1f, 7.51138385e-3f,
+    2.56875734e-4f, 5.80923961e-6f, 1.14685044e-1f, 8.04256368e-3f, 2.74298014e-4f, 6.19081584e-6f, 1.23008095e-1f,
+    8.60973168e-3f, 2.92864308e-4f, 6.60130036e-6f, 1.31917298e-1f, 9.21526458e-3f, 3.12661199e-4f, 7.04455260e-6f,
+    1.41452268e-1f, 9.86171979e-3f, 3.33786826e-4f, 7.52528240e-6f, 1.51655301e-1f, 1.05518699e-2f, 3.56353354e-4f,
+    8.04922547e-6f, 1.62571564e-1f, 1.12887239e-2f, 3.80490208e-4f, 8.62338129e-6f, 1.74249411e-1f, 1.20755751e-2f,
+    4.06347623e-4f, 9.25629774e-6f, 1.86740577e-1f, 1.29160387e-2f, 4.34101472e-4f, 9.95841310e-6f, 2.00100690e-1f,
+    1.38141168e-2f, 4.63958859e-4f, 1.07424758e-5f, 2.14389503e-1f, 1.47742620e-2f, 4.96165012e-4f, 1.16240772e-5f,
+    2.29671553e-1f, 1.58014651e-2f, 5.31011727e-4f, 1.26222667e-5f, 2.46016651e-1f, 1.69013552e-2f, 5.68847929e-4f,
+    1.37603620e-5f, 2.63500601e-1f, 1.80803314e-2f, 6.10092073e-4f, 1.50669011e-5f, 2.82206118e-1f, 1.93457156e-2f,
+    6.55248121e-4f, 1.65769270e-5f, 3.02223653e-1f, 2.07059439e-2f, 7.04924634e-4f, 1.83335287e-5f, 3.23652834e-1f,
+    2.21707933e-2f, 7.59859220e-4f, 2.03898398e-5f, 3.46603900e-1f, 2.37516817e-2f, 8.20948160e-4f, 2.28116842e-5f,
+    3.71199340e-1f, 2.54620127e-2f, 8.89284362e-4f, 2.56809581e-5f, 3.97576302e-1f, 2.73176245e-2f, 9.66205436e-4f,
+    2.91001106e-5f, 4.25889254e-1f, 2.93373354e-2f, 1.05335505e-3f, 3.31981028e-5f, 4.56313133e-1f, 3.15436386e-2f,
+    1.15276186e-3f, 3.81385653e-5f, 4.89047676e-1f, 3.39635797e-2f, 1.26694283e-3f, 4.41307784e-5f, 5.24322331e-1f,
+    3.66298556e-2f, 1.39903906e-3f, 5.14448584e-5f, 5.62402666e-1f, 3.95822711e-2f, 1.55299716e-3f, 6.04329362e-5f,
+    6.03598356e-1f, 4.28695641e-2f, 1.73381309e-3f, 7.15593123e-5f, 6.48273289e-1f, 4.65518683e-2f, 1.94786536e-3f,
+    8.54434693e-5f, 6.96858466e-1f, 5.07039279e-2f, 2.20337557e-3f, 1.02922691e-4f, 7.49868691e-1f, 5.54194488e-2f,
+    2.51105498e-3f, 1.25144972e-4f, 8.07924330e-1f, 6.08169921e-2f, 2.88502499e-3f, 1.53708737e-4f, 8.71780097e-1f,
+    6.70481697e-2f, 3.34414886e-3f, 1.90877559e-4f, 9.42363262e-1f, 7.43090957e-2f, 3.91399674e-3f, 2.39917135e-4f,
+    1.02082634e+0f, 8.28568414e-2f, 4.62979963e-3f, 3.05637164e-4f, 1.10861862e+0f, 9.30333585e-2f, 5.54098934e-3f,
+    3.95286072e-4f, 1.20758820e+0f, 1.05301194e-1f, 6.71834918e-3f, 5.20074042e-4f, 1.32012784e+0f, 1.20298110e-1f,
+    8.26558843e-3f, 6.97854150e-4f, 1.44938934e+0f, 1.38922855e-1f, 1.03386641e-2f, 9.58029937e-4f, 1.59960890e+0f,
+    1.62474275e-1f, 1.31791793e-2f, 1.35094777e-3f, 1.77661335e+0f, 1.92885473e-1f, 1.71744879e-2f, 1.96682941e-3f,
+    1.98864007e+0f, 2.33134940e-1f, 2.29709577e-2f, 2.97634420e-3f, 2.24772239e+0f, 2.88005888e-1f, 3.16992179e-2f,
+    4.72418731e-3f};
+static inline FM1_HOT __attribute__((always_inline)) float ms20_cut_t(float f)
+{
+    float q, s;
+    const float *c;
+    if (f <= MS_CUT_LO) return MS_CUT_TLO * MS20_K35_P;
+    if (f >= MS_CUT_HI) return MS_CUT_THI * MS20_K35_P;
+    q = (f - MS_CUT_LO) * MS_CUT_SC;
+    c = MS20_CUT + 4 * (int32_t)q;
+    s = q - (float)(int32_t)q;
+    return (c[0] + s * (c[1] + s * (c[2] + s * c[3]))) * MS20_K35_P;
+}
+static FM1_HOTDATA const float MS20_MVCA[256] = { /* photocell gain on [0, 0.06] (32) + [0.06, 1.50] (32) Hermite cubics */
+    0.00000000e+0f, 4.31752036e-4f, -2.74396851e-4f, 2.74396851e-4f, 4.31752036e-4f, 7.06148916e-4f, 1.88924052e-4f,
+    -2.59542721e-5f, 1.30087079e-3f, 1.00613420e-3f, 1.14683891e-4f, -1.14736258e-5f, 2.41021533e-3f, 1.20108109e-3f,
+    8.11013088e-5f, -6.54010773e-6f, 3.68585763e-3f, 1.34366343e-3f, 6.17812257e-5f, -4.23201982e-6f, 5.08707017e-3f,
+    1.45452982e-3f, 4.92200670e-5f, -2.95866880e-6f, 6.58786157e-3f, 1.54409395e-3f, 4.04138846e-5f, -2.17990828e-6f,
+    8.17018934e-3f, 1.61838194e-3f, 3.39139951e-5f, -1.66853113e-6f, 9.82081704e-3f, 1.68120442e-3f, 2.89328073e-5f,
+    -1.31472143e-6f, 1.15296394e-2f, 1.73512578e-3f, 2.50044359e-5f, -1.05990830e-6f, 1.32887093e-2f, 1.78195501e-3f,
+    2.18353834e-5f, -8.70456574e-7f, 1.50916297e-2f, 1.82301435e-3f, 1.92314837e-5f, -7.25903988e-7f, 1.69331487e-2f,
+    1.85929961e-3f, 1.70591557e-5f, -6.13211000e-7f, 1.88088957e-2f, 1.89157831e-3f, 1.52234979e-5f, -5.23745314e-7f,
+    2.07151733e-2f, 1.92045409e-3f, 1.36552608e-5f, -4.51606326e-7f, 2.26488300e-2f, 1.94640981e-3f, 1.23027457e-5f,
+    -3.92649582e-7f, 2.46071499e-2f, 1.96983735e-3f, 1.11265945e-5f, -3.43895096e-7f, 2.65877713e-2f, 1.99105870e-3f,
+    1.00963316e-5f, -3.03155872e-7f, 2.85886228e-2f, 2.01034197e-3f, 9.18800379e-6f, -2.68797891e-7f, 3.06078829e-2f,
+    2.02791160e-3f, 8.38253345e-6f, -2.39580686e-7f, 3.26439366e-2f, 2.04395805e-3f, 7.66454741e-6f, -2.14549047e-7f,
+    3.46953459e-2f, 2.05864338e-3f, 7.02152465e-6f, -1.92958041e-7f, 3.67608182e-2f, 2.07210751e-3f, 6.44317015e-6f,
+    -1.74219934e-7f, 3.88391949e-2f, 2.08447129e-3f, 5.92094648e-6f, -1.57866154e-7f, 4.09294292e-2f, 2.09583947e-3f,
+    5.44771683e-6f, -1.43519571e-7f, 4.30305712e-2f, 2.10630451e-3f, 5.01747127e-6f, -1.30873929e-7f, 4.51417640e-2f,
+    2.11594673e-3f, 4.62511753e-6f, -1.19678603e-7f, 4.72622141e-2f, 2.12483783e-3f, 4.26631186e-6f, -1.09726855e-7f,
+    4.93912101e-2f, 2.13304139e-3f, 3.93733080e-6f, -1.00847082e-7f, 5.15280887e-2f, 2.14061351e-3f, 3.63496224e-6f,
+    -9.28958599e-8f, 5.36722429e-2f, 2.14760471e-3f, 3.35642540e-6f, -8.57526388e-8f, 5.58231175e-2f, 2.15406041e-3f,
+    3.09929965e-6f, -7.93155124e-8f, 5.79801984e-2f, 5.18405028e-2f, 1.42427324e-3f, -5.02192765e-4f, 1.10742785e-1f,
+    5.31824715e-2f, 2.79546512e-5f, -1.37326555e-4f, 1.63815886e-1f, 5.28264008e-2f, -3.63225758e-4f, -4.55526933e-5f,
+    2.16233507e-1f, 5.19632921e-2f, -4.93896019e-4f, -1.39510948e-5f, 2.67688960e-1f, 5.09336479e-2f, -5.33588231e-4f,
+    -1.29548710e-6f, 3.18087727e-1f, 4.98625822e-2f, -5.36579522e-4f, 4.12125974e-6f, 3.67417842e-1f, 4.88017872e-2f,
+    -5.23811090e-4f, 6.42542363e-6f, 4.15702254e-1f, 4.77734432e-2f, -5.04341966e-4f, 7.28917348e-6f, 4.62978631e-1f,
+    4.67866249e-2f, -4.82380419e-4f, 7.45859325e-6f, 5.09290338e-1f, 4.58442420e-2f, -4.59959236e-4f, 7.29001067e-6f,
+    5.54681897e-1f, 4.49461937e-2f, -4.38068702e-4f, 6.96188727e-6f, 5.99196970e-1f, 4.40909415e-2f, -4.17175528e-4f,
+    6.56637212e-6f, 6.42877340e-1f, 4.32762876e-2f, -3.97475698e-4f, 6.15171894e-6f, 6.85762286e-1f, 4.24997918e-2f,
+    -3.79023346e-4f, 5.74306114e-6f, 7.27888823e-1f, 4.17589732e-2f, -3.61798651e-4f, 5.35304707e-6f, 7.69291341e-1f,
+    4.10514362e-2f, -3.45744687e-4f, 4.98748204e-6f, 8.10002029e-1f, 4.03749086e-2f, -3.30787618e-4f, 4.64840650e-6f,
+    8.50050807e-1f, 3.97272781e-2f, -3.16847611e-4f, 4.33581272e-6f, 8.89465570e-1f, 3.91065925e-2f, -3.03845096e-4f,
+    4.04861066e-6f, 9.28272367e-1f, 3.85110490e-2f, -2.91703822e-4f, 3.78518575e-6f, 9.66495454e-1f, 3.79389971e-2f,
+    -2.80352484e-4f, 3.54370923e-6f, 1.00415766e+0f, 3.73889208e-2f, -2.69725191e-4f, 3.32231730e-6f, 1.04128015e+0f,
+    3.68594378e-2f, -2.59761728e-4f, 3.11920621e-6f, 1.07788301e+0f, 3.63492742e-2f, -2.50407262e-4f, 2.93268317e-6f,
+    1.11398482e+0f, 3.58572565e-2f, -2.41612070e-4f, 2.76118681e-6f, 1.14960313e+0f, 3.53823155e-2f, -2.33331084e-4f,
+    2.60329421e-6f, 1.18475473e+0f, 3.49234641e-2f, -2.25523545e-4f, 2.45771730e-6f, 1.21945512e+0f, 3.44797894e-2f,
+    -2.18152520e-4f, 2.32329671e-6f, 1.25371909e+0f, 3.40504535e-2f, -2.11184553e-4f, 2.19898993e-6f, 1.28756058e+0f,
+    3.36346813e-2f, -2.04589334e-4f, 2.08386314e-6f, 1.32099283e+0f, 3.32317539e-2f, -1.98339330e-4f, 1.97707823e-6f,
+    1.35402811e+0f, 3.28410082e-2f, -1.92409556e-4f, 1.87788476e-6f};
+static inline FM1_HOT __attribute__((always_inline)) float ms20_mvca_g(float x)
+{
+    float q, s;
+    const float *c;
+    if (x <= 1e-6f) return 0.f;
+    q = x < 0.06f ? x * (32.f / 0.06f) : 32.f + (x - 0.06f) * (32.f / 1.44f);
+    c = MS20_MVCA + 4 * (int32_t)q;
+    s = q - (float)(int32_t)q;
+    return c[0] + s * (c[1] + s * (c[2] + s * c[3]));
+}
+/* VCA base equation solved via MS20_LW (Lambert W): rho = (RB + RTH) * (Is / M) / VT = 1.723850e-7 */
+#define VCA_LRHO (-15.57353563f)
+#define VCA_TR (-15.57353546f)
 
 /* ---- the noise generator (KLM-128, NOISE GENERATOR, top left of the diagram)
  * +15 V -> R31 100 k -> C5 10 uF / 16 V to ground -> R32 1 M -> TR3 (2SC644R): its emitter-base junction held in reverse
@@ -695,33 +841,26 @@ static FM1_HOTDATA const float MS20_VCA[258] = {
 #define NZ_R35 6.8e3f
 #define NZ_R28 220e3f
 #define NZ_C2 0.022e-6f
-static FM1_HOT void ms20_noise_init(ms20_t *s)
-{
-    float vc = (15.f * NZ_R33 + (NZ_H + 1.f) * NZ_R34 * NZ_VBE) / (NZ_R33 + (NZ_H + 1.f) * NZ_R34);
-    float gm = NZ_H * (vc - NZ_VBE) / NZ_R33 * (1.f / 0.02585f);
-    float gpi = gm / NZ_H, cpi = gm * (1.f / (6.2831853f * NZ_FT)) - NZ_COB;
-    float gp = gpi + 1.f / NZ_R32, gl = 1.f / NZ_R34 + 1.f / NZ_R36, rp = 1.f / gp, rl = 1.f / gl;
-    float c0 = (gl + gp + gm) / NZ_R33 + gl * gp;
-    float c1 = (NZ_C7 + NZ_COB) * (gl + gp + gm) + cpi * (1.f / NZ_R33 + gl);
-    float zo = 1.f / (1.f / NZ_R34 + (1.f + gm * rp) / (NZ_R33 + rp));       /* the stage's output resistance */
-    float zi = 1.f / (gpi + (1.f + gm * rl) / (NZ_R33 + rl));               /* and its input resistance */
-    float k = ms_tan(c0 / c1 * (0.5f / MS_FS));                             /* tan(pi fp / fs), fp = c0 / (2 pi c1) */
-    float k8 = ms_tan(0.5f / (MS_FS * NZ_C8 * (NZ_R36 + zo))), k6 = ms_tan(0.5f / (MS_FS * NZ_C6 * (NZ_R32 + zi)));
-    s->nz_gp = k / (1.f + k);
-    s->nz_g8 = k8 / (1.f + k8);
-    s->nz_g6 = k6 / (1.f + k6);
-    s->nz_g = 1.25f * ms_exp2(0.5f * ms_log2((1.f + k) / k));
-    k = ms_tan(0.5f / (MS_FS * NZ_R28 * NZ_C2));                           /* the pink filter's pole */
-    s->nz_gk = k / (1.f + k);
-}
-/* a sample of it, volts at IC4 pin 7: white -> TR2's pole -> C8 -> C6 (all linear, so their order is no matter) */
+/* Pole coefficients and level scaling derived from NZ_R32..NZ_C2 above (verified by tools/gen_luts.py --check).
+ * A sample of it, volts at IC4 pin 7: white -> TR2's pole -> C8 -> C6 (all linear, so their order is no matter) */
+#define NZ_GP 1.28318029e-01f                       /* TR2 low-pass pole: k / (1 + k) */
+#define NZ_G8 4.48137609e-05f                       /* C8 high-pass pole */
+#define NZ_G6 5.64290617e-06f                       /* C6 high-pass pole */
+#define NZ_G  3.48952387e+00f                       /* noise level scaling (5 V p-p rms) */
+#define NZ_GK 1.16989768e-03f                       /* pink filter pole */
 static inline FM1_HOT float ms20_noise(ms20_t *s)
 {
-    float x = (ms_noise(&s->rng) + ms_noise(&s->rng)) * s->nz_g, v, y;
+    uint32_t r = s->rng;
+    int32_t a, b;
+    float x, v, y;
     float *z = s->nz_z;
-    v = (x - z[0]) * s->nz_gp; y = v + z[0]; z[0] = y + v;           /* low-pass, TR2 */
-    v = (y - z[1]) * s->nz_g8; x = v + z[1]; z[1] = x + v; y -= x;   /* high-pass, C8 */
-    v = (y - z[2]) * s->nz_g6; x = v + z[2]; z[2] = x + v;           /* high-pass, C6 */
+    r ^= r << 13; r ^= r >> 17; r ^= r << 5; a = (int32_t)r;
+    r ^= r << 13; r ^= r >> 17; r ^= r << 5; b = (int32_t)r;
+    s->rng = r;
+    x = (float)((a >> 1) + (b >> 1)) * (NZ_G * (2.f / 2147483648.f));
+    v = (x - z[0]) * NZ_GP; y = v + z[0]; z[0] = y + v;           /* low-pass, TR2 */
+    v = (y - z[1]) * NZ_G8; x = v + z[1]; z[1] = x + v; y -= x;   /* high-pass, C8 */
+    v = (y - z[2]) * NZ_G6; x = v + z[2]; z[2] = x + v;           /* high-pass, C6 */
     return y - x;
 }
 
@@ -915,7 +1054,7 @@ static inline FM1_HOT void eg1_delay(float *c39, uint8_t *e1g, uint32_t g1, floa
     else
         y = eg_diode(dl, *c39 * (1.f / EG_R194) + vo * (1.f / EG_R11M));
     *c39 += (y - *c39) * (1.f / (EG_R194 * EG_C39 * MS_FS));
-    *e1g = (uint8_t)((y * 10e6f + vo * 1e6f) * (1.f / EG_R11M) > EG_VTH);
+    *e1g = (uint8_t)(y > (*e1g ? 6.75f : 8.25f));
 }
 /* EG2's edge pulse (see EG_C40). Q22's collector, n1, is high while triggered (g2): C43 into R191 and D28 + R192 (D28
  * as at the 7.5 uA where pin 13 turns); returns the pulse, pin 13 over 7.5 V */
@@ -969,7 +1108,6 @@ static FM1_HOT void ms20_init(ms20_t *s)
     uint8_t *b = (uint8_t *)s;
     for (i = 0; i < sizeof *s; i++)
         b[i] = 0;
-    ms20_noise_init(s);
     s->rng = 0x2F6E2B1u;
     s->cv = 0.f;                                    /* C6, the keyboard's hold capacitor, discharged: no key yet */
     s->kt13 = s->kt17 = s->kt18 = KT_VSAT;          /* no key: IC13 high, C17 charged to it, IC18 high (TRIG OUT +5 V) */
@@ -979,7 +1117,7 @@ static FM1_HOT void ms20_init(ms20_t *s)
     s->fm_y = 1.f;
     s->hp_t = s->lp_t = 0.01f;
     s->hp_t2 = s->lp_t2 = 0.01f * (1.f / MS20_K35_R);
-    s->hp.e = s->lp.e = 1.f;                        /* (x 0) */
+    s->hp.e = s->lp.e = s->vca_e = 1.f;             /* (x 0, w 0) */
     s->hp_f = s->lp_f = s->vca_vx = s->mvca_c = s->d22_a = s->d22_rg = -1e30f;   /* (none yet) */
     for (i = 0; i < 4u; i++) s->blk_k[i] = -1e30f;
     s->esp_ic1 = KT_VSAT;                           /* the ESP at rest: IC1b high (TRIG OUT +5 V) */
@@ -1360,7 +1498,7 @@ static FM1_HOT float ms20_rterm(uint32_t d, const ms20_patch_t *pt)
 static FM1_HOTDATA const uint8_t MS_DSRC[3] = {SRC_KBD_TRIG, SRC_MG_RECT, SRC_ESP_TRIG};   /* the diode outputs: D11, D14, D1 */
 static FM1_HOTDATA const float MS_DRK[3][2] = {{KT_R82, KT_K81}, {MG_R145, MG_K146}, {ESP_R9, ESP_K34}};   /* (ms20_dout's rd, k) */
 /* the sets with every diode off (D11, D14, D1: ms20_nsw_t), and in sw what it takes to sum a set again (ms20_nets_row) */
-static FM1_HOT void ms20_nets(ms20_nets_t *nt, ms20_nsw_t *sw, const ms20_patch_t *pt, uint32_t btn, float wheel_v)
+static FM1_HOT __attribute__((noinline)) void ms20_nets(ms20_nets_t *nt, ms20_nsw_t *sw, const ms20_patch_t *pt, uint32_t btn, float wheel_v)
 {
     uint8_t root[MS_NJACK], used[MS_NJACK], id[MS_NJACK];
     uint32_t i, j;
@@ -1469,6 +1607,7 @@ static FM1_HOT void ms20_nets(ms20_nets_t *nt, ms20_nsw_t *sw, const ms20_patch_
         for (i = 0; i < MS_NJACK; i++) if (sw->jnet[i] != 255u) sw->jnet[i] = nid[sw->jnet[i]];
         for (i = 0; i < MS_NSRC; i++) if (nt->onet[i] != 255u) nt->onet[i] = nid[nt->onet[i]];
         for (i = 1; i < MS_NDST; i++) if (nt->plug[i]) nt->net[i] = nid[nt->net[i]];
+        for (i = 0; i < nt->n1; i++) { nt->w1[i] = nt->w[i][1]; nt->o1[i] = nt->out[i][1]; }
     }
 }
 /* set k (its jacks in order: js, nj) with the diodes in state d (bits 1 D11, 2 D14, 4 D1) and the switch closed or not
@@ -1509,13 +1648,21 @@ static FM1_HOT void ms20_nets_sel(ms20_t *s, uint32_t d)
         uint32_t m = sw->row[j];
         nt->c[m] = sw->c[d][j];
         for (q = 0; q <= nt->nout[m]; q++) nt->w[m][q] = sw->w[d][j][q];
+        if (m < nt->n1) nt->w1[m] = nt->w[m][1];
+    }
+    for (j = 0; j < 3u; j++) {
+        if (sw->mask >> j & 1u) {
+            sw->cur_dw[j] = sw->dw[d][j];
+            sw->cur_dr[j] = &sw->dr[d][j];
+            sw->cur_r_rd[j] = sw->dr[d][j].r * (1.f / MS_DRK[j][0]);
+        }
     }
 }
 /* the sets for the patch: made again when what they depend on is not what they were made from (a cable; a knob that
  * sets a jack's resistance, ms20_rout and ms20_rterm; the wheel, in a set), each patched diode output's and the
  * switch's sets with them, for every state; then the state d (bit 8: the switch closed). Returns whether they were made
  * again */
-static FM1_HOT uint32_t ms20_nets_mk(ms20_t *s, const ms20_patch_t *pt, float wheel_v, uint32_t d)
+static FM1_HOT __attribute__((noinline)) uint32_t ms20_nets_mk(ms20_t *s, const ms20_patch_t *pt, float wheel_v, uint32_t d)
 {
     static FM1_HOTDATA const uint8_t K[6] = {P_ESP_CV, P_VOLUME, P_ESP_LEVEL, P_FM_EG, P_HP_EG, P_LP_EG};
     ms20_nets_t *nt = &s->nets;
@@ -1615,36 +1762,25 @@ static inline FM1_HOT float ms20_voff(uint32_t n, uint32_t n8)
  * volts of those are only looked at (the scope, the caller after the render), so they are worked out then
  * (ms20_dlazy); with the op-amp at its rail (KT_VSAT; the MG's IC15a always) the diode is solved once, not every time
  * (ms20_nsw_t) */
-static FM1_HOT void ms20_dsolve(ms20_nsw_t *sw, uint32_t n, float vo, float j0, float rd, float k)
-{
-    const ms_dr_t *d = sw->mask >> n & 1u ? &sw->dr[sw->cur][n] : &sw->dr0[n];
-    float r = d->r, a = vo - j0 * r * (1.f / rd), x;   /* (r = rd / (1 - w k), as ms20_nets_mk worked it out for the state:
-                                                       the same division, not made again) */
-    union { float f; uint32_t u; } bv, bj;
-    x = a > 0.f ? ms_d1555t(a, d) : a;              /* (a <= 0: something holds the jack over it; the diode carries nothing) */
-    sw->dsv[n] = (vo - x) * k;
-    bv.f = vo;
-    bj.f = j0;
-    sw->dvo[n] = bv.u;
-    sw->dj0[n] = bj.u;
-    sw->dok |= (uint8_t)(1u << n);
-}
-static inline FM1_HOT __attribute__((always_inline)) void ms20_dout(ms20_t *s, float *nv, uint32_t n, float vo, float rd, float k)
+static inline FM1_HOT __attribute__((always_inline)) void ms20_dout(ms20_t *s, float *nv, uint32_t n, float vo, float k)
 {
     ms20_nsw_t *sw = &s->nsw;
     uint32_t m = sw->dnet[n], src = MS_DSRC[n];
-    float w = 1.f, j0 = 0.f;
+    float j0 = nv[m];
     union { float f; uint32_t u; } bv, bj;
-    if (m != 255u) {
-        w = sw->dw[sw->cur][n];
-        j0 = nv[m];
-    }
     bv.f = vo;
     bj.f = j0;
-    if (!(sw->dok >> n & 1u) || bv.u != sw->dvo[n] || bj.u != sw->dj0[n])
-        ms20_dsolve(sw, n, vo, j0, rd, k);          /* (the solve, out of line: the answer as it was, inline) */
+    if (!(sw->dok >> n & 1u) || bv.u != sw->dvo[n] || bj.u != sw->dj0[n]) {
+        const ms_dr_t *d = sw->cur_dr[n];
+        float a = vo - j0 * sw->cur_r_rd[n];
+        float x = a > 0.f ? ms_d1555t(a, d) : a;
+        sw->dsv[n] = (vo - x) * k;
+        sw->dvo[n] = bv.u;
+        sw->dj0[n] = bj.u;
+        sw->dok |= (uint8_t)(1u << n);
+    }
     s->sv[src] = sw->dsv[n];
-    if (m != 255u) nv[m] += w * s->sv[src];
+    nv[m] += sw->cur_dw[n] * sw->dsv[n];
 }
 /* the diode outputs not solved with the sets every sample (lz: their jack empty, or their set read by nothing), their
  * volts as the sets saw them at the sample's solve, for whoever looks: d the diodes on then, vo1 IC1b's output then (the
@@ -1689,7 +1825,7 @@ static FM1_HOT void ms20_esp_rest(ms20_t *s)
  * everything. Each constant is worked out again only when what it is made from has moved (the same, bit for bit, as
  * working them all out) */
 #define MS_KM(k) (all || (km[(k) >> 5] >> ((k) & 31u) & 1u))
-static FM1_HOT void ms20_bk(ms20_t *s, const ms20_patch_t *pt, uint32_t w1, uint32_t w2, const uint32_t *km, uint32_t nt, uint32_t all)
+static FM1_HOT __attribute__((noinline)) void ms20_bk(ms20_t *s, const ms20_patch_t *pt, uint32_t w1, uint32_t w2, const uint32_t *km, uint32_t nt, uint32_t all)
 {
     ms20_nets_t *const nets = &s->nets;
     const float *sm = s->sm;
@@ -1823,23 +1959,6 @@ static FM1_HOT void ms20_bk(ms20_t *s, const ms20_patch_t *pt, uint32_t w1, uint
 }
 #undef MS_KM
 
-/* The knobs glide to their places (a detent would be a step otherwise): each frame a knob's smoothed value
- * keeps a^(1/32) of its way to where the patch has it (MS_GLIDE_L2: a = 1 - 32 / 900, so a call of 32 frames goes 32 / 900
- * of the way, as the glide has always gone a call; 20 ms to 1 / e). The render works out
- * a call's n frames at its start, in one: x + (want - x) (1 - a^n), the same as n frames one by one with
- * the knob where the patch has it all the call. A knob moved inside a call, at frame f (ms20_knob_at), from w0 to w1:
- * the frames before f went to w0, so the call ends (w1 - w0) (a^(n - f) - a^n) short of the one-by-one figure for w1 */
-static inline FM1_HOT __attribute__((always_inline)) float ms20_glide(const ms20_t *s, uint32_t m)   /* a^m */
-{
-    return m <= 32u ? s->ga[m] : ms_exp2((float)m * MS_GLIDE_L2);   /* (a call of up to 32: the table, ms20_init) */
-}
-static inline FM1_HOT __attribute__((always_inline)) void ms20_knob_at(ms20_t *s, uint32_t i, uint32_t raw0, uint32_t raw1,
-                                                                       uint32_t f, uint32_t n)
-{
-    float d = ((float)raw1 - (float)raw0) * (1.f / (float)MS_KNOB_MAX);
-    s->kcor[i] -= d * (ms20_glide(s, n - f) - ms20_glide(s, n));
-}
-
 /* n mono samples at 44.1 kHz into out: what reaches the mixer, LINE OUT (SIGNAL OUT unless a plug is in it), / MS_VFS.
  * fr: the player, a word a frame (ms20_frame) */
 static FM1_HOT void ms20_run(ms20_t *s, const ms20_patch_t *pt, const uint32_t *fr, float *out, uint32_t n)
@@ -1847,17 +1966,16 @@ static FM1_HOT void ms20_run(ms20_t *s, const ms20_patch_t *pt, const uint32_t *
     /* the half-band decimator: 23 taps (Kaiser 7), -0.3 dB at 16 kHz, -50 dB from 30 kHz (what folds below 14 kHz) */
     static FM1_HOTDATA const float HB[6] = {0.3098484f, -0.0830214f, 0.0314702f, -0.0105175f, 0.0024218f, -0.0001716f};
     ms20_nets_t *const nets = &s->nets;
+    const ms20_bk_t *const bk = &s->bk;
     float *sm = s->sm;
     float kbd = 1.f, kg, porta, r_e1a, r_e1r, r_e2a, r_e2d, r_e2r, e1_ga, e1_rp, e2_go, e2_gc, sus, k_freq, k_mvca, k_vcf, mg_su, mg_sd, be_hp, be_lp, vol, vol_k;
     float c1, c2, e2f, hp_base, lp_base, a_fm_mg, a_fm_eg, a_hp_mg, a_hp_eg, a_lp_mg, a_lp_eg, lv1, lv2, sc = 0.f, sc2 = 0.f, voff1, voff2;
     const ms20_espf_t *const espf = &s->espf;
-    eg_dlin_t e1_dl, e2_dl;
-    ms_dr_t esp_d4;
     float e2_kw, egw;
     float vo1s = 0.f, esp_g, esp_k17, esp_vw, esp_kw, esp_adj, wheel_v = (float)((int32_t)(fr[0] >> MS_FR_WSH & 255u) - 127) * (5.f / 127.f);
     uint32_t i, w1 = pt->p[P_V1WAVE] >> 5, w2 = pt->p[P_V2WAVE] >> 5, pw, esp_on, kgate = 0, bsw = fr[0] & MS_FR_BTN ? 8u : 0u;
     uint32_t wfr = ~fr[0];                          /* (the player's word the frame before: none at the first) */
-    uint32_t ph1 = s->ph1, ph2 = s->ph2, d11 = s->kt18 > 0.f, d14 = !s->mg_up, d1 = s->esp_ic1 > 0.f, dpm, d1s = 0, wlo, chg, egs, egp, shs;
+    uint32_t ph1 = s->ph1, ph2 = s->ph2, d11 = s->kt18 > 0.f, d14 = !s->mg_up, d1 = s->esp_ic1 > 0.f, dpm, d1s = 0, wlo, wlo_pq = 0, chg, egs, egp, shs;
     uint32_t sca, scb, sct, scd, scn, scw, scwn, scz, v2q, v2i1 = 0, v2i2 = 0, km[2] = {0u, 0u}, kmv[2] = {0u, 0u}, kall;
     uint8_t eg1k, eg2l, eg2g;
     /* C17's step a sample (see KT_VSAT): it sees R85 to IC13 and R84 + R83 to IC18, so e^(-1 / (fs C17 (R85 || 11 M))) */
@@ -1867,8 +1985,12 @@ static FM1_HOT void ms20_run(ms20_t *s, const ms20_patch_t *pt, const uint32_t *
     chg = ms20_nets_mk(s, pt, wheel_v, d11 | d14 << 1 | d1 << 2 | bsw);   /* (the sets: made again only if the patch has
                                                        changed; the wheel's jack at its place at the call's first frame) */
     dpm = s->nsw.mask & s->nsw.rd & 7u;            /* (the diode outputs solved with the sets: patched, their set read) */
-    wlo = nets->onet[SRC_SIGNAL] != 255u && nets->plug[DST_LINE_OUT] && nets->net[DST_LINE_OUT] == nets->onet[SRC_SIGNAL]
-       && nets->onet[SRC_PHONES] != nets->onet[SRC_SIGNAL];   /* (LINE OUT on the wiper's set: its sum, unless PHONES moves it) */
+    wlo = nets->onet[SRC_SIGNAL] != 255u && nets->plug[DST_LINE_OUT] && nets->net[DST_LINE_OUT] == nets->onet[SRC_SIGNAL];
+    if (wlo && nets->onet[SRC_PHONES] == nets->onet[SRC_SIGNAL]) {
+        uint32_t m = nets->onet[SRC_SIGNAL], q;
+        for (q = 1; q <= nets->nout[m]; q++)
+            if (nets->out[m][q] == SRC_PHONES) { wlo_pq = q; break; }
+    }
     kg = n == 32u ? 32.f * (1.f / 900.f) : 1.f - ms20_glide(s, n);   /* the knobs' glide over the call (MS_GLIDE_L2; 32 frames:
                                                        32 / 900 exactly, as before the glide went by the frame) */
     kall = !s->ok || !s->bk_ok || s->kn != n;      /* (a knob that stood still last time, where it was in the patch, stands
@@ -1893,22 +2015,14 @@ static FM1_HOT void ms20_run(ms20_t *s, const ms20_patch_t *pt, const uint32_t *
 
     s->ok = 1;
     if (chg || km[0] || km[1] || kall) ms20_bk(s, pt, w1, w2, km, chg, kall);   /* (the knobs or the sets have moved) */
-    {
-        const ms20_bk_t *const b = &s->bk;
-        porta = b->porta; r_e1a = b->r_e1a; r_e1r = b->r_e1r; r_e2a = b->r_e2a; r_e2d = b->r_e2d; r_e2r = b->r_e2r;
-        e1_ga = b->e1_ga; e1_rp = b->e1_rp; e2_go = b->e2_go; e2_gc = b->e2_gc; sus = b->sus; e2_kw = b->e2_kw;
-        /* (the diodes' lines field by field: a struct copy is a call to memcpy, in XIP, out of the RAM render's reach) */
-        e1_dl.ig = b->e1_dl.ig; e1_dl.il = b->e1_dl.il; e1_dl.ul = b->e1_dl.ul;
-        e1_dl.d.r = b->e1_dl.d.r; e1_dl.d.lr = b->e1_dl.d.lr; e1_dl.d.tr = b->e1_dl.d.tr;
-        e2_dl.ig = b->e2_dl.ig; e2_dl.il = b->e2_dl.il; e2_dl.ul = b->e2_dl.ul;
-        e2_dl.d.r = b->e2_dl.d.r; e2_dl.d.lr = b->e2_dl.d.lr; e2_dl.d.tr = b->e2_dl.d.tr;
-        k_freq = b->k_freq; k_mvca = b->k_mvca; k_vcf = b->k_vcf;
-        be_hp = b->be_hp; be_lp = b->be_lp; vol = b->vol; vol_k = b->vol_k; pw = b->pw;
-        c1 = b->c1; c2 = b->c2; voff1 = b->voff1; voff2 = b->voff2; a_fm_mg = b->a_fm_mg; a_fm_eg = b->a_fm_eg;
-        hp_base = b->hp_base; lp_base = b->lp_base; a_hp_mg = b->a_hp_mg; a_hp_eg = b->a_hp_eg; a_lp_mg = b->a_lp_mg;
-        a_lp_eg = b->a_lp_eg; lv1 = b->lv1; lv2 = b->lv2; esp_g = b->esp_g; esp_k17 = b->esp_k17; esp_vw = b->esp_vw;
-        esp_kw = b->esp_kw; esp_adj = b->esp_adj; esp_d4 = b->esp_d4;
-    }
+    porta = bk->porta; r_e1a = bk->r_e1a; r_e1r = bk->r_e1r; r_e2a = bk->r_e2a; r_e2d = bk->r_e2d; r_e2r = bk->r_e2r;
+    e1_ga = bk->e1_ga; e1_rp = bk->e1_rp; e2_go = bk->e2_go; e2_gc = bk->e2_gc; sus = bk->sus; e2_kw = bk->e2_kw;
+    k_freq = bk->k_freq; k_mvca = bk->k_mvca; k_vcf = bk->k_vcf;
+    be_hp = bk->be_hp; be_lp = bk->be_lp; vol = bk->vol; vol_k = bk->vol_k; pw = bk->pw;
+    c1 = bk->c1; c2 = bk->c2; voff1 = bk->voff1; voff2 = bk->voff2; a_fm_mg = bk->a_fm_mg; a_fm_eg = bk->a_fm_eg;
+    hp_base = bk->hp_base; lp_base = bk->lp_base; a_hp_mg = bk->a_hp_mg; a_hp_eg = bk->a_hp_eg; a_lp_mg = bk->a_lp_mg;
+    a_lp_eg = bk->a_lp_eg; lv1 = bk->lv1; lv2 = bk->lv2; esp_g = bk->esp_g; esp_k17 = bk->esp_k17; esp_vw = bk->esp_vw;
+    esp_kw = bk->esp_kw; esp_adj = bk->esp_adj;
     mg_su = s->blk_v[0];
     mg_sd = s->blk_v[1];
     {                                               /* the S&H standing still: nothing in its input, and a step to 0 V leaves it
@@ -1927,7 +2041,7 @@ static FM1_HOT void ms20_run(ms20_t *s, const ms20_patch_t *pt, const uint32_t *
         eg2g = s->e2g;
         egs = 0;
         a.f = b.f = s->c39;
-        eg1_delay(&b.f, &e1g, s->gate1, e1_ga, e1_rp, &e1_dl);
+        eg1_delay(&b.f, &e1g, s->gate1, e1_ga, e1_rp, &bk->e1_dl);
         if (a.u == b.u && e1g == s->e1g) egs |= 1u;
         a.f = b.f = s->c43;
         egp = eg2_edge(&b.f, s->gate2);
@@ -1971,7 +2085,7 @@ static FM1_HOT void ms20_run(ms20_t *s, const ms20_patch_t *pt, const uint32_t *
     if (n) s->v2q = (uint8_t)v2q;
 
     for (i = 0; i < 2u * n; i++) {
-        float v_tb, v_freq, cv, cv2, fm, o1, o2, sq1, x, y, g, e1v, vw, white, pink, f, u, vx, v, wv;
+        float v_tb, v_freq, cv, cv2, fm, o1, o2, sq1, x, y, e1v, vw, white, pink, f, u, vx, wv;
         uint32_t inc1, inc2, g1, g2;
 
         /* the player at this frame (both its samples): the keys, the wheel, the switch; worked out at the call's first
@@ -2007,7 +2121,7 @@ static FM1_HOT void ms20_run(ms20_t *s, const ms20_patch_t *pt, const uint32_t *
         /* The noise generator (ms20_noise: TR3's junction through TR2 and IC4, 5 V p-p at W.NOISE). "Pink" is IC4's
          * output through R35 6.8 k into an integrator leaking through R28 220 k (C2 0.022 uF): 6 dB an octave from 33 Hz on, not 3. */
         white = ms20_noise(s);
-        u = (white * (NZ_R28 / NZ_R35) - s->pk) * s->nz_gk;     /* (trapezoidal; s->pk its state) */
+        u = (white * (NZ_R28 / NZ_R35) - s->pk) * NZ_GK;        /* (trapezoidal; s->pk its state) */
         pink = u + s->pk;
         s->pk = pink + u;
         pink = ms_clamp(-pink, -13.5f, 13.5f);
@@ -2060,11 +2174,10 @@ static FM1_HOT void ms20_run(ms20_t *s, const ms20_patch_t *pt, const uint32_t *
         /* EG1's DELAY (eg1_delay) */
         if (!(egs & 1u) || g1 != s->gate1) {
             egs &= ~1u;
-            eg1_delay(&s->c39, &s->e1g, g1, e1_ga, e1_rp, &e1_dl);
+            eg1_delay(&s->c39, &s->e1g, g1, e1_ga, e1_rp, &bk->e1_dl);
         }
         /* EG2's input, HOLD and the edge pulse (see EG_C40; eg2_edge) */
         {
-            float pin3;
             uint32_t pulse = egp;
             if (!(egs & 2u) || g2 != s->gate2) {
                 egs &= ~2u;
@@ -2077,11 +2190,10 @@ static FM1_HOT void ms20_run(ms20_t *s, const ms20_patch_t *pt, const uint32_t *
                 s->c42 += ((15.f - s->c42) * e2_gc - (s->c42 - (s->e2nb ? 15.f : 0.f)) * (1.f / EG_R11M))
                           * (1.f / (EG_C42 * MS_FS));
             else {
-                float u = eg_diode(&e2_dl, s->c42 * e2_go);
+                float u = eg_diode(&bk->e2_dl, s->c42 * e2_go);
                 s->c42 -= ((s->c42 - u) * e2_go + (s->c42 - (s->e2nb ? 15.f : 0.f)) * (1.f / EG_R11M)) * (1.f / (EG_C42 * MS_FS));
             }
-            pin3 = (s->c42 * 10e6f + (s->e2nb ? 15.f : 0.f) * 1e6f) * (1.f / EG_R11M);
-            s->e2nb = (uint8_t)(pulse || pin3 > EG_VTH);
+            s->e2nb = (uint8_t)(pulse || s->c42 > (s->e2nb ? 6.75f : 8.25f));
             /* the gate: its rising edge sets Q21's latch through C41; low, D26 clears it; Q21 ends the attack at 5.42 V */
             if (s->e2nb) s->e2l = 0;
             else if (!s->e2g) s->e2l = 1;
@@ -2131,7 +2243,7 @@ static FM1_HOT void ms20_run(ms20_t *s, const ms20_patch_t *pt, const uint32_t *
         {
             uint32_t k, q, n1 = nets->n1;
             float *const nv = s->nv;
-            for (k = 0; k < n1; k++) nv[k] = nets->c[k] + nets->w[k][1] * s->sv[nets->out[k][1]];   /* (one output) */
+            for (k = 0; k < n1; k++) nv[k] = nets->c[k] + nets->w1[k] * s->sv[nets->o1[k]];   /* (one output) */
             for (; k < nets->nnet; k++) {
                 const float *wk = nets->w[k];
                 const uint8_t *ok = nets->out[k];
@@ -2143,9 +2255,9 @@ static FM1_HOT void ms20_run(ms20_t *s, const ms20_patch_t *pt, const uint32_t *
             /* MG OUT's rectangle (J7, see MG_C22), IC15a high: 13.5 V through D14 and R145, R146 to ground (ms20_dout;
              * nothing in J7: 7 k, 1.84 mA, 0.594 V, 4.98 V). ESP TRIG OUT (J30, see ESP_R9), IC1b's output through D1
              * and R9, R34 */
-            if (d11 && (dpm & 1u)) ms20_dout(s, nv, 0u, s->kt18, KT_R82, KT_K81);   /* KBD TRIG OUT: IC18, D11, R82, R81 */
-            if (d14 && (dpm & 2u)) ms20_dout(s, nv, 1u, KT_VSAT, MG_R145, MG_K146);
-            if (d1 && (dpm & 4u)) ms20_dout(s, nv, 2u, s->esp_ic1, ESP_R9, ESP_K34);   /* (the rest: ms20_dlazy) */
+            if (d11 && (dpm & 1u)) ms20_dout(s, nv, 0u, s->kt18, KT_K81);   /* KBD TRIG OUT: IC18, D11, R82, R81 */
+            if (d14 && (dpm & 2u)) ms20_dout(s, nv, 1u, KT_VSAT, MG_K146);
+            if (d1 && (dpm & 4u)) ms20_dout(s, nv, 2u, s->esp_ic1, ESP_K34);   /* (the rest: ms20_dlazy) */
             d1s = d1;
             vo1s = s->esp_ic1;
             /* INITIAL GAIN (J22): D22 into node B, solved here as the set it is in sees it: the set's own voltage vn
@@ -2164,7 +2276,7 @@ static FM1_HOT void ms20_run(ms20_t *s, const ms20_patch_t *pt, const uint32_t *
                         s->d22_i = 0.f;
                         if (a > 0.f) {
                             if (gs != s->d22_rg) { s->d22_rg = gs; s->d22_r = ms_d1555_r(1.f / gs + rb); }
-                            s->d22_i = (a - ms_d1555t(a, &s->d22_r)) / s->d22_r.r;
+                            s->d22_i = (a - ms_d1555t(a, &s->d22_r)) * s->d22_r.ir;
                         }
                     }
                     if (s->d22_i != 0.f) nv[m] -= s->d22_i / gs;
@@ -2198,15 +2310,11 @@ static FM1_HOT void ms20_run(ms20_t *s, const ms20_patch_t *pt, const uint32_t *
          * current, 2 ^ (l (0.8322 - 0.04434 l)), l = log2 c. Its slowness (3 ms on, 40 ms off) is a CdS cell's,
          * not from the data sheet (which times it only at 20 mA). */
         if (nets->plug[DST_MVCA_IN]) {
-            float c = MS_IN(DST_MVCA_CTL, s->e1 * 5.f * k_mvca), want = 0.f, d;
+            float c = MS_IN(DST_MVCA_CTL, s->e1 * 5.f * k_mvca), want, d;
             c = ms_clamp(c * 0.2072f - 0.0363f, 0.f, 1.49f);      /* the LED's current, of what 5 V gives */
             if (c != s->mvca_c) {                   /* (CONTROL standing still: the same gain) */
                 s->mvca_c = c;
-                if (c > 1e-6f) {
-                    float l = ms_log2(c);
-                    want = ms_exp2(l * (0.8322f - 0.04434f * l));
-                }
-                s->mvca_g = want;
+                s->mvca_g = ms20_mvca_g(c);
             }
             want = s->mvca_g;
             d = want - s->mvca;
@@ -2228,7 +2336,7 @@ static FM1_HOT void ms20_run(ms20_t *s, const ms20_patch_t *pt, const uint32_t *
             s->sv[SRC_ESP_BPF] = b * (2.7e3f / 12.7e3f);   /* R39 10 k over R40 2.7 k */
             /* the envelope follower (ms20_esp_env), off IC7's output; IC1a (pins 1-3) twice C1, at most its rails. ENV
              * OUT: half of that (R11 over R35, 2.7 k each) */
-            r = ms_clamp(2.f * ms20_esp_env(s->esp_e, a, &esp_d4), -KT_VSAT, KT_VSAT);
+            r = ms_clamp(2.f * ms20_esp_env(s->esp_e, a, &bk->esp_d4), -KT_VSAT, KT_VSAT);
             s->sv[SRC_ESP_ENV] = r * 0.5f;
             {                                       /* TRIG: IC1b, pin 5 (THRESHOLD and R19 from pin 7) against pin 6; it slews */
                 float v = s->esp_ic1, t = esp_vw + esp_kw * v > r ? KT_VSAT : -KT_VSAT;
@@ -2320,18 +2428,14 @@ static FM1_HOT void ms20_run(ms20_t *s, const ms20_patch_t *pt, const uint32_t *
             f = hp_base + v_tb * a_hp_mg + MS_IN(DST_HP_CUT, e2f * k_vcf) * a_hp_eg;
             if (f != s->hp_f) {                     /* (a cutoff that stands still: as it was) */
                 s->hp_f = f;
-                g = 500.f * ms_exp2(ms_clamp(f, -8.f, 8.f));
-                g = g / (1.f + g * (1.f / 75e3f));  /* (the chip runs out of current at the top: 15.3 kHz at 10) */
-                s->hp_t = ms_tan(ms_clamp(g * (3.14159265f / MS_FS), 0.0002f, 1.2f)) * MS20_K35_P;
+                s->hp_t = ms20_cut_t(f);
                 s->hp_t2 = s->hp_t * (1.f / MS20_K35_R);
             }
         } else {
             f = lp_base + v_tb * a_lp_mg + MS_IN(DST_LP_CUT, e2f * k_vcf) * a_lp_eg;
             if (f != s->lp_f) {
                 s->lp_f = f;
-                g = 500.f * ms_exp2(ms_clamp(f, -8.f, 8.f));
-                g = g / (1.f + g * (1.f / 75e3f));
-                s->lp_t = ms_tan(ms_clamp(g * (3.14159265f / MS_FS), 0.0002f, 1.2f)) * MS20_K35_P;
+                s->lp_t = ms20_cut_t(f);
                 s->lp_t2 = s->lp_t * (1.f / MS20_K35_R);
             }
         }
@@ -2371,17 +2475,21 @@ static FM1_HOT void ms20_run(ms20_t *s, const ms20_patch_t *pt, const uint32_t *
                                                        D22's current (INITIAL GAIN) into it (worked out where it is read) */
             vx = s->e2 * (1e6f / 1.1e6f) + s->d22_i * VCA_RTH;
             if (vx != s->vca_vx) {                  /* (EG2 standing still, as at rest or at SUSTAIN: Ib as it was) */
-                uint32_t k;
+                float vxc = ms_clamp(vx, 0.f, 10.2f);
+                float t = vxc * (1.f / 0.02585f) + VCA_TR, vbe;
                 s->vca_vx = vx;
-                vx = ms_clamp(vx * 25.f, 0.f, 256.99f);
-                k = (uint32_t)vx;
-                u = 1e-6f * ms_exp2(MS20_VCA[k] + (MS20_VCA[k + 1u] - MS20_VCA[k]) * (vx - (float)k));
-                /* (the table, then a Newton step on the base's equation: within 4 % of Ib becomes within 0.1 %) */
-                v = u * (VCA_BF * VCA_BR / (VCA_BF + VCA_BR + 1.f) / 2e-14f);
-                u -= (u * (VCA_RB + VCA_RTH) + 0.017918f * ms_log2(1.f + v) - vx * 0.04f)
-                     / (VCA_RB + VCA_RTH + 0.02585f * v / (u * (1.f + v) + 1e-30f));
+                if (t < -16.f) {
+                    vbe = vxc;
+                    u = 0.f;
+                } else {
+                    float q = t < 32.f ? t * 2.f + 32.f : t * 0.25f + 88.f;
+                    const float *c = MS20_LW + 4 * (int32_t)q;
+                    float sq = q - (float)(int32_t)q;
+                    vbe = 0.02585f * (c[0] + sq * (c[1] + sq * (c[2] + sq * c[3])) - VCA_LRHO);
+                    u = (vxc - vbe) * (1.f / (VCA_RB + VCA_RTH));
+                }
                 s->vca_ib = u > 0.f ? u : 0.f;
-                s->vca_vbe = 0.017918f * ms_log2(1.f + s->vca_ib * (VCA_BF * VCA_BR / (VCA_BF + VCA_BR + 1.f) / 2e-14f));
+                s->vca_vbe = vbe;
             }
         }
         {
@@ -2396,9 +2504,12 @@ static FM1_HOT void ms20_run(ms20_t *s, const ms20_patch_t *pt, const uint32_t *
             a = y * (220.f / 6420.f) - s->vca_c + VCA_RS * ib + 0.02585f * VCA_LN1BF - w;
             dw = a;
             if (ib >= 1e-15f) {                     /* (Ib under 1 fA, shut: Ie under 0.3 pA, 50 nV at IC11, not worked out) */
-                float e = ms_exp2(w * (-1.442695f / 0.02585f)), sn = e + kf, isn;
-                float b = VCA_BR * ib * (1.f - e), gd = VCA_BR * ib * (1.f + kf) * e * (1.f / 0.02585f);
-                float q = sn * sn + VCA_RS * gd;
+                float e = s->vca_e, sn, isn, b, gd, q, g;
+                if (i == 0u || e < 0.f) e = ms_exp2(w * (-1.442695f / 0.02585f));
+                sn = e + kf;
+                b = VCA_BR * ib * (1.f - e);
+                gd = VCA_BR * ib * (1.f + kf) * e * (1.f / 0.02585f);
+                q = sn * sn + VCA_RS * gd;
                 if (sn < 1e12f) {
                     float h = 1.f / (sn * q);
                     isn = q * h;
@@ -2408,8 +2519,17 @@ static FM1_HOT void ms20_run(ms20_t *s, const ms20_patch_t *pt, const uint32_t *
                     dw = sn * (a * sn - VCA_RS * b) / q;
                 }
                 ie = (b + gd * isn * dw) * isn;
+                w += dw;
+                g = dw * (-1.f / 0.02585f);
+                if (g > 0.25f || g < -0.25f)
+                    s->vca_e = ms_exp2(w * (-1.442695f / 0.02585f));
+                else
+                    s->vca_e = e * (1.f + g * (1.f + g * (0.5f + g * (1.f / 6.f + g * (1.f / 24.f + g * (1.f / 120.f))))));
+            } else {
+                w += dw;
+                s->vca_e = -1.f;
             }
-            s->vca_w = w + dw;
+            s->vca_w = w;
             /* R120 takes Ve / 100 k of Ie to ground; the rest goes through C35 into IC11: Ie + Ie' dw */
             s->vca_i = ie - s->vca_c * (1.f / VCA_R120);
         }
@@ -2424,10 +2544,13 @@ static FM1_HOT void ms20_run(ms20_t *s, const ms20_patch_t *pt, const uint32_t *
          * (R41 27 k / R42 4.7 k, inverting) hears the wiper */
         {
             uint32_t q, m = nets->onet[SRC_SIGNAL];
+            float old_ph = s->sv[SRC_PHONES];
             wv = s->sv[SRC_SIGNAL];
-            if (m != 255u) { wv = nets->c[m]; for (q = 1; q <= nets->nout[m]; q++) wv += nets->w[m][q] * s->sv[nets->out[m][q]]; }
+            if (m < nets->n1) wv = nets->c[m] + nets->w1[m] * wv;
+            else if (m != 255u) { wv = nets->c[m]; for (q = 1; q <= nets->nout[m]; q++) wv += nets->w[m][q] * s->sv[nets->out[m][q]]; }
             s->out_dc += (y - wv) * vol_k;
             s->sv[SRC_PHONES] = ms_clamp(wv * -5.74f, -13.5f, 13.5f);
+            if (wlo_pq) wv += nets->w[m][wlo_pq] * (s->sv[SRC_PHONES] - old_ph);
         }
 
         /* two samples in, one out: the half-band filter over the last 23 (kept twice, so they lie in a row) */
@@ -2467,7 +2590,7 @@ static FM1_HOT void ms20_run(ms20_t *s, const ms20_patch_t *pt, const uint32_t *
     if (!(s->out_lp - s->out_lp == 0.f)) {         /* not a number, whatever made it: the signal path starts again */
         s->hp.s1 = s->hp.s2 = s->hp.x = s->hp.va = s->hp.vb = 0.f;   /* (field by field: a struct copy is a call to */
         s->lp.s1 = s->lp.s2 = s->lp.x = s->lp.va = s->lp.vb = 0.f;   /* memcpy, in XIP, out of the RAM render's reach) */
-        s->hp.e = s->lp.e = 1.f;
+        s->hp.e = s->lp.e = s->vca_e = 1.f;
         s->hp_dc = s->lp_dc = s->vca_i = s->vca_c = s->vca_ib = s->vca_vbe = s->vca_w = s->d22_i = s->out_lp = s->out_dc = s->line_dc = s->pk = s->sh = s->mvca = 0.f;
         s->vca_vx = s->d22_a = -1e30f;
         ms20_esp_rest(s);

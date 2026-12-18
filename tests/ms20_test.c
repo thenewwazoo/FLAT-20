@@ -1025,7 +1025,7 @@ static void test_noise(void)
         want[j] = s;
     }
     {
-        double k = syn.nz_gp / (1 - syn.nz_gp), fe = atan(k) * MS_FS / M_PI;   /* the engine's, unwarped */
+        double k = NZ_GP / (1.0 - NZ_GP), fe = atan(k) * MS_FS / M_PI;   /* the engine's, unwarped */
         CHECK(fabs(fp - 4103) < 5 && fabs(fe / fp - 1) < 1e-3, "TR2's pole (R33 || C7 against a loop gain of 0.53): %.0f Hz, the engine's %.0f", fp, fe);
     }
     for (j = 1; j < 4; j++) {

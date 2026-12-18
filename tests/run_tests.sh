@@ -28,6 +28,7 @@ run "events through the firmware (USB, TRS, the keys, the main loop's): each pla
 run "USB audio, mono (APP_MONO): the stream the same, frame for frame, as the stereo path's (the 48 kHz resampler too)" sh tests/uac_mono_test.sh
 run "the panel app's lists of knobs and jacks match ms20.h (mac/Sources/FlatLink/Generated.swift)" ${PYTHON:-python3} tools/gen_link_swift.py --check
 run "ms20.h's diode table (MS20_LW) is tools/gen_d1555.py's, and within its bound" ${PYTHON:-python3} tools/gen_d1555.py --check
+run "ms20.h's LUTs (MS20_CUT, MS20_MVCA) and derived constants match tools/gen_luts.py" ${PYTHON:-python3} tools/gen_luts.py --check
 if [ "$(uname -s)" = Darwin ] && command -v swift >/dev/null 2>&1; then   # (SwiftUI, AppKit, CoreMIDI: macOS only)
     run "the panel app (mac/): decoding the firmware's messages, the model, every jack on the panel" sh -c "cd mac && swift test -q"
 fi
