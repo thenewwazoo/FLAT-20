@@ -27,6 +27,7 @@ static int app_sysex(const uint8_t *p, uint32_t n);
 #define APP_SYSEX app_sysex          /* (platform.c: a SysEx from the computer, F0 and F7 left off) */
 static void app_tick(void);
 #define APP_TICK app_tick            /* (platform.c: the timer interrupt, after each step of the key scan) */
+#define APP_MONO 1                   /* (platform.c: app_audio gives one channel; the MS-20 has one, the DAC and the USB get it twice) */
 #define APP_NAME "FLAT-20"
 #include "platform.c"
 #include "ms20.h"
@@ -348,7 +349,7 @@ static FM1_HOT void app_audio(int32_t *out, uint32_t n)
         ms20_init(&syn);
         syn_ok = 1;
     }
-    for (b = 0; b + 32u <= n; b += 32u, out += 64) {
+    for (b = 0; b + 32u <= n; b += 32u, out += 32) {
         if (!ev.pos)
             ev_block();
         ev_call(ev.pos >> 5, fr);
@@ -366,12 +367,7 @@ static FM1_HOT void app_audio(int32_t *out, uint32_t n)
 #else
             int32_t v = 0;
 #endif
-            out[2u * i] += v;
-#ifdef DIAG_TONE                                /* a 1 kHz integer triangle on the right: is a glitch the engine's or the block's? */
-            { static uint32_t tph; int32_t tv; tph += 97391549u; tv = (int32_t)tph >> 17; out[2u * i + 1u] += (tv < 0 ? -tv : tv) - 8192; }
-#else
-            out[2u * i + 1u] += v;
-#endif
+            out[i] += v;                        /* (APP_MONO: one channel) */
         }
         ev.pos += 32u;
         if (ev.pos == HALF_FRAMES) {

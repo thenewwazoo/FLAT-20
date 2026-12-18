@@ -1111,6 +1111,83 @@ static FM1_HOT __attribute__((noinline)) void uac_tap(const int32_t *out, uint32
     ua_w = w + n;
 }
 
+#ifdef APP_MONO
+/* One channel (APP_MONO): the app's sound is mono, so both of the stream's channels are the same samples and are worked
+ * out once. 48 kHz: as uac_tap48, the same sums for the left alone (exact: whole numbers, no overflow), the taps from a
+ * table of all 160 phases forwards (uac_fir2, from UAC_FIR at the first call: 3840 bytes, no branch on the phase), the
+ * 12 products in a row */
+#if FELUCCA_UAC_48K
+static int16_t uac_fir2[UAC_FIR_L][UAC_FIR_N];
+static uint8_t uac_fir2_ok;
+static FM1_HOT __attribute__((noinline)) void uac_tap48_1(const int32_t *m, uint32_t n)
+{
+    uint32_t w = ua_w, i, k = 0, h = rs.w, ph = rs.ph;
+    if (!uac_fir2_ok) {
+        uint32_t p, j;
+        for (p = 0; p < UAC_FIR_L; p++)
+            for (j = 0; j < UAC_FIR_N; j++)
+                uac_fir2[p][j] = p < UAC_FIR_L / 2u ? UAC_FIR[p][j] : UAC_FIR[UAC_FIR_L - 1u - p][UAC_FIR_N - 1u - j];
+        uac_fir2_ok = 1;
+    }
+    if (UA_N - (w - ua_r) < n + n / 8u + 2u) {         /* nobody reads: drop the block (<= n * 160 / 147 + 1) */
+        uac.overruns++;
+        return;
+    }
+    for (i = 0; i < n; i++) {
+        uint32_t s = h & (RS_H - 1u);
+        rs.l[s] = rs.l[s + RS_H] = (int16_t)uac_s16(m[i]);
+        h++;
+        s = (h - UAC_FIR_N) & (RS_H - 1u);              /* the window: oldest .. this frame */
+        do {
+            const int16_t *x = &rs.l[s], *c = uac_fir2[ph];
+            int32_t a = (1 << (UAC_FIR_Q - 1)) + c[0] * x[0] + c[1] * x[1] + c[2] * x[2] + c[3] * x[3] + c[4] * x[4]
+                      + c[5] * x[5] + c[6] * x[6] + c[7] * x[7] + c[8] * x[8] + c[9] * x[9] + c[10] * x[10] + c[11] * x[11];
+            uint32_t v = (uint16_t)uac_s16(a >> UAC_FIR_Q);
+            ua_ring[(w + k++) & (UA_N - 1u)] = v | v << 16;
+            ph += UAC_FIR_M;
+        } while (ph < UAC_FIR_L);
+        ph -= UAC_FIR_L;
+    }
+    rs.w = h;
+    rs.ph = ph;
+    RING_PUBLISH();
+    ua_w = w + k;
+}
+#endif
+static FM1_HOT __attribute__((noinline)) void uac_tap(const int32_t *out, uint32_t n);
+static FM1_HOT __attribute__((noinline)) void uac_tap1(const int32_t *m, uint32_t n)   /* audio ISR: one block, mono */
+{
+    uint32_t w = ua_w, i;
+#if FELUCCA_UAC_TONE
+    {                                                   /* (the bench's triangles are uac_tap's) */
+        int32_t t[64];
+        for (i = 0; i < n && i < 32u; i++) t[2u * i] = t[2u * i + 1u] = m[i];
+        uac_tap(t, i);
+        (void)w;
+        return;
+    }
+#endif
+    if (!uac.feed)
+        return;
+#if FELUCCA_UAC_48K
+    if (uac.ring48) {
+        uac_tap48_1(m, n);
+        return;
+    }
+#endif
+    if (UA_N - (w - ua_r) < n) {                        /* nobody reads: drop the block */
+        uac.overruns++;
+        return;
+    }
+    for (i = 0; i < n; i++) {
+        uint32_t v = (uint16_t)uac_s16(m[i]);
+        ua_ring[(w + i) & (UA_N - 1u)] = v | v << 16;
+    }
+    RING_PUBLISH();
+    ua_w = w + n;
+}
+#endif
+
 /* the next packet into d: 44 / 45 frames (+-1 to hold the ring's fill), from the ring or, until it is
  * primed, silence. An empty ring repeats the last frame. Returns the frame count. */
 static uint32_t uac_packet(uint32_t *d)

@@ -486,25 +486,32 @@ FM1_HOT void fm1_alnk0_irq(void)               /* via isr_alnk0 (hal/fm1_isr.S);
             anchor_t1 = t0;
         anchor_tn = t0;
         anchor_n++;
+#ifndef APP_MONO
         for (i = 0; i < HALF_WORDS; i++)
             o[i] = 0;
+#endif
         UAC_ONLY(uac_render_start());
         /* In pieces of 32 frames, each handed to the USB ring as soon as it is there: the ring's band (usb.c) is
          * measured when a render starts and holds some 2 ms of sound, so a render that takes longer than that in one
          * piece (FLAT-20's takes 3 ms) lets the ring run dry before its frames arrive, and the computer records the
          * sound stretched by the frames repeated meanwhile (1.9 % flat, measured). */
         for (b = 0; b < HALF_FRAMES; b += 32u) {
-            int32_t *q = o + 2u * b;
+#ifdef APP_MONO                                 /* (one channel to the last store: the DAC's two and the USB's get it twice) */
+            int32_t q[32];
+            for (i = 0; i < 32u; i++)
+                q[i] = 0;
             app_audio(q, 32u);
 #ifdef FLAT20_DIAG
             int32_t pre[32];                    /* (a measurement's: the computer hears the sound before MASTER, so a
                                                    measurement runs with the speaker silent) */
             for (i = 0; i < 32u; i++)
-                pre[i] = q[2u * i] > 32767 ? 32767 : q[2u * i] < -32767 ? -32767 : q[2u * i];
+                pre[i] = q[i] > 32767 ? 32767 : q[i] < -32767 ? -32767 : q[i];
 #endif
-            for (i = 0; i < 64u; i++) {
+            for (i = 0; i < 32u; i++) {
                 int32_t v = (q[i] * master_q12) >> 12;
-                q[i] = v > 32767 ? 32767 : v < -32767 ? -32767 : v;
+                v = v > 32767 ? 32767 : v < -32767 ? -32767 : v;
+                q[i] = v;
+                o[2u * b + 2u * i] = o[2u * b + 2u * i + 1u] = v << 7;
             }
 #ifdef FLAT20_DIAG
             {                                   /* (a measurement's) the computer's right channel counts the frames
@@ -519,11 +526,22 @@ FM1_HOT void fm1_alnk0_irq(void)               /* via isr_alnk0 (hal/fm1_isr.S);
                 UAC_ONLY(uac_tap(u, 32u));
             }
 #else
+            UAC_ONLY(uac_tap1(q, 32u));         /* the computer records what the speaker plays */
+#endif
+#else
+            int32_t *q = o + 2u * b;
+            app_audio(q, 32u);
+            for (i = 0; i < 64u; i++) {
+                int32_t v = (q[i] * master_q12) >> 12;
+                q[i] = v > 32767 ? 32767 : v < -32767 ? -32767 : v;
+            }
             UAC_ONLY(uac_tap(q, 32u));          /* the computer records what the speaker plays */
 #endif
         }
+#ifndef APP_MONO
         for (i = 0; i < HALF_WORDS; i++)
             o[i] <<= 7;
+#endif
         fm1_audio_ack_half();
         i = (fm1_ticks() - t0) / FM1_TICKS_PER_US;
         if (i > alnk_us_max)

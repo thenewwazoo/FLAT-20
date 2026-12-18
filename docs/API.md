@@ -154,6 +154,9 @@ static void app_audio(int32_t *out, uint32_t n)
   tell which it is (count the frames); `audio_anchor` is when the DMA freed that half, in TIMER4's ticks, and
   `FRAME_TICKS` (544) a frame: so an event stamped with `fm1_ticks()` can be placed at its frame (below, MIDI).
 - `out` is `L R L R ...`, **already zero**: add your sound to it. Full scale is **±32767** (Q15); more is clipped.
+  With `#define APP_MONO 1` before `#include "platform.c"` (FLAT-20 does), `out` is one channel, `n` values: the
+  platform works MASTER and the clip on that, and gives the DAC and the USB audio's two channels the same samples
+  (the 48 kHz resampler once, not twice).
 - After you: the MASTER knob, the clip, the USB audio stream (the computer records exactly this), the DAC.
   The DAC gets it 6 dB under its full scale, so the FM-1's output stage does not distort.
 - Keep it fast and simple: no flash, no screen, no waiting. Talk to the main loop through `volatile` variables

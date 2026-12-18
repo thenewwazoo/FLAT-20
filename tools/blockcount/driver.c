@@ -95,7 +95,7 @@ static void dump(FILE *f, const snap_t *s, const char *tag, uint32_t nbb)
 
 int main(int argc, char **argv)
 {
-    static int32_t out[512];
+    static int32_t out[512], mono[256];   /* (APP_MONO: app_audio writes mono; the hash and SOUND over both channels as before) */
     FILE *f, *fo, *fd = 0, *fs = 0;
     char line[1024];
     ev_t *ev = 0;
@@ -170,6 +170,7 @@ int main(int argc, char **argv)
         int32_t rel;
         memcpy(prev, __bc_cnt, (nbb + 1u) * sizeof *prev);
         memset(out, 0, sizeof out);                 /* (platform.c: the half buffer zeroed, then 8 calls of 32) */
+        memset(mono, 0, sizeof mono);
         {                                           /* the half's events into the rings (the main loop's: what the
                                                        render does not count), its clock */
             uint64_t t0 = __bc_cnt[0];
@@ -207,8 +208,9 @@ int main(int argc, char **argv)
                 }
             }
             if (__bc_cnt[0] != t0) die("the main loop's work was counted: it reaches code the render runs");
-            bc_audio(out + 64u * c, 32u);
+            bc_audio(mono + 32u * c, 32u);
         }
+        for (i = 0; i < 256u; i++) out[2u * i] = out[2u * i + 1u] = mono[i];
         for (k = 0; k <= nbb; k++) delta[k] = __bc_cnt[k] - prev[k];
         total = delta[0];
         for (i = 0; i < 512u; i++) {

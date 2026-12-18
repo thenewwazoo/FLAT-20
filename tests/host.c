@@ -381,7 +381,13 @@ static void platform_poll(void)
 #ifdef __linux__
         if (perf_fd >= 0) { ioctl(perf_fd, PERF_EVENT_IOC_RESET, 0); ioctl(perf_fd, PERF_EVENT_IOC_ENABLE, 0); }
 #endif
+#ifdef APP_MONO                                 /* (one channel: both of the stream's get it) */
         app_audio(blk, HALF_FRAMES);
+        for (i = HALF_FRAMES; i-- > 0;)
+            blk[2u * i] = blk[2u * i + 1u] = blk[i];
+#else
+        app_audio(blk, HALF_FRAMES);
+#endif
 #ifdef __linux__
         if (perf_fd >= 0) {
             long long c = 0;
