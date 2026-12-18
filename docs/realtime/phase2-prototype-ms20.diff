@@ -1,0 +1,762 @@
+--- /Users/bmatt/Development/ms20-fm1/.claude/worktrees/agent-a4879e04ab3495ec3/firmware/src/ms20.h	2026-12-14 11:37:42
++++ exp/firmware/src/ms20.h	2026-12-14 11:56:12
+@@ -36,6 +36,97 @@
+ #define MS_OUT_FS 44100.0f                          /* what ms20_render gives */
+ #define MS_FS 88200.0f                              /* what the voice runs at */
+ #define MS_NCABLE 8u
++#ifdef P2_ALL
++#define P2_KNOB 1
++#define P2_BK 1
++#define P2_NETS 1
++#define P2_EGS 1
++#define P2_EGSEL 1
++#define P2_D1555 1
++#define P2_KT 1
++#define P2_SH 1
++#define P2_ESP 1
++#define P2_V2 1
++#define P2_DOUT 1
++#define P2_D22 1
++#define P2_MVCA 1
++#define P2_FM 1
++#define P2_CUT 1
++#define P2_VCA 1
++#define P2_K35 1
++#define P2_BLEP 1
++#define P2_WAVE 1
++#define P2_SCOPE 1
++#define P2_MG 1
++#define P2_NETSUM 1
++#endif
++#ifndef P2_KNOB
++#define P2_KNOB 0
++#endif
++#ifndef P2_BK
++#define P2_BK 0
++#endif
++#ifndef P2_NETS
++#define P2_NETS 0
++#endif
++#ifndef P2_EGS
++#define P2_EGS 0
++#endif
++#ifndef P2_EGSEL
++#define P2_EGSEL 0
++#endif
++#ifndef P2_D1555
++#define P2_D1555 0
++#endif
++#ifndef P2_KT
++#define P2_KT 0
++#endif
++#ifndef P2_SH
++#define P2_SH 0
++#endif
++#ifndef P2_ESP
++#define P2_ESP 0
++#endif
++#ifndef P2_V2
++#define P2_V2 0
++#endif
++#ifndef P2_DOUT
++#define P2_DOUT 0
++#endif
++#ifndef P2_D22
++#define P2_D22 0
++#endif
++#ifndef P2_MVCA
++#define P2_MVCA 0
++#endif
++#ifndef P2_FM
++#define P2_FM 0
++#endif
++#ifndef P2_CUT
++#define P2_CUT 0
++#endif
++#ifndef P2_VCA
++#define P2_VCA 0
++#endif
++#ifndef P2_K35
++#define P2_K35 0
++#endif
++#ifndef P2_BLEP
++#define P2_BLEP 0
++#endif
++#ifndef P2_WAVE
++#define P2_WAVE 0
++#endif
++#ifndef P2_SCOPE
++#define P2_SCOPE 0
++#endif
++#ifndef P2_MG
++#define P2_MG 0
++#endif
++#ifndef P2_NETSUM
++#define P2_NETSUM 0
++#endif
++#define P2_NV (MS_NCABLE * 2 + 2)
+ #define MS_VFS 2.5f                                 /* the volts at SIGNAL OUT that are +-1 in ms20_render's output */
+ 
+ /* ---- the patch: every value 0..127 (a knob's 0 .. 10; a four-way switch's position in the upper two bits), and for a
+@@ -155,7 +246,7 @@
+     float cv, sv[MS_NSRC];                          /* the keyboard's voltage after PORTAMENTO; the outputs' volts, last sample */
+     float jv[MS_NDST];                              /* each plugged input's volts: what its cable's jacks settle at, at the end of
+                                                        the render */
+-    float nv[MS_NCABLE * 2 + 1];                    /* each set's volts, this sample (MS_IN) */
++    float nv[P2_NV];                    /* each set's volts, this sample (MS_IN) */
+     /* the envelope generators (EG_*): e1 EG1, 0 at rest .. 1 at the top (C38 from +10 V to 0 V); e2 EG2 (C40) in volts;
+      * c39 DELAY's capacitor; c42 HOLD's capacitor; c43 the trigger's edge capacitor (Q22's collector less D28's anode) */
+     float e1, e2, c39, c42, c43;
+@@ -355,8 +446,17 @@
+     for (i = 0; i < MS20_K35_ITER; i++) {           /* Newton, from the last sample's answer */
+         float be, F, D;
+         if (i) {                                    /* (the step's exponential from the last: see above) */
++#if P2_K35
++            { float g = -d, ea = ms_exp2(x * 1.442695f), eb = e * (1.f + g * (1.f + g * (0.5f + g * (1.f / 6.f + g * (1.f / 24.f + g * (1.f / 120.f))))));
++#ifdef P2_K35EXP
++              e = ea; (void)eb; }
++#else
++              e = (fresh || d > 0.125f || d < -0.125f) ? ea : eb; }
++#endif
++#else
+             if (fresh || d > 0.125f || d < -0.125f) e = ms_exp2(x * 1.442695f);
+             else { float g = -d; e *= 1.f + g * (1.f + g * (0.5f + g * (1.f / 6.f + g * (1.f / 24.f + g * (1.f / 120.f))))); }
++#endif
+         }
+         be = lb * (e * e);
+         F = e * (la * x - lc) + (be - lb);
+@@ -364,6 +464,19 @@
+         d = ms_clamp(F / (D > lq * e ? D : lq * e), -4.f, 4.f);
+         x -= d;
+     }
++#if P2_K35
++    {
++        uint32_t far = x > 22.f || x < -22.f || d > 0.125f || d < -0.125f;
++        float xc = ms_clamp(x, -22.f, 22.f), ea = ms_exp2(xc * 1.442695f), g = -d;
++        float eb = e * (1.f + g * (1.f + g * (0.5f + g * (1.f / 6.f + g * (1.f / 24.f + g * (1.f / 120.f))))));
++        x = far ? xc : x;
++#ifdef P2_K35EXP
++        f->e = ms_exp2(x * 1.442695f); (void)ea; (void)eb;
++#else
++        f->e = far ? ea : eb;
++#endif
++    }
++#else
+     if (x > 22.f || x < -22.f || d > 0.125f || d < -0.125f) {
+         x = ms_clamp(x, -22.f, 22.f);
+         f->e = ms_exp2(x * 1.442695f);
+@@ -371,6 +484,7 @@
+         d = -d;
+         f->e = e * (1.f + d * (1.f + d * (0.5f + d * (1.f / 6.f + d * (1.f / 24.f + d * (1.f / 120.f))))));
+     }
++#endif
+     t = (c + ga * x) / L;                           /* (the network's equation holds exactly, whatever x's last digit) */
+     dv = q2 * t;                                    /* dv = (c + ga x) / al */
+     vb = s2p + dv;
+@@ -389,6 +503,13 @@
+ static inline FM1_HOT float ms_blep(uint32_t ph, uint32_t inc)   /* the correction around a step at phase 0 */
+ {
+     float t, dt = (float)(inc >> 8);
++#if P2_BLEP
++    {
++        float ta = (float)(ph >> 8) / dt, tb = ((float)(ph >> 8) - 16777216.f) / dt;
++        float ra = ta + ta - ta * ta - 1.f, rb = tb * tb + tb + tb + 1.f;
++        return ph < inc ? ra : ph > 0u - inc ? rb : 0.f;
++    }
++#endif
+     if (ph < inc) {
+         t = (float)(ph >> 8) / dt;
+         return t + t - t * t - 1.f;
+@@ -592,6 +713,19 @@
+ {
+     float t = a * (1.f / D1555_NVT) + d->tr, q, s;
+     const float *c;
++#if P2_D1555
++    float tc = t < -16.f ? -16.f : t, r;
++#ifdef P2_D1555HI
++    tc = tc > 379.99f ? 379.99f : tc;
++#else
++    if (t >= 380.f) return ms_d1555(a, d->r);
++#endif
++    q = tc < 32.f ? tc * 2.f + 32.f : tc * 0.25f + 88.f;
++    c = MS20_LW + 4 * (int32_t)q;
++    s = q - (float)(int32_t)q;
++    r = D1555_NVT * (c[0] + s * (c[1] + s * (c[2] + s * c[3])) - d->lr);
++    return t < -16.f ? a : r;
++#endif
+     if (t < -16.f) return a;
+     if (t >= 380.f) return ms_d1555(a, d->r);
+     q = t < 32.f ? t * 2.f + 32.f : t * 0.25f + 88.f;
+@@ -806,6 +940,12 @@
+ static inline FM1_HOT float eg_diode(const eg_dlin_t *dl, float i0)
+ {
+     float ul = i0 * dl->il;
++#if P2_EGSEL
++    {
++        float rv = i0 * dl->ig, tb = ms_d1555t(rv > 0.f ? rv : 0.f, &dl->d);
++        return i0 <= 0.f ? rv : ul <= dl->ul ? ul : tb;
++    }
++#endif
+     if (i0 <= 0.f) return i0 * dl->ig;              /* (reverse: the diode carries nothing) */
+     if (ul <= dl->ul) return ul;                    /* (small: the diode a conductance, eg_dlin) */
+     return ms_d1555t(i0 * dl->ig, &dl->d);
+@@ -887,10 +1027,18 @@
+ static inline FM1_HOT void eg1_delay(float *c39, uint8_t *e1g, uint32_t g1, float ga, float rp, const eg_dlin_t *dl)
+ {
+     float vo = *e1g ? 15.f : 0.f, y;
++#if P2_EGSEL
++    {
++        float y1 = (15.f * ga + *c39 * (1.f / EG_R194) + vo * (1.f / EG_R11M)) * rp;
++        float y0 = eg_diode(dl, *c39 * (1.f / EG_R194) + vo * (1.f / EG_R11M));
++        y = g1 ? y1 : y0;
++    }
++#else
+     if (g1)
+         y = (15.f * ga + *c39 * (1.f / EG_R194) + vo * (1.f / EG_R11M)) * rp;
+     else
+         y = eg_diode(dl, *c39 * (1.f / EG_R194) + vo * (1.f / EG_R11M));
++#endif
+     *c39 += (y - *c39) * (1.f / (EG_R194 * EG_C39 * MS_FS));
+     *e1g = (uint8_t)((y * 10e6f + vo * 1e6f) * (1.f / EG_R11M) > EG_VTH);
+ }
+@@ -899,11 +1047,20 @@
+ static inline FM1_HOT uint32_t eg2_edge(float *c43, uint32_t g2)
+ {
+     float e, i43;
++#if P2_EGSEL
++    {
++        float ea = (15.f - *c43 + EG_R185 * EG_VD28 / EG_R192) * (1.f / (1.f + EG_R185 / EG_R191 + EG_R185 / EG_R192));
++        float eb = (15.f - *c43) * (1.f / (1.f + EG_R185 / EG_R191));
++        ea = ea <= EG_VD28 ? eb : ea;
++        e = g2 ? ea : -*c43;
++    }
++#else
+     if (g2) {
+         e = (15.f - *c43 + EG_R185 * EG_VD28 / EG_R192) * (1.f / (1.f + EG_R185 / EG_R191 + EG_R185 / EG_R192));
+         if (e <= EG_VD28) e = (15.f - *c43) * (1.f / (1.f + EG_R185 / EG_R191));
+     } else
+-        e = -*c43;                                  /* Q22 on: its collector at ground */
++        e = -*c43;
++#endif                                  /* Q22 on: its collector at ground */
+     i43 = e * (1.f / EG_R191) + (e > EG_VD28 ? (e - EG_VD28) * (1.f / EG_R192) : 0.f);
+     *c43 += i43 * (1.f / (EG_C43 * MS_FS));
+     return g2 && e - EG_VD28 > EG_VTH;
+@@ -912,6 +1069,9 @@
+  * (rr). e1: 0 at rest, 1 at the top */
+ static inline FM1_HOT float eg1_step(float e1, uint32_t e1g, float ra, float rr)
+ {
++#if P2_EGSEL
++    { float a = e1 + (1.f - e1) * ra, b = e1 - e1 * rr; return e1g ? a : b; }
++#endif
+     if (e1g) e1 += (1.f - e1) * ra;
+     else e1 -= e1 * rr;
+     return e1;
+@@ -922,6 +1082,16 @@
+ static inline FM1_HOT float eg2_step(float *e2, uint8_t *st, uint32_t l, uint32_t g, float sus, float kw, float ra, float rd, float rr)
+ {
+     float vw = sus;
++#if P2_EGSEL
++    {
++        float x = *e2, xa = x + (EG_VA - x) * ra, vd = sus + (x - sus) * kw, xd = x + (sus - x) * rd, xr = x - x * rr;
++        uint32_t z = xr < 1e-6f;
++        xr = z ? 0.f : xr;
++        *e2 = l ? xa : g ? xd : xr;
++        *st = (uint8_t)(l ? 1u : g ? 2u : z ? 0u : 3u);
++        return g && !l ? vd : sus;
++    }
++#endif
+     if (l) { *e2 += (EG_VA - *e2) * ra; *st = 1; }
+     else if (g) {
+         vw = sus + (*e2 - sus) * kw;
+@@ -1482,7 +1652,7 @@
+     ms20_nets_t *nt = &s->nets;
+     ms20_nsw_t *sw = &s->nsw;
+     union { float f; uint32_t u; } wb;
+-    uint32_t i, j, q, same = sw->ok;
++    uint32_t i, j, q, same = sw->ok && !P2_NETS;
+     wb.f = wheel_v;
+     for (i = 0; i < MS_NCABLE && same; i++) same = sw->cable[i][0] == pt->cable[i][0] && sw->cable[i][1] == pt->cable[i][1];
+     for (i = 0; i < 6u && same; i++) same = sw->kp[i] == pt->p[K[i]] && sw->kf[i] == pt->f[K[i]];
+@@ -1584,7 +1754,19 @@
+         ms20_dsolve(sw, n, vo, j0, w, rd, k);       /* (the solve, out of line: the answer as it was, inline) */
+     s->sv[src] = sw->dsv[n];
+     if (m != 255u) nv[m] += w * s->sv[src];
++}
++#if P2_DOUT
++static inline FM1_HOT __attribute__((always_inline)) void p2_dout(ms20_t *s, float *nv, uint32_t n, float vo, float rd, float k, uint32_t on)
++{
++    ms20_nsw_t *sw = &s->nsw;
++    uint32_t m = sw->dnet[n], src = MS_DSRC[n], pl = m != 255u, ms = pl ? m : 0u;
++    float w = pl ? sw->dw[sw->cur][n] : 1.f, j0 = pl ? nv[ms] : 0.f, v;
++    ms20_dsolve(sw, n, vo, j0, w, rd, k);
++    v = on ? sw->dsv[n] : 0.f;
++    s->sv[src] = v;
++    if (pl && on) nv[ms] += w * v;
+ }
++#endif
+ /* the empty diode outputs' volts as the sets saw them (d: the diodes on; vo1 IC1b's output then: the ESP comes after),
+  * for whoever looks */
+ static FM1_HOT void ms20_dlazy(ms20_t *s, uint32_t d, float vo1)
+@@ -1668,7 +1850,7 @@
+     /* The modulation generator (see MG_C22): C22's current in each half, through FREQUENCY's divider (VR25 between
+      * R147 and R148, off IC15a's +-13.5 V), R154, the conducting FET (Q17 rising, Q18 falling) with its gate's current
+      * (R151 / R153), and its part of WAVE FORM (VR26). 0.092 .. 20.07 Hz at WAVE FORM 5. */
+-    if (sm[P_MG_RATE] != s->blk_k[0] || sm[P_MG_WAVE] != s->blk_k[1]) {   /* (the knobs as they were: the same steps) */
++    if (P2_BK || sm[P_MG_RATE] != s->blk_k[0] || sm[P_MG_WAVE] != s->blk_k[1]) {   /* (the knobs as they were: the same steps) */
+         const float rt = MG_R147 + MG_VR25 + MG_R148;
+         float p = sm[P_MG_RATE], w = sm[P_MG_WAVE];
+         float lo = MG_R148 + p * MG_VR25, hi = MG_R147 + (1.f - p) * MG_VR25;
+@@ -1735,7 +1917,7 @@
+         bk->esp_g = rf / ms20_esp_rin(sm[P_ESP_LEVEL]);
+         bk->esp_k17 = 1.f / (1.f + rf * 100e-12f * MS_FS);
+     }
+-    if (sm[P_ESP_LOW] != s->blk_k[2] || sm[P_ESP_HIGH] != s->blk_k[3]) {
++    if (P2_BK || sm[P_ESP_LOW] != s->blk_k[2] || sm[P_ESP_HIGH] != s->blk_k[3]) {
+         s->blk_k[2] = sm[P_ESP_LOW];
+         s->blk_k[3] = sm[P_ESP_HIGH];
+         ms20_esp_filters(&s->espf, sm[P_ESP_LOW], sm[P_ESP_HIGH]);
+@@ -1757,6 +1939,12 @@
+     float kbd, porta, r_e1a, r_e1r, r_e2a, r_e2d, r_e2r, e1_ga, e1_rp, e2_go, e2_gc, sus, k_freq, k_mvca, k_vcf, mg_su, mg_sd, be_hp, be_lp, vol, vol_k;
+     float c1, c2, e2f, hp_base, lp_base, a_fm_mg, a_fm_eg, a_hp_mg, a_hp_eg, a_lp_mg, a_lp_eg, lv1, lv2, sc = 0.f, sc2 = 0.f, voff1, voff2;
+     const ms20_espf_t *const espf = &s->espf;
++#if P2_NETSUM
++#define P2_NT (MS_NCABLE * 2u + 2u)
++#define P2_NS 9u
++    uint8_t p2tn[P2_NT], p2ts[P2_NT], p2ws[P2_NS], p2ls[P2_NS];
++    const float *p2tw[P2_NT], *p2ww[P2_NS], *p2lw[P2_NS], *p2wc, *p2lc;
++#endif
+     eg_dlin_t e1_dl, e2_dl;
+     ms_dr_t esp_d4;
+     float e2_kw, egw;
+@@ -1772,6 +1960,25 @@
+ 
+     chg = ms20_nets_mk(s, pt, btn, wheel_v, d11 | d14 << 1 | d1 << 2);   /* (the sets: made again only if the patch has changed) */
+     dpm = s->nsw.mask;                              /* (the patched diode outputs) */
++#if P2_NETSUM
++    {
++        static const float zero = 0.f;
++        uint32_t k, q, t = 0, ms = nets->onet[SRC_SIGNAL], ml = nets->plug[DST_LINE_OUT] ? nets->net[DST_LINE_OUT] : 255u;
++        for (k = 0; k < nets->nnet; k++)
++            for (q = 1; q <= nets->nout[k] && t < P2_NT; q++) { p2tn[t] = (uint8_t)k; p2ts[t] = nets->out[k][q]; p2tw[t] = &nets->w[k][q]; t++; }
++        for (; t < P2_NT; t++) { p2tn[t] = P2_NV - 1u; p2ts[t] = 0; p2tw[t] = &zero; }
++        p2wc = ms != 255u ? &nets->c[ms] : &zero;
++        for (q = 0; q < P2_NS; q++) {
++            uint32_t ok = ms != 255u && q + 1u <= nets->nout[ms];
++            p2ww[q] = ok ? &nets->w[ms][q + 1u] : &zero; p2ws[q] = ok ? nets->out[ms][q + 1u] : 0u;
++        }
++        p2lc = ml != 255u ? &nets->c[ml] : &zero;
++        for (q = 0; q < P2_NS; q++) {
++            uint32_t ok = ml != 255u && q + 1u <= nets->nout[ml];
++            p2lw[q] = ok ? &nets->w[ml][q + 1u] : &zero; p2ls[q] = ok ? nets->out[ml][q + 1u] : 0u;
++        }
++    }
++#endif
+     wlo = nets->onet[SRC_SIGNAL] != 255u && nets->plug[DST_LINE_OUT] && nets->net[DST_LINE_OUT] == nets->onet[SRC_SIGNAL]
+        && nets->onet[SRC_PHONES] != nets->onet[SRC_SIGNAL];   /* (LINE OUT on the wiper's set: its sum, unless PHONES moves it) */
+     kbd = (float)n * (1.f / 900.f);                 /* the knobs glide to their places in some 20 ms (a detent is a step otherwise) */
+@@ -1784,7 +1991,7 @@
+         union { float f; uint32_t u; } a, b;
+         uint32_t raw = ms20_knob(pt, i), bit = 1u << (i & 31u);
+         float want;
+-        if (!kall && raw == s->kraw[i] && !(s->kmv[i >> 5] & bit)) continue;
++        if (!P2_KNOB && !kall && raw == s->kraw[i] && !(s->kmv[i >> 5] & bit)) continue;
+         want = (float)raw * (1.f / (float)MS_KNOB_MAX);   /* (f 0: exactly p / 127, as ever) */
+         a.f = sm[i];
+         b.f = s->ok ? sm[i] + (want - sm[i]) * kbd : want;
+@@ -1801,7 +2008,7 @@
+      * octave down). MIDI note 48 is that lowest C. */
+     kbd = ms_exp2(((float)ctl->note * (1.f / 256.f) - 48.f) * (1.f / 12.f));
+     s->ok = 1;
+-    if (chg || km[0] || km[1] || kall) ms20_bk(s, pt, w1, w2, km, chg, kall);   /* (the knobs or the sets have moved) */
++    if (P2_BK || chg || km[0] || km[1] || kall) ms20_bk(s, pt, w1, w2, km, chg, kall || P2_BK);   /* (the knobs or the sets have moved) */
+     {
+         const ms20_bk_t *const b = &s->bk;
+         porta = b->porta; r_e1a = b->r_e1a; r_e1r = b->r_e1r; r_e2a = b->r_e2a; r_e2d = b->r_e2d; r_e2r = b->r_e2r;
+@@ -1825,7 +2032,7 @@
+         union { float f; uint32_t u; } a, b;
+         a.f = s->sh;
+         b.f = s->sh + (0.f - s->sh) * 0.137f;
+-        shs = !nets->plug[DST_SH_IN] && a.u == b.u;
++        shs = !P2_SH && !nets->plug[DST_SH_IN] && a.u == b.u;
+         if (shs) s->sv[SRC_SH] = s->sh;
+     }
+     {                                               /* the EGs' parts standing still (see EG_R161): one sample of each, tried */
+@@ -1835,6 +2042,11 @@
+         eg2l = s->e2l;
+         eg2g = s->e2g;
+         egs = 0;
++#if P2_EGS
++        egp = 0; egw = 0.f; (void)e1g; (void)st; (void)a; (void)b;
++        if (0)
++#endif
++        {
+         a.f = b.f = s->c39;
+         eg1_delay(&b.f, &e1g, s->gate1, e1_ga, e1_rp, &e1_dl);
+         if (a.u == b.u && e1g == s->e1g) egs |= 1u;
+@@ -1847,6 +2059,7 @@
+         a.f = b.f = s->e2;
+         egw = eg2_step(&b.f, &st, eg2l, eg2g, sus, e2_kw, r_e2a, r_e2d, r_e2r);
+         if (a.u == b.u && st == s->e2_st) egs |= 8u;
++        }
+     }
+ 
+     /* the ESP (ms20_bk) runs while anything is plugged into it, in or out; with nothing, it is set at rest */
+@@ -1867,7 +2080,7 @@
+     /* VCO 2 heard nowhere (its level at 0, its jack empty, not on the scope): its phase turns, its wave is not worked
+      * out. When it is heard again, its output as it was at the last sample (a cable reads that: a sample late) first,
+      * from that sample's phases, steps and settings */
+-    v2q = n && lv2 == 0.f && nets->onet[SRC_VCO2] == 255u && sca != SRC_VCO2 && scb != SRC_VCO2;
++    v2q = !P2_V2 && n && lv2 == 0.f && nets->onet[SRC_VCO2] == 255u && sca != SRC_VCO2 && scb != SRC_VCO2;
+     if (!v2q && s->v2q) {
+         uint32_t qw = s->v2w, q1 = s->ph1, q2 = s->ph2, qi1 = s->v2i[0], qi2 = s->v2i[1];
+         float q;
+@@ -1884,6 +2097,20 @@
+         uint32_t inc1, inc2, g1, g2;
+ 
+         /* the modulation generator */
++#if P2_MG
++        {
++            float up = s->mg + mg_su, dn = s->mg - mg_sd, ru, rd;
++            uint32_t u = s->mg_up, tu, td;
++            ru = MG_TH - (up - MG_TH) * (mg_sd / mg_su);
++            rd = -MG_TH + (-MG_TH - dn) * (mg_su / mg_sd);
++            tu = u && up >= MG_TH;
++            td = !u && dn <= -MG_TH;
++            s->mg = u ? (tu ? ru : up) : (td ? rd : dn);
++            s->mg_up = (uint8_t)(u ? !tu : td);
++            d14 = !s->mg_up;
++            ms20_nets_sel(s, d11 | d14 << 1 | d1 << 2);
++        }
++#else
+         if (s->mg_up) {
+             s->mg += mg_su;
+             if (s->mg >= MG_TH) { s->mg = MG_TH - (s->mg - MG_TH) * (mg_sd / mg_su); s->mg_up = 0; }
+@@ -1891,7 +2118,8 @@
+             s->mg -= mg_sd;
+             if (s->mg <= -MG_TH) { s->mg = -MG_TH + (-MG_TH - s->mg) * (mg_su / mg_sd); s->mg_up = 1; }
+         }
+-        if ((s->mg_up == 0u) != d14) {             /* IC15a turns: D14 with it, J7's resistance, the set it is in */
++#endif
++        if (!P2_MG && (s->mg_up == 0u) != d14) {             /* IC15a turns: D14 with it, J7's resistance, the set it is in */
+             d14 = !d14;
+             ms20_nets_sel(s, d11 | d14 << 1 | d1 << 2);
+         }
+@@ -1907,7 +2135,7 @@
+         /* The keyboard's trigger (see KT_VSAT): a key on the ladder (the lowest is 1.69 V, over IC13's 0.441 V: every
+          * key is a key; FLAT-20's notes under the keyboard's lowest C are taken as keys the same) swings IC13, whose
+          * output charges C17 through R85; IC18 reads C17 through R84 with R83's hysteresis. Both outputs slew. */
+-        if (!s->kt_still && s->kt13 == kt13t) {    /* (IC13 where the keys put it: C17 alone moving, IC18 perhaps) */
++        if (!P2_KT && !s->kt_still && s->kt13 == kt13t) {    /* (IC13 where the keys put it: C17 alone moving, IC18 perhaps) */
+             union { float f; uint32_t u; } a17, b17;
+             float v18 = s->kt18, t;
+             a17.f = s->kt17;
+@@ -1924,7 +2152,7 @@
+                 b17.f = s->kt17;
+                 if (a17.u == b17.u) { s->kt_still = 1; s->kt_sg = (uint8_t)(kgate != 0u); }
+             }
+-        } else if (!s->kt_still) {
++        } else if (P2_KT || !s->kt_still) {
+             union { float f; uint32_t u; } a13, a17, a18, b13, b17, b18;
+             float v18 = s->kt18, t;
+             a13.f = s->kt13;
+@@ -1965,10 +2193,20 @@
+             /* C42: IC23 pin 2 (n1 inverted) high charges it through VR34; low, VR34 and D30 together empty it into the
+              * output's channel (eg_ron at 15 V); u the volts across them. R190 + R188 (11 M) to the Schmitt's output,
+              * its other load */
++#if P2_EGSEL
++            {
++                float vb = s->e2nb ? 15.f : 0.f, c = s->c42, u = eg_diode(&e2_dl, c * e2_go);
++                float cc = c + ((15.f - c) * e2_gc - (c - vb) * (1.f / EG_R11M)) * (1.f / (EG_C42 * MS_FS));
++                float cd = c - ((c - u) * e2_go + (c - vb) * (1.f / EG_R11M)) * (1.f / (EG_C42 * MS_FS));
++                s->c42 = g2 ? cd : cc;
++            }
++            if (0)
++#else
+             if (!g2)
++#endif
+                 s->c42 += ((15.f - s->c42) * e2_gc - (s->c42 - (s->e2nb ? 15.f : 0.f)) * (1.f / EG_R11M))
+                           * (1.f / (EG_C42 * MS_FS));
+-            else {
++            else if (!P2_EGSEL) {
+                 float u = eg_diode(&e2_dl, s->c42 * e2_go);
+                 s->c42 -= ((s->c42 - u) * e2_go + (s->c42 - (s->e2nb ? 15.f : 0.f)) * (1.f / EG_R11M)) * (1.f / (EG_C42 * MS_FS));
+             }
+@@ -2023,7 +2261,15 @@
+         {
+             uint32_t k, q, n1 = nets->n1;
+             float *const nv = s->nv;
++#if P2_NETSUM
++            (void)q; (void)n1;
++            for (k = 0; k < P2_NV - 1u; k++) nv[k] = nets->c[k];
++            nv[P2_NV - 1u] = 0.f;
++            for (k = 0; k < P2_NT; k++) nv[p2tn[k]] += *p2tw[k] * s->sv[p2ts[k]];
++            k = 255u;
++#else
+             for (k = 0; k < n1; k++) nv[k] = nets->c[k] + nets->w[k][1] * s->sv[nets->out[k][1]];   /* (one output) */
++#endif
+             for (; k < nets->nnet; k++) {
+                 const float *wk = nets->w[k];
+                 const uint8_t *ok = nets->out[k];
+@@ -2035,15 +2281,35 @@
+             /* MG OUT's rectangle (J7, see MG_C22), IC15a high: 13.5 V through D14 and R145, R146 to ground (ms20_dout;
+              * nothing in J7: 7 k, 1.84 mA, 0.594 V, 4.98 V). ESP TRIG OUT (J30, see ESP_R9), IC1b's output through D1
+              * and R9, R34 */
++#if P2_DOUT
++            p2_dout(s, nv, 0u, s->kt18, KT_R82, KT_K81, d11);
++            p2_dout(s, nv, 1u, KT_VSAT, MG_R145, MG_K146, d14);
++            p2_dout(s, nv, 2u, s->esp_ic1, ESP_R9, ESP_K34, d1);
++            if (0)
++#endif
+             if (d11 && (dpm & 1u)) ms20_dout(s, nv, 0u, s->kt18, KT_R82, KT_K81);   /* KBD TRIG OUT: IC18, D11, R82, R81 */
+-            if (d14 && (dpm & 2u)) ms20_dout(s, nv, 1u, KT_VSAT, MG_R145, MG_K146);
+-            if (d1 && (dpm & 4u)) ms20_dout(s, nv, 2u, s->esp_ic1, ESP_R9, ESP_K34);   /* (empty: ms20_dlazy) */
++            if (!P2_DOUT && d14 && (dpm & 2u)) ms20_dout(s, nv, 1u, KT_VSAT, MG_R145, MG_K146);
++            if (!P2_DOUT && d1 && (dpm & 4u)) ms20_dout(s, nv, 2u, s->esp_ic1, ESP_R9, ESP_K34);   /* (empty: ms20_dlazy) */
+             d1s = d1;
+             vo1s = s->esp_ic1;
+             /* INITIAL GAIN (J22): D22 into node B, solved here as the set it is in sees it: the set's own voltage vn
+              * behind its resistance rn, then the diode, then node B: R125 to EG2, R122 to ground and R124 to the base
+              * (at Vbe), 83.3 k to vb0. A - x = (rn + 83.3 k) Is (exp(x / nVT) - 1), A = vn - vb0, x D22's volts
+              * (ms_d1555t; d22_r for the set's rn, d22_rg). Every input in the set sees the diode's current through rn. */
++#if P2_D22
++            {
++                uint32_t pl = nets->plug[DST_GAIN], m = pl ? nets->net[DST_GAIN] : 0u;
++                float gs = pl ? nets->w[m][0] : 0.f, gg = gs > 0.f ? gs : 1e-5f, x, di;
++                const float rb = 1.f / (1.f / 100e3f + 1.f / 1e6f + 1.f / VCA_RB);
++                float a = (pl ? nv[m] : 0.f) - rb * (s->e2 * (1.f / 100e3f) + s->vca_vbe * (1.f / VCA_RB));
++                if (gg != s->d22_rg) { s->d22_rg = gg; s->d22_r = ms_d1555_r(1.f / gg + rb); }
++                x = ms_d1555t(a > 0.f ? a : 0.f, &s->d22_r);
++                di = (a - x) / s->d22_r.r;
++                di = (pl && gs > 0.f && a > 0.f) ? di : 0.f;
++                s->d22_i = di;
++                if (pl) nv[m] -= di / gg;
++            }
++#else
+             if (nets->plug[DST_GAIN]) {
+                 uint32_t m = nets->net[DST_GAIN];
+                 float gs = nets->w[m][0];
+@@ -2068,6 +2334,7 @@
+                 s->d22_i = 0.f;
+                 s->d22_a = -1e30f;
+             }
++#endif
+         }
+ 
+         /* "Sample and hold": a FET (F1) between a buffer and C1 0.1 uF, on while CLOCK IN is above 1.36 V (R6 10 k /
+@@ -2089,10 +2356,20 @@
+          * The amplifier's gain is its feedback over R, trimmed (VR2) to pass a signal as it is at 5 V: at c of 5 V's
+          * current, 2 ^ (l (0.8322 - 0.04434 l)), l = log2 c. Its slowness (3 ms on, 40 ms off) is a CdS cell's,
+          * not from the data sheet (which times it only at 20 mA). */
++#if P2_MVCA
++        {
++            float c = MS_IN(DST_MVCA_CTL, s->e1 * 5.f * k_mvca), l, g;
++            c = ms_clamp(c * 0.2072f - 0.0363f, 0.f, 1.49f);
++            l = ms_log2(c > 1e-6f ? c : 1e-6f);
++            g = ms_exp2(l * (0.8322f - 0.04434f * l));
++            s->mvca_c = c;
++            s->mvca_g = c > 1e-6f ? g : 0.f;
++        }
++#endif
+         if (nets->plug[DST_MVCA_IN]) {
+             float c = MS_IN(DST_MVCA_CTL, s->e1 * 5.f * k_mvca), want = 0.f, d;
+             c = ms_clamp(c * 0.2072f - 0.0363f, 0.f, 1.49f);      /* the LED's current, of what 5 V gives */
+-            if (c != s->mvca_c) {                   /* (CONTROL standing still: the same gain) */
++            if (!P2_MVCA && c != s->mvca_c) {                   /* (CONTROL standing still: the same gain) */
+                 s->mvca_c = c;
+                 if (c > 1e-6f) {
+                     float l = ms_log2(c);
+@@ -2107,7 +2384,7 @@
+         }
+ 
+         /* the external signal processor */
+-        if (esp_on) {
++        if (P2_ESP || esp_on) {
+             float a, b, r, k, h;
+             s->esp_v1 += (-MS_IN(DST_ESP_IN, 0.f) * esp_g - s->esp_v1) * esp_k17;   /* (inverting; C17 across the feedback) */
+             s->esp_v1 = ms_clamp(s->esp_v1, -13.5f, 13.5f);
+@@ -2158,7 +2435,7 @@
+         cv = MS_IN(DST_VCO_CV, s->cv);
+         cv2 = MS_IN(DST_VCO2_CV, cv);
+         f = ms_clamp(v_tb * a_fm_mg + v_freq * a_fm_eg, -12.f, 6.f);
+-        if (f != s->fm_x) { s->fm_x = f; s->fm_y = ms_exp2(f); }     /* (with both FM knobs at 0 it never changes) */
++        if (P2_FM || f != s->fm_x) { s->fm_x = f; s->fm_y = ms_exp2(f); }     /* (with both FM knobs at 0 it never changes) */
+         fm = s->fm_y;
+         f = (cv + voff1) * c1 * fm;
+         inc1 = (uint32_t)ms_clamp(f, 256.f, 2.0e9f);   /* (256: standing still, and the steps' corrections stay finite) */
+@@ -2166,14 +2443,47 @@
+         inc2 = (uint32_t)ms_clamp(f, 256.f, 2.0e9f);
+         ph1 += inc1;
+         ph2 += inc2;
++#if P2_SCOPE
++        {
++            uint32_t tw = sct == 1u ? ph1 < inc1 : sct == 2u ? ph2 < inc2 : 0u, j = scwn & 7u;
++            s->scope_wrap[j] = tw ? scw : s->scope_wrap[j];
++            s->scope_inc = tw ? (sct == 1u ? inc1 : inc2) : s->scope_inc;
++            scwn += tw;
++        }
++        if (0) {
++#else
+         if (sct && (sct == 1u ? ph1 < inc1 : ph2 < inc2)) {   /* the scope's trigger */
++#endif
+             s->scope_wrap[scwn & 7u] = scw;
+             scwn++;
+             s->scope_inc = sct == 1u ? inc1 : inc2;
+         }
+         /* VCO 1. The sawtooth is 7.5 V peak to peak (the block diagram's check point 10). The pulse is a comparator
+          * on it (+-13.5 V through R2 100 k / R1 6.8 k: +-0.86 V); it also feeds the ring modulator whatever WAVE FORM says */
++#if P2_WAVE
++        {
++            float a = (float)(int32_t)(ph1 - 0x80000000u) * (3.75f / 2147483648.f), q, tri, saw1, s2, p50, p14, rg;
++            uint32_t k;
++            sq1 = ms_pulse(ph1, inc1, pw);
++            a = a < 0.f ? -a : a;
++            q = a * (64.f / 3.84f);
++            k = (uint32_t)q;
++            q -= (float)k;
++            tri = 1.364f - 0.909f * (MS20_TRI[k] + (MS20_TRI[k + 1u] - MS20_TRI[k]) * q);
++            saw1 = ms_saw(ph1, inc1) * 3.75f;
++            o1 = w1 == 0 ? tri : w1 == 1 ? saw1 : w1 == 2 ? sq1 * 0.86f : white;
++            s2 = ms_saw(ph2, inc2) * 3.75f;
++            p50 = ms_pulse(ph2, inc2, 0x80000000u);
++            p14 = ms_pulse(ph2, inc2, 0xDC560000u);
++            rg = 0.0385f - 0.6535f * sq1 * p50;
++            o2 = w2 == 0 ? s2 : w2 == 1 ? p50 * 0.86f : w2 == 2 ? p14 * 0.86f : rg;
++            if (v2q) { o2 = 0.f; v2i1 = inc1; v2i2 = inc2; } else s->sv[SRC_VCO2] = o2;
++        }
++        if (0) {
++#else
+         sq1 = w1 == 2 || (w2 == 3 && !v2q) ? ms_pulse(ph1, inc1, pw) : 0.f;   /* (only those two use it) */
++#endif
++#if !P2_WAVE
+         if (w1 == 0) {                              /* the triangle: the rectifier, then R6 10 k / R7 100 k to +15 V */
+             float a = (float)(int32_t)(ph1 - 0x80000000u) * (3.75f / 2147483648.f), q;
+             uint32_t k;
+@@ -2200,6 +2510,9 @@
+             else o2 = 0.0385f - 0.6535f * sq1 * ms_pulse(ph2, inc2, 0x80000000u);
+             s->sv[SRC_VCO2] = o2;
+         }
++#else
++        }
++#endif
+         s->sv[SRC_VCO1] = o1;
+ 
+         /* The mixer (IC8, inverting, 100 k all round; EXT SIGNAL IN is its third input), then R100 20 k / R104 47 down
+@@ -2210,7 +2523,7 @@
+          * 44.1 kHz is fast enough for an oscillator patched into CUTOFF FREQ, and it is most of what a sample costs) */
+         if (i & 1u) {
+             f = hp_base + v_tb * a_hp_mg + MS_IN(DST_HP_CUT, e2f * k_vcf) * a_hp_eg;
+-            if (f != s->hp_f) {                     /* (a cutoff that stands still: as it was) */
++            if (P2_CUT || f != s->hp_f) {                     /* (a cutoff that stands still: as it was) */
+                 s->hp_f = f;
+                 g = 500.f * ms_exp2(ms_clamp(f, -8.f, 8.f));
+                 g = g / (1.f + g * (1.f / 75e3f));  /* (the chip runs out of current at the top: 15.3 kHz at 10) */
+@@ -2218,7 +2531,7 @@
+             }
+         } else {
+             f = lp_base + v_tb * a_lp_mg + MS_IN(DST_LP_CUT, e2f * k_vcf) * a_lp_eg;
+-            if (f != s->lp_f) {
++            if (P2_CUT || f != s->lp_f) {
+                 s->lp_f = f;
+                 g = 500.f * ms_exp2(ms_clamp(f, -8.f, 8.f));
+                 g = g / (1.f + g * (1.f / 75e3f));
+@@ -2233,9 +2546,25 @@
+         y = ms20_k35(&s->lp, y * (47.f / 2247.f), s->lp_t, s->lp_t * (1.f / MS20_K35_R), be_lp, 0, i == 0);
+         s->lp_dc += (y - s->lp_dc) * 0.0001f;
+         y -= s->lp_dc;
++#if P2_SCOPE
++        {
++            uint32_t w = scw & (MS_SCOPE_N - 1u), hit;
++            scn = sca ? scn + 1u : scn;
++            hit = sca && (uint16_t)scn >= scd;
++            if (!P2_DOUT && scz) ms20_dlazy(s, d11 | d14 << 1 | d1s << 2, vo1s);
++            sc = sca == MS_SCOPE_LP ? y : sca == MS_SCOPE_MIX ? x : sca < MS_NSRC ? s->sv[sca] : sc;
++            sc2 = scb == MS_SCOPE_LP ? y : scb == MS_SCOPE_MIX ? x : scb && scb < MS_NSRC ? s->sv[scb] : sc2;
++            s->scope[0][w] = (int16_t)ms_clamp(sc * 1000.f, -32000.f, 32000.f);
++            s->scope[1][w] = (int16_t)ms_clamp(sc2 * 1000.f, -32000.f, 32000.f);
++            scw += hit;
++            scn = hit ? 0u : scn;
++        }
++        if (0) {
++#else
+         if (sca && (uint16_t)++scn >= scd) {     /* the screen's scope */
++#endif
+             uint32_t w = scw & (MS_SCOPE_N - 1u);
+-            if (scz) ms20_dlazy(s, d11 | d14 << 1 | d1s << 2, vo1s);
++            if (!P2_DOUT && scz) ms20_dlazy(s, d11 | d14 << 1 | d1s << 2, vo1s);
+             sc = sca == MS_SCOPE_LP ? y : sca == MS_SCOPE_MIX ? x : sca < MS_NSRC ? s->sv[sca] : sc;
+             sc2 = scb == MS_SCOPE_LP ? y : scb == MS_SCOPE_MIX ? x : scb && scb < MS_NSRC ? s->sv[scb] : sc2;
+             s->scope[0][w] = (int16_t)ms_clamp(sc * 1000.f, -32000.f, 32000.f);
+@@ -2259,7 +2588,7 @@
+          * from the last w. */
+         vx = s->e2 * (1e6f / 1.1e6f) + s->d22_i * VCA_RTH;   /* R125, R122: EG2's Thevenin volts at R124's far end, 90.9 k
+                                                                  behind; D22's current (INITIAL GAIN) into it */
+-        if ((i & 1u) && vx != s->vca_vx) {          /* (EG2 standing still, as at rest or at SUSTAIN: Ib as it was) */
++        if ((i & 1u) && (P2_VCA || vx != s->vca_vx)) {          /* (EG2 standing still, as at rest or at SUSTAIN: Ib as it was) */
+             uint32_t k;
+             s->vca_vx = vx;
+             vx = ms_clamp(vx * 25.f, 0.f, 256.99f);
+@@ -2283,7 +2612,29 @@
+             float ib = s->vca_ib, w = s->vca_w, a, ie = 0.f, dw;
+             a = y * (220.f / 6420.f) - s->vca_c + VCA_RS * ib + 0.02585f * VCA_LN1BF - w;
+             dw = a;
+-            if (ib >= 1e-15f) {                     /* (Ib under 1 fA, shut: Ie under 0.3 pA, 50 nV at IC11, not worked out) */
++#if P2_VCA
++            {
++                float e = ms_exp2(w * (-1.442695f / 0.02585f)), sn = e + kf, isn, dw2, isna, dwa, isnb, dwb, iea;
++                float b = VCA_BR * ib * (1.f - e), gd = VCA_BR * ib * (1.f + kf) * e * (1.f / 0.02585f);
++                float q = sn * sn + VCA_RS * gd, h = 1.f / (sn * q);
++                uint32_t on = ib >= 1e-15f, fast = sn < 1e12f;
++                isna = q * h;
++                dwa = (a * sn - VCA_RS * b) * (sn * sn * h);
++                isnb = 1.f / sn;
++                dwb = sn * (a * sn - VCA_RS * b) / q;
++#ifdef P2_VCAFAST
++                fast = 1;
++#endif
++                isn = fast ? isna : isnb;
++                dw2 = fast ? dwa : dwb;
++                iea = (b + gd * isn * dw2) * isn;
++                dw = on ? dw2 : a;
++                ie = on ? iea : 0.f;
++            }
++            if (0) {
++#else
++            if (ib >= 1e-15f) {
++#endif                     /* (Ib under 1 fA, shut: Ie under 0.3 pA, 50 nV at IC11, not worked out) */
+                 float e = ms_exp2(w * (-1.442695f / 0.02585f)), sn = e + kf, isn;
+                 float b = VCA_BR * ib * (1.f - e), gd = VCA_BR * ib * (1.f + kf) * e * (1.f / 0.02585f);
+                 float q = sn * sn + VCA_RS * gd;
+@@ -2313,7 +2664,11 @@
+         {
+             uint32_t q, m = nets->onet[SRC_SIGNAL];
+             wv = s->sv[SRC_SIGNAL];
++#if P2_NETSUM
++            { float acc = *p2wc; (void)q; for (q = 0; q < P2_NS; q++) acc += *p2ww[q] * s->sv[p2ws[q]]; wv = m != 255u ? acc : wv; }
++#else
+             if (m != 255u) { wv = nets->c[m]; for (q = 1; q <= nets->nout[m]; q++) wv += nets->w[m][q] * s->sv[nets->out[m][q]]; }
++#endif
+             s->out_dc += (y - wv) * vol_k;
+             s->sv[SRC_PHONES] = ms_clamp(wv * -5.74f, -13.5f, 13.5f);
+         }
+@@ -2326,8 +2681,12 @@
+                 uint32_t q, m = nets->net[DST_LINE_OUT];
+                 if (wlo) lo = wv;                   /* (SIGNAL OUT's set, as the wiper had it just now) */
+                 else {
++#if P2_NETSUM
++                    float acc = *p2lc; (void)q; (void)m; for (q = 0; q < P2_NS; q++) acc += *p2lw[q] * s->sv[p2ls[q]]; lo = acc;
++#else
+                     lo = nets->c[m];
+                     for (q = 1; q <= nets->nout[m]; q++) lo += nets->w[m][q] * s->sv[nets->out[m][q]];
++#endif
+                 }
+                 /* the mixer's input: a capacitor (5 Hz: a CV patched in is no DC at the FM-1's output), its rails */
+                 s->line_dc += (lo - s->line_dc) * 0.000356f;
+@@ -2348,7 +2707,7 @@
+      * keyboard trigger's (LED2, lit by IC18 low: see KT_VSAT), the ESP's TRIG and PEAK */
+     if (n) {                                        /* (for whoever looks: the sets as they were, the empty diode outputs) */
+         for (i = 0; i < nets->npl; i++) s->jv[nets->pl[i]] = s->nv[nets->net[nets->pl[i]]];
+-        if (dpm != 7u) ms20_dlazy(s, d11 | d14 << 1 | d1s << 2, vo1s);
++        if (!P2_DOUT && dpm != 7u) ms20_dlazy(s, d11 | d14 << 1 | d1s << 2, vo1s);
+     }
+     s->lamp = (uint8_t)((s->mg_up ? 1u : 0u) | (s->kt18 < 0.f ? 2u : 0u) | (esp_on && s->esp_gate ? 4u : 0u) | (esp_on && s->esp_pk ? 8u : 0u));
+     if (!(s->out_lp - s->out_lp == 0.f)) {         /* not a number, whatever made it: the signal path starts again */
