@@ -4,6 +4,8 @@
 
 _A robot tried putting an analog soul in your digital synth._
 
+[Install it on the firmware hub here](https://thefirmwarehub.com/firmware/flat20/)
+
 FLAT-20 is a component-level model of a revision 1 Korg MS-20 synthesizer running on the M-VAVE
 FM-1. Its goal is to be a faithful, playable recreation of the real device, with zero (_audible_)
 compromises to its output. It's based on published schematics and service documents. It has a very
