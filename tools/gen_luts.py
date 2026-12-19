@@ -203,11 +203,20 @@ def main():
             print(f'#define {k} {v:.8e}f')
         return
 
-    # Verify tables verbatim
-    for name, want in (('MS20_CUT', cut_str), ('MS20_MVCA', mv_str)):
-        m = re.search(rf'static FM1_HOTDATA const float {name}\[\d+\] = \{{[^;]+\}};', src)
-        if not m or m.group(0) != want:
-            sys.exit(f'ms20.h {name} differs from tools/gen_luts.py')
+    # Verify tables match generated coefficients within float32 rounding tolerance (cross-platform libm safe)
+    parsed = {}
+    for name, pieces in (('MS20_CUT', cut_p), ('MS20_MVCA', mv_p)):
+        m = re.search(rf'static FM1_HOTDATA const float {name}\[(\d+)\] = \{{([^;]+)\}};', src)
+        if not m:
+            sys.exit(f'ms20.h missing {name}')
+        got_vals = [float(x.rstrip('f')) for x in re.findall(r'[-+]?\d+(?:\.\d+)?(?:e[+-]?\d+)?f', m.group(2))]
+        want_vals = [c for row in pieces for c in row]
+        if len(got_vals) != int(m.group(1)) or len(got_vals) != len(want_vals):
+            sys.exit(f'ms20.h {name} length {len(got_vals)} != {len(want_vals)}')
+        for i, (got, want) in enumerate(zip(got_vals, want_vals)):
+            if abs(got - want) > 2e-6 * abs(want) + 1e-12:
+                sys.exit(f'ms20.h {name}[{i}] = {got:.8e}, expected {want:.8e}')
+        parsed[name] = [tuple(got_vals[i:i + 4]) for i in range(0, len(got_vals), 4)]
 
     # Verify derived defines match within 1e-6 relative error
     want_defs = {
@@ -219,11 +228,11 @@ def main():
         if abs(got - want) > 1e-6 * max(1.0, abs(want)):
             sys.exit(f'ms20.h {name} = {got:.8e}, expected {want:.8e}')
 
-    # Verify error bounds in float32
+    # Verify error bounds in float32 using the actual table from ms20.h
     max_cut_rel = 0.0
     for i in range(20001):
         f = f_lo + (f_hi - f_lo) * i / 20000.0
-        y = cut_eval(cut_p, f)
+        y = cut_eval(parsed['MS20_CUT'], f)
         ref = cut_tan(f)
         max_cut_rel = max(max_cut_rel, abs(y - ref) / ref)
     if max_cut_rel > 2e-5:
@@ -232,7 +241,7 @@ def main():
     max_mv_abs = 0.0
     for i in range(1, 20000):
         c = 1.49 * i / 20000.0
-        y = mvca_eval(mv_p, c)
+        y = mvca_eval(parsed['MS20_MVCA'], c)
         max_mv_abs = max(max_mv_abs, abs(y - mvca_exact(c)))
     if max_mv_abs > 6e-5:
         sys.exit(f'MS20_MVCA max abs error {max_mv_abs:.3e} > 6e-5')
