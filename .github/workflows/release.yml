@@ -1,5 +1,6 @@
 # FLAT-20: build the package on GitHub, run the host tests, and on a tag vX.Y publish the release with a build
 # attestation (actions/attest-build-provenance): the Firmware Hub shows "Built from source" for exactly these files.
+# Before tagging a release, regenerate docs/panel-diagram.png on macOS (`./tools/gen_panel_diagram.py`) and commit it.
 # The JieLi toolchain comes from pkgman.jieliapp.com (tools/get_toolchain.sh), the AC79 SDK from gitee.com, as in
 # sloopDX's and OberVave's workflows. Run by hand (workflow_dispatch) for a test build without a release.
 name: release

@@ -52,6 +52,22 @@ build's identity is `FM-1_1978`, the MS-20's year: it is what the FM-1 reports a
 A tag `vX.Y.Z` on GitHub builds and publishes it (`.github/workflows/release.yml`); the hub picks up a new release
 by itself, and the card's text and picture come from `fmhub.json`.
 
+### Release checklist
+
+Before tagging `vX.Y.Z`:
+
+1. Regenerate the panel-to-screen diagram on macOS (requires Python 3 with Pillow and Swift for `mac/`'s `panel-render`)
+   and commit if changed so `docs/panel-diagram.png` stays in sync with `firmware/src/flat20.c` and `mac/`:
+   ```sh
+   ./tools/gen_panel_diagram.py
+   ```
+2. Build and run the host test suite:
+   ```sh
+   ./build.sh && sh tests/run_tests.sh
+   ```
+3. Optionally build a local release package (`./build.sh --release X.Y.Z`), then push the `vX.Y.Z` tag so
+   `.github/workflows/release.yml` builds, attests, and publishes the release.
+
 ## 4. Test
 
 ```sh

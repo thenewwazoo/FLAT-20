@@ -27,6 +27,8 @@ public enum Geometry {
     public static let cheek: CGFloat = 170
     /// 37-key range (C3–C6; lowest C is MIDI note 48 in FLAT-20).
     public static let lowNote = 48, highNote = 84
+    /// Left edge of the black patch panel in panel units.
+    public static let patchPanelX: CGFloat = P(898, 0).x
 }
 
 public enum KnobSize: Sendable {
@@ -36,9 +38,9 @@ public enum KnobSize: Sendable {
     case selector
     case standard
     /// Skirt diameter (cap diameter is ~0.7x).
-    var diameter: CGFloat { switch self { case .big: 60; case .selector: 68; case .standard: 42 } }
+    public var diameter: CGFloat { switch self { case .big: 60; case .selector: 68; case .standard: 42 } }
     /// how far below the centre the knob's name is printed
-    var labelDrop: CGFloat { switch self { case .big: 51; case .selector: 45; case .standard: 35.5 } }
+    public var labelDrop: CGFloat { switch self { case .big: 51; case .selector: 45; case .standard: 35.5 } }
 }
 
 public enum KnobKind: Sendable {
