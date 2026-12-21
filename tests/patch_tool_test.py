@@ -86,14 +86,14 @@ try: T.jack_id("trig out"); ok = False
 except ValueError as e: ok = "KBD TRIG OUT" in str(e) and "ESP TRIG OUT" in str(e)
 check("TRIG OUT: the keyboard's or the ESP's, asked", ok)
 check("LINE OUT *, the FM-1's lead to the mixer, by name", J("line out") == "LINE OUT *" and J("band pass") == "BAND PASS OUT")
-# a STATE from a firmware before LINE OUT * (one input fewer, every jack the same number): read, and written to as it is
+# a STATE from a firmware before SYNC OUT * (one input fewer, every jack the same number): read, and written to as it is
 old = T.parse_state(T.HEAD + [T.STATE, T.NPARAM, T.NSRC, T.NDST - 1] + [0] * (2 * T.NPARAM + 2 * T.NCABLE) + [0, 0, 3] + [0] * 12)
 check("a firmware with one input fewer: its STATE read", old is not None and old["ndst"] == T.NDST - 1)
 m = T.messages(old, cab=[(T.jack_id("s&h out"), T.jack_id("total"))])
 check("... its cables sent with its own count of inputs", m and m[-1][1][5:8] == [T.CABLES, T.NSRC, T.NDST - 1], m)
-try: T.messages(old, cab=[(T.jack_id("band pass"), T.jack_id("line out"))]); ok = False
-except ValueError as e: ok = "LINE OUT" in str(e)
-check("... and a cable into LINE OUT * refused there: it has none", ok)
+try: T.messages(old, cab=[(T.jack_id("band pass"), T.jack_id("sync out"))]); ok = False
+except ValueError as e: ok = "SYNC OUT" in str(e)
+check("... and a cable into SYNC OUT * refused there: it has none", ok)
 
 # 2. through the firmware: knobs of every kind, to the sixteenth, and a new patch panel
 S0 = run(["1500 end"])

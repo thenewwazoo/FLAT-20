@@ -29,6 +29,9 @@ static void app_tick(void);
 #define APP_TICK app_tick            /* (platform.c: the timer interrupt, after each step of the key scan) */
 #define APP_MONO 1                   /* (platform.c: app_audio gives one channel; the MS-20 has one, the DAC and the USB get it twice) */
 #define APP_NAME "FLAT-20"
+static uint32_t sync_out_on, sync_out_mask;
+#define APP_SYNC_ON()   (sync_out_on)
+#define APP_SYNC_MASK() (sync_out_mask)
 #include "platform.c"
 #include "ms20.h"
 #include "ms20_link.h"
@@ -110,8 +113,13 @@ _Static_assert(sizeof(ms20_patch_t) == 100u, "the patch is 25 words (ev_call cop
 typedef union { ms20_patch_t p; uint32_t w[25]; } ev_patch_t;
 static ev_patch_t ap, apub[2], mbox;            /* the patch the render plays; as published; a preset on its way (EVM_LOAD) */
 static volatile uint32_t apub_i;                /* (apub: the main loop reads [apub_i]) */
-static volatile uint32_t pub_word, pub_last = 255u, pub_hold, pub_mr;   /* the player after the last half (ms20_frame's word;
-                                                   the last note played, 255 none; HOLD); the main ring read up to there */
+static volatile uint32_t pub_word, pub_last = 255u, pub_hold, pub_mr, pub_bpm10;   /* the player after the last half (ms20_frame's word;
+                                                   the last note played, 255 none; HOLD); the main ring read up to there; MIDI BPM * 10 */
+/* MG sync: a division's cycle in MIDI clocks (24 a quarter), and ceil(2^20 / that): pos / L as a multiply and a shift (exact for
+ * pos < CLK_GRID). CLK_GRID: the least common multiple of them, so the grid from 0xFA repeats without a seam. */
+#define CLK_GRID 1152u
+static const uint16_t MG_TICKS[13] = {384, 192, 96, 48, 36, 24, 18, 16, 12, 8, 6, 4, 3};
+static const uint32_t MG_RECIP[13] = {2731, 5462, 10923, 21846, 29128, 43691, 58255, 65536, 87382, 131072, 174763, 262144, 349526};
 #define MRQ 64u
 static uint32_t mr_q[MRQ], mr_t[MRQ];           /* the main loop's events and their stamps */
 static volatile uint32_t mr_w, mr_r;
@@ -125,6 +133,9 @@ static struct {
     uint32_t cm, fru;                           /* the calls with a change in ev_chg (a bit each); app_audio's fr all ev.cur */
     uint32_t chg[HALF_FRAMES + 1u];             /* the player's word from each frame on | EV_CHG ([HALF_FRAMES]: no frame) */
     uint32_t op[EV_NCALL + 1u][EV_OPS + 1u], nop[EV_NCALL + 1u];   /* each call's changes ([.][EV_OPS], [EV_NCALL]: none) */
+    uint32_t clk_last_t, clk_dt, clk_cnt, clk_seen, clk_timeout;   /* MIDI clock (0xF8 / 0xFA) tracking */
+    uint32_t clk_pulse, clk_mg, clk_pos;        /* bit c (0..7) = 1 if call c has a 2-PPQN pulse / an MG phase reset (a division's
+                                                   downbeat); clk_pos: the next 0xF8's tick since 0xFA, mod CLK_GRID */
 } ev = {.last = 255u, .wheel = 127u, .nrpn = 0x3FFFu};
 #ifdef FLAT20_DIAG
 /* from arrival to the frame played, in frames (EV_L, unless late): 0 the keys, 1 MIDI (USB, TRS), 2 the main loop's */
@@ -167,6 +178,10 @@ static FM1_HOT void ev_block(void)
     uint32_t anchor = audio_anchor, wt = mi_w, wm = mr_w, rt = mi_r, rm = mr_r, fw = fq_w, fr = fq_r, go = 1, s, k;
     uint32_t h0 = ev.held[0], h1 = ev.held[1], h2 = ev.held[2], h3 = ev.held[3], ehold = ev.hold, gate = ev.gate;
     uint32_t wheel = ev.wheel, button = ev.button, nrpn = ev.nrpn, last = ev.last, note = ev.note, lost = 0, late = 0;
+    uint32_t clk_last_t = ev.clk_last_t, clk_dt = ev.clk_dt, clk_cnt = ev.clk_cnt;
+    uint32_t clk_seen = ev.clk_seen, clk_to = ev.clk_timeout + 1u, clk_pulse = 0u, clk_mg = 0u, clk_pos = ev.clk_pos;
+    uint32_t mgdiv = ((uint32_t)ap.p.p[P_MG_RATE] * 13u) >> 7, mgon = syn.mg_midi_en;
+    mgdiv = EV_SEL(mgdiv > 12u, 12u, mgdiv);
     RING_PUBLISH();                             /* (the slots after the indices) */
     for (k = 0; k <= EV_NCALL; k++)
         ev.nop[k] = 0;
@@ -187,10 +202,14 @@ static FM1_HOT void ev_block(void)
         uint32_t hold = cc & (d1 == EV_HOLD) & (cable == 2u), bend = ty == 0xE0u;
         uint32_t mk = mn & (cin == EVM_KNOB), mw = mn & (cin == EVM_WHEEL), mc = mn & (cin == EVM_CABLE), ml = mn & (cin == EVM_LOAD);
         uint32_t op = kn | fine | mk | mc, take = go & (d < (int32_t)HALF_FRAMES), ci, j, c, w, bit, top, any, nr;
+        uint32_t rt_msg, f8, fa;
         ci = EV_SEL(take, f >> 5, EV_NCALL);
         take &= (op ^ 1u) | (ev.nop[ci] < EV_OPS);
         go = take;
         ci = EV_SEL(take, ci, EV_NCALL);
+        rt_msg = take & (mn ^ 1u) & (cin == 0xFu);
+        f8 = rt_msg & (st == 0xF8u);
+        fa = rt_msg & (st == 0xFAu);
         /* the keys held: one bit a note (a key down twice is held once; the highest is the one that counts) */
         w = d1 >> 5; bit = 1u << (d1 & 31u);
         {
@@ -231,8 +250,30 @@ static FM1_HOT void ev_block(void)
                                            EV_SEL(kn, d2 * MS_FINE, EV_SEL(fine, EV_SEL(d2 < MS_FINE, d2, MS_FINE - 1u), b)) << 16;
         ev.nop[ci] = EV_SEL(ml & take, 0u, ev.nop[ci] + (op & take));
         ev.rep |= (ml & take) << ci;
+        /* MIDI clock (0xF8 / 0xFA): 2 PPQN S-trigger and smoothed beat interval. 0xFA only starts the count over: the
+         * first 0xF8 after it is the downbeat, and pulses (a pulse at the 0xFA too would step a PO twice at a start) */
+        {
+            uint32_t dt = t - clk_last_t;
+            uint32_t valid_dt = f8 & clk_seen & (dt >= 150000u) & (dt <= 3000000u);
+            uint32_t new_dt = (uint32_t)((int32_t)clk_dt + (((int32_t)dt - (int32_t)clk_dt) >> 3));
+            uint32_t next_cnt = clk_cnt + 1u;
+            next_cnt = EV_SEL(next_cnt >= 12u, 0u, next_cnt);
+            clk_dt = EV_SEL(valid_dt, EV_SEL(clk_dt == 0u, dt, new_dt), clk_dt);
+            clk_last_t = EV_SEL(f8, t, clk_last_t);
+            clk_seen = EV_SEL(f8, 1u, clk_seen);
+            clk_to = EV_SEL(f8, 0u, clk_to);
+            clk_pulse |= (f8 & (clk_cnt == 0u)) << (ci & 7u);
+            {   /* the MG's downbeats: ticks since 0xFA, a multiple of the division's cycle: its phase starts over */
+                uint32_t L = MG_TICKS[mgdiv], R = MG_RECIP[mgdiv], pos = EV_SEL(fa, 0u, clk_pos), q = (pos * R) >> 20;
+                uint32_t nx = pos + 1u;
+                clk_mg |= (f8 & mgon & (pos == q * L)) << (ci & 7u);
+                nx = EV_SEL(nx >= CLK_GRID, 0u, nx);
+                clk_pos = EV_SEL(f8 | fa, EV_SEL(f8, nx, 0u), clk_pos);
+            }
+            clk_cnt = EV_SEL(fa, 0u, EV_SEL(f8, next_cnt, clk_cnt));
+        }
         /* the main loop's copy */
-        c = take & (fw - fr < FQ);
+        c = take & (rt_msg ^ 1u) & (fw - fr < FQ);
         j = EV_SEL(c, fw % FQ, FQ);
         fq_p[j] = p; fq_t[j] = t; fq_f[j] = ev.frame + f;
         fw += c;
@@ -253,6 +294,17 @@ static FM1_HOT void ev_block(void)
     ev.held[0] = h0; ev.held[1] = h1; ev.held[2] = h2; ev.held[3] = h3;
     ev.hold = ehold; ev.gate = gate; ev.wheel = wheel; ev.button = button; ev.nrpn = nrpn; ev.last = last; ev.note = note;
     ev.late += late;
+    {
+        uint32_t expired = clk_to > 260u;
+        ev.clk_last_t = clk_last_t;
+        ev.clk_dt = EV_SEL(expired, 0u, clk_dt);
+        ev.clk_cnt = clk_cnt;
+        ev.clk_seen = EV_SEL(expired, 0u, clk_seen);
+        ev.clk_timeout = EV_SEL(expired, 261u, clk_to);
+        ev.clk_pulse = clk_pulse;
+        ev.clk_mg = clk_mg;
+        ev.clk_pos = clk_pos;
+    }
     fq_lost += lost;
     RING_PUBLISH();
     mi_r = rt;
@@ -281,6 +333,15 @@ static FM1_HOT void ev_call(uint32_t c, uint32_t *fr)
         ms20_knob_at(&syn, k, r0, r1, fo, 32u);
         ap.p.cable[cc][ce] = (uint8_t)EV_SEL(cab, val, ap.p.cable[cc][ce]);
     }
+    if (ev.clk_pulse >> c & 1u) {
+        syn.midi_clk_rem = 220u;
+        if (syn.sync_en && !syn.nets.plug[DST_SYNC_OUT])   /* (SYNC OUT *'s normal: MIDI CLK *, a cable overrides it) */
+            syn.sync_rem = 110u;
+    }
+    if (ev.clk_mg >> c & 1u) {                  /* a downbeat of the MG's division: a new cycle, rising from its bottom */
+        syn.mg = syn.mg_peak ? MG_TH : -MG_TH;  /* (GLOBAL's MG PHASE: START at the bottom, rising, or PEAK: the top, falling) */
+        syn.mg_up = syn.mg_peak ? 0u : 1u;
+    }
     if (ev.cm >> c & 1u) {                      /* a change in this call: the word frame by frame */
         for (j = 0; j < 32u; j++) {
             uint32_t w = ev.chg[c * 32u + j], mk = 0u - (w >> 31);
@@ -307,6 +368,7 @@ static FM1_HOT void ev_publish(void)
     pub_word = ev.cur & ~EV_CHG;
     pub_last = ev.last;
     pub_hold = ev.hold;
+    pub_bpm10 = ev.clk_dt ? (600000000u + (ev.clk_dt >> 1)) / ev.clk_dt : 0u;
     RING_PUBLISH();
     pub_mr = mr_r;
 }
@@ -350,14 +412,18 @@ static FM1_HOT void app_audio(int32_t *out, uint32_t n)
         syn_ok = 1;
     }
     for (b = 0; b + 32u <= n; b += 32u, out += 32) {
-        if (!ev.pos)
+        if (!ev.pos) {
             ev_block();
+            syn.mg_midi_hz = ev.clk_dt ? 1000000.f / (float)ev.clk_dt : 0.f;
+        }
         ev_call(ev.pos >> 5, fr);
 #ifndef DIAG_NOFLOAT
 #ifdef FLAT20_DUMMY_ENGINE
         dummy_render(buf, 32u);
 #else
         ms20_run(&syn, &ap.p, fr, buf, 32u);
+        sync_out_on = syn.sync_on;
+        sync_out_mask = syn.sync_mask;
 #endif
 #endif
         for (i = 0; i < 32u; i++) {
@@ -567,10 +633,10 @@ static const struct { uint8_t p[4]; } PAGE[NPAGE] = {   /* each page's knobs, in
  * TRIANGLE and SQUARE here, the picture on the screen (jack_mark). (*: an FM-1 jack, not on an MS-20) */
 static const char *const SRC_NAME[MS_NSRC] = {"-", "KBD CV OUT", "KBD TRIG OUT", "MG OUT TRIANGLE", "MG OUT SQUARE",
     "EG 1 OUT", "EG 1 REV OUT", "EG 2 REV OUT", "S&H OUT", "VCA OUT", "WHITE", "PINK", "WHEEL", "SWITCH", "SIGNAL OUT",
-    "PHONES", "AMP OUT", "BAND PASS OUT", "F-V CV OUT", "ENV OUT", "ESP TRIG OUT", "VCO 1 *", "VCO 2 *"};
+    "PHONES", "AMP OUT", "BAND PASS OUT", "F-V CV OUT", "ENV OUT", "ESP TRIG OUT", "VCO 1 *", "VCO 2 *", "MIDI CLK *"};
 static const char *const DST_NAME[MS_NDST] = {"-", "TOTAL", "FREQ", "VCO 1+2 CV IN", "VCO 2 CV IN", "EXT SIGNAL IN",
     "HP CUTOFF FREQ", "LP CUTOFF FREQ", "INITIAL GAIN", "TRIG IN", "EG 1 TRIG IN", "S&H IN", "S&H CLOCK", "VCA IN",
-    "VCA CONTROL INPUT", "SIGNAL IN", "LINE OUT *"};
+    "VCA CONTROL INPUT", "SIGNAL IN", "LINE OUT *", "SYNC OUT *"};
 static const char *jack_name(uint32_t j)
 {
     return j == 0u || j >= MS_NJACK ? "-" : j < MS_NSRC ? SRC_NAME[j] : DST_NAME[j - (MS_NSRC - 1u)];
@@ -792,7 +858,7 @@ static const ms20_patch_t FACTORY[NPRESET] = {
         .cable = {{MS_JACK_OUT(SRC_SIGNAL), MS_JACK_IN(DST_ESP_IN)}, {MS_JACK_OUT(SRC_ESP_BPF), MS_JACK_IN(DST_LINE_OUT)}}},
 };
 static ms20_patch_t bank[NPRESET];
-static struct { uint8_t oct, preset; } set = {0, 1};
+static struct { uint8_t oct, preset, sync_out, mg_midi, mg_peak; } set = {0, 1, 0, 0, 0};
 
 /* Bank in flash (blob 0): the build's stamp, then NPRESET patches. Until 1.0 a bank is only good for the build that
  * saved it: any other (a firmware installed since) finds another stamp and starts from FACTORY, the saves gone, and
@@ -877,8 +943,24 @@ static char *put_u(char *p, uint32_t v)
  * -5.0 .. +5.0), or three while SEL is held or the knob has sixteenths, where a sixteenth is 0.005 of the scale
  * (10 / 2032, 5 / 1008): each fine detent changes the reading, and a coarse one reads the same in both. */
 static uint32_t fine_view;                      /* SEL held on a knob page */
+/* MG sync (set.mg_midi): the MG's FREQUENCY knob picks one of 13 divisions of the MIDI beat (ms20_run: MG_DIV), a
+ * detent a division, not a continuous rate. The knob rests in the middle of the division's span of its 128 steps. */
+#define MG_NDIV 13u
+static const char *const MG_DIV_LBL[MG_NDIV] = {
+    "4/1", "2/1", "1/1", "1/2", "1/4D", "1/4", "1/8D", "1/4T", "1/8", "1/8T", "1/16", "1/16T", "1/32"
+};
+static inline uint32_t mg_div_of(uint32_t p) { uint32_t d = (p * MG_NDIV) >> 7; return d >= MG_NDIV ? MG_NDIV - 1u : d; }
+static inline int mg_synced(uint32_t pi) { return pi == P_MG_RATE && set.mg_midi; }
+static inline int32_t mg_div_rest(uint32_t d) { return (int32_t)((d * 128u + 64u) / MG_NDIV); }   /* where a division's knob rests, 0..127 */
+/* the scale while synced: a tick at each division, five named (1/16, 15 px, has no room beside its tick in a 60 px
+ * column: the reading below says it) */
+static const uint8_t MG_DIV_NAMED[5] = {0, 2, 5, 8, 12};                 /* 4/1, 1/1, 1/4, 1/8, 1/32 */
 static void value_text(uint32_t pi, char *b)
 {
+    if (mg_synced(pi)) {
+        *put_s(b, MG_DIV_LBL[mg_div_of(patch.p[pi])]) = 0;
+        return;
+    }
     uint32_t v = patch.p[pi], n = ms20_knob(&patch, pi), fine = fine_view || patch.f[pi] != 0u, a, d;
     int32_t x;
     const pinfo_t *f = &PINFO[pi];
@@ -1125,6 +1207,22 @@ static void draw_knob(uint32_t pi, int32_t cx, int32_t cy)
             else text_c(x0 >> 4, (y0 >> 4) - 4, &FONT_LBL, PINFO[pi].names[-lk->marks[i] - 1], C_INK);
         }
         a = ang[(v >> 5) & 3];
+    } else if (mg_synced(pi)) {                 /* the MG on the MIDI clock: a tick a division, where its detent rests */
+        for (i = 0; i < (int32_t)MG_NDIV; i++) {
+            int32_t t = -150 + (mg_div_rest((uint32_t)i) * (int32_t)MS_FINE * 300 + 63 * (int32_t)MS_FINE) / (int32_t)MS_KNOB_MAX;
+            polar(qx, qy, 248, t, &x0, &y0);
+            polar(qx, qy, 284, t, &x1, &y1);
+            cv_seg(x0, y0, x1, y1, 7, C_INK);
+        }
+        for (i = 0; i < 5; i++) {               /* each name just clear of its tick's end: its box's nearest edge at 18.5 px */
+            const char *n = MG_DIV_LBL[MG_DIV_NAMED[i]];
+            int32_t t = -150 + (mg_div_rest(MG_DIV_NAMED[i]) * (int32_t)MS_FINE * 300 + 63 * (int32_t)MS_FINE) / (int32_t)MS_KNOB_MAX;
+            int32_t sx = isin(t), sy = isin(t + 90), w = text_w(&FONT_NUM, n);
+            int32_t r = 296 + (w * 8 * (sx < 0 ? -sx : sx) + 64 * (sy < 0 ? -sy : sy)) / 16384;
+            polar(qx, qy, r, t, &x0, &y0);
+            text_c(x0 >> 4, (y0 >> 4) - 3, &FONT_NUM, n, C_INK);
+        }
+        a = -150 + ((int32_t)ms20_knob(&patch, pi) * 300 + 63 * (int32_t)MS_FINE) / (int32_t)MS_KNOB_MAX;
     } else {                                    /* a pot: ticks at 0 .. 10 over 300 degrees */
         for (i = 0; i <= 10; i++) {
             int32_t t = -150 + 30 * i;
@@ -1165,7 +1263,7 @@ static void draw_col(uint32_t pg, uint32_t k)   /* one knob's column of the band
     cv_begin(COL_W, BAND_H, C_BLACK);
     draw_frame(pg, (int32_t)k * COL_W);
     draw_knob(pi, COL_W / 2, KNOB_Y);
-    text_c(COL_W / 2, y, &FONT_LBL, lk->l1, C_INK);
+    text_c(COL_W / 2, y, &FONT_LBL, mg_synced(pi) ? "RATE" : lk->l1, C_INK);
     if (lk->l2) text_c(COL_W / 2, y + 10, &FONT_LBL, lk->l2, C_INK);
     value_text(pi, v);
     text_c(COL_W / 2, y + 22, &FONT_LBL, v, C_INK2);
@@ -1416,13 +1514,22 @@ static void graph_mg(int32_t x0, int32_t w, int32_t top, int32_t h)
         py = y;
         pr = yr;
     }
-    hz100 = 100000000u / ((tot / 10u) * 4899u / lo);   /* a cycle: 489.9 us x tot / lo */
-    {
-        char *p = put_s(gr_r, "");
-        p = put_u(p, hz100 / 100u);
+    if (set.mg_midi && pub_bpm10 > 0u) {
+        char *p = put_s(gr_r, MG_DIV_LBL[mg_div_of(v)]);
+        *p++ = ' ';
+        p = put_u(p, pub_bpm10 / 10u);
         *p++ = '.';
-        p = put_u(p, hz100 / 10u % 10u);
-        *put_s(p, " HZ") = 0;
+        p = put_u(p, pub_bpm10 % 10u);
+        *put_s(p, " BPM") = 0;
+    } else {
+        hz100 = 100000000u / ((tot / 10u) * 4899u / lo);   /* a cycle: 489.9 us x tot / lo */
+        {
+            char *p = put_s(gr_r, "");
+            p = put_u(p, hz100 / 100u);
+            *p++ = '.';
+            p = put_u(p, hz100 / 10u % 10u);
+            *put_s(p, " HZ") = 0;
+        }
     }
 }
 
@@ -1780,7 +1887,11 @@ static void turn(uint32_t pi, int32_t e, int fine, uint32_t t)   /* a knob: e de
                                                    step each; t: when the last detent was turned */
 {
     int32_t v = patch.p[pi];
-    if (PINFO[pi].kind == K_ENUM) {
+    if (mg_synced(pi)) {                        /* a detent, a division (SEL's fine steps would change nothing) */
+        v = (int32_t)mg_div_of((uint32_t)v) + e;
+        v = v < 0 ? 0 : v >= (int32_t)MG_NDIV ? (int32_t)MG_NDIV - 1 : v;
+        ms20_set_knob(&patch, pi, mg_div_rest((uint32_t)v) * (int32_t)MS_FINE);
+    } else if (PINFO[pi].kind == K_ENUM) {
         v = (v >> 5) + e;
         v = v < 0 ? 0 : v > 3 ? 3 : v;
         patch.p[pi] = (uint8_t)W(v);
@@ -1830,7 +1941,8 @@ static void link_service(uint32_t now, uint32_t page, uint32_t sel, uint32_t fin
     link_view_t v;
     link_cpu_t c;
     m.preset = set.preset;
-    m.flags = (uint8_t)((pub_hold ? 1u : 0u) | (edited ? 2u : 0u) | LINK_TAKES_CABLES);
+    m.flags = (uint8_t)((pub_hold ? 1u : 0u) | (edited ? 2u : 0u) | LINK_TAKES_CABLES | (set.mg_midi ? LINK_MG_SYNC : 0u)
+                        | (set.sync_out ? LINK_SYNC_OUT : 0u));
     m.octave = (uint8_t)((int8_t)set.oct + 3);
     l.gate = (uint8_t)pl_gate();
     l.note = (uint8_t)(pub_last < 128u ? pub_last : 127u);
@@ -1913,6 +2025,79 @@ static void plug_end(uint32_t c, uint32_t end, int32_t e)
             }
 }
 
+#define NGLO 3u
+#define GLO_VIS 3u                              /* rows shown: all of them (the canvas is 240 x 124 px, drawn in two strips) */
+#define GLO_X 16u
+#define GLO_Y 61u
+#define GLO_W 208u
+#define GLO_H 118u
+static void draw_glo_strip(uint32_t glo_sel, uint32_t glo_top, int32_t y0, uint32_t h)
+{
+    static const char *const opt_name[NGLO] = {"SYNC OUT", "MG CLOCK", "MG PHASE"};
+    static const char *const opt_val[NGLO][3] = {{"OFF", "ON"}, {"FREE", "MIDI"}, {"START", "PEAK"}};
+    static const uint8_t opt_n[NGLO] = {2, 2, 2};
+    char buf[24], *p;
+    uint32_t r, bpm = pub_bpm10, son = sync_out_on;
+    cv_begin(GLO_W, h, RGB(14, 14, 12));
+    cv_oy = -y0;
+    /* 1px window border */
+    hline(0, 0, (int32_t)GLO_W, C_RULE);
+    hline(0, (int32_t)GLO_H - 1, (int32_t)GLO_W, C_RULE);
+    vline(0, 0, (int32_t)GLO_H - 1, C_RULE);
+    vline((int32_t)GLO_W - 1, 0, (int32_t)GLO_H - 1, C_RULE);
+    /* header */
+    cv_text(8, 7, &FONT_TTL, "GLOBAL", C_INK);
+    if (son) cv_text(64, 7, &FONT_LBL, "L:SYNC", C_OUT);
+    if (bpm) {
+        p = put_u(buf, bpm / 10u);
+        *p++ = '.';
+        p = put_u(p, bpm % 10u);
+        *put_s(p, " BPM") = 0;
+    } else {
+        *put_s(buf, "NO CLK") = 0;
+    }
+    cv_text((int32_t)GLO_W - 8 - text_w(&FONT_LBL, buf), 7, &FONT_LBL, buf, bpm ? C_INK : C_INK2);
+    hline(4, 21, (int32_t)GLO_W - 8, C_RULE);
+    /* scrollable option rows */
+    for (r = 0; r < GLO_VIS && glo_top + r < NGLO; r++) {
+        uint32_t idx = glo_top + r;
+        int32_t ry = 25 + (int32_t)r * 23;
+        uint32_t n = opt_n[idx], act = idx == 0u ? set.sync_out : idx == 1u ? set.mg_midi : set.mg_peak, o;
+        int32_t x = (int32_t)GLO_W - 12;        /* every option, right to left; the active one in a lit pill */
+        if (idx == glo_sel) cv_rect(4, ry, (int32_t)GLO_W - 12, 21, C_SEL);
+        cv_text(10, ry + 6, &FONT_TTL, opt_name[idx], idx == glo_sel ? C_INK : C_INK2);
+        for (o = n; o-- > 0u;) {                /* (the text is drawn over black: cv_text shades toward black, not toward what is
+                                                   behind it, so the active one is outlined and lit, not a filled pill) */
+            int32_t w = text_w(&FONT_TTL, opt_val[idx][o]), px = x - w - 6;
+            if (o == act) {
+                hline(px, ry + 2, w + 6, C_OUT); hline(px, ry + 18, w + 6, C_OUT);
+                vline(px, ry + 2, 17, C_OUT); vline(px + w + 5, ry + 2, 17, C_OUT);
+            }
+            cv_text(px + 3, ry + 6, &FONT_TTL, opt_val[idx][o], o == act ? C_OUT : C_INK2);
+            x = px - 2;
+        }
+    }
+    /* scrollbar (only if the rows do not all show) */
+    if (NGLO > GLO_VIS) {
+        int32_t sy = 25, sh = (int32_t)GLO_VIS * 23 - 2;
+        int32_t th = sh * (int32_t)GLO_VIS / (int32_t)NGLO;
+        int32_t ty = sy + (sh - th) * (int32_t)glo_top / (int32_t)(NGLO - GLO_VIS);
+        cv_rect((int32_t)GLO_W - 6, sy, 2, sh, C_SEL);
+        cv_rect((int32_t)GLO_W - 6, ty, 2, th, C_INK2);
+    }
+    /* footer */
+    hline(4, (int32_t)GLO_H - 21, (int32_t)GLO_W - 8, C_RULE);
+    text_c((int32_t)GLO_W / 2, (int32_t)GLO_H - 15, &FONT_LBL, "K1 SCROLL  K2 SET  K4 RESET", C_INK2);
+    cv_oy = 0;
+    cv_blit(GLO_X, GLO_Y + (uint32_t)y0);
+}
+static void draw_glo(uint32_t glo_sel, uint32_t glo_top)
+{
+    uint32_t h = GLO_H / 2u;
+    draw_glo_strip(glo_sel, glo_top, 0, h);
+    draw_glo_strip(glo_sel, glo_top, (int32_t)h, h);
+}
+
 /* the splash (assets/splash.png through tools/gen_panel_art.py): runs of a palette colour, drawn 48 rows at a time */
 static void draw_splash(void)
 {
@@ -1939,12 +2124,18 @@ static void app_main(void)
     uint32_t splash = 1, t_boot, page0, preset0;
     int32_t wheel0;
     uint32_t save_req = 0;                      /* (SAVE pressed: stored once the view is what plays) */
-    if (settings_load(&set, sizeof set) || (int8_t)set.oct < -3 || (int8_t)set.oct > 3 || set.preset >= NPRESET)
-        set.oct = 0, set.preset = 1;
+    uint32_t glo_open = 0, glo_sel = 0, glo_top = 0, bpm_drawn = ~0u, sync_drawn = ~0u;
+    if (settings_load(&set, sizeof set) || (int8_t)set.oct < -3 || (int8_t)set.oct > 3 || set.preset >= NPRESET
+        || set.sync_out > 2u || set.mg_midi > 1u || set.mg_peak > 1u)
+        set.oct = 0, set.preset = 1, set.sync_out = 0, set.mg_midi = 0, set.mg_peak = 0;
+    set.sync_out = set.sync_out != 0u;          /* (a development build's PATCH / MG / MIDI: OFF / ON / ON) */
     if (bank_load()) {                          /* a new firmware (or none saved): the factory presets, settings as at a first start */
         memcpy(bank, FACTORY, sizeof bank);
-        set.oct = 0, set.preset = 1;
+        set.oct = 0, set.preset = 1, set.sync_out = 0, set.mg_midi = 0, set.mg_peak = 0;
     }
+    syn.sync_en = set.sync_out;
+    syn.mg_midi_en = set.mg_midi;
+    syn.mg_peak = set.mg_peak;
     key_base = (uint32_t)((int32_t)KEY0 + 12 * (int8_t)set.oct);
     load_preset(set.preset, ev_now());
     draw_splash();                              /* (it stays until the main loop's first draw: see `splash` below) */
@@ -1967,11 +2158,12 @@ static void app_main(void)
         if (b & (1u << BTN_OCT_DOWN) && oct > -3) { set.oct = (uint8_t)(oct - 1); set_dirty = 1; t_change = fm1_ms; redraw |= 8u; }
         if (b & (1u << BTN_OCT_UP) && oct < 3) { set.oct = (uint8_t)(oct + 1); set_dirty = 1; t_change = fm1_ms; redraw |= 8u; }
         key_base = (uint32_t)((int32_t)KEY0 + 12 * (int8_t)set.oct);   /* (the keys pressed from now: APP_TICK) */
-        if (b & (1u << BTN_HOME)) { page = page == 0u ? 1u : page == 1u ? 2u : 0u; redraw |= 3u; }
-        if (b & (1u << BTN_FX)) { page = page == 4u ? 3u : 4u; redraw |= 3u; }
-        if (b & (1u << BTN_ENV)) { page = page == 6u ? 7u : 6u; redraw |= 3u; }
-        if (b & (1u << BTN_LFO)) { page = 5u; redraw |= 3u; }
-        if (b & (1u << BTN_EDIT)) { page = page == PG_PATCH ? 8u : PG_PATCH; redraw |= 3u; }
+        if (b & (1u << BTN_GLO)) { glo_open ^= 1u; redraw |= 0x1Fu; }
+        if (b & (1u << BTN_HOME)) { glo_open = 0; page = page == 0u ? 1u : page == 1u ? 2u : 0u; redraw |= 0x1Fu; }
+        if (b & (1u << BTN_FX)) { glo_open = 0; page = page == 4u ? 3u : 4u; redraw |= 0x1Fu; }
+        if (b & (1u << BTN_ENV)) { glo_open = 0; page = page == 6u ? 7u : 6u; redraw |= 0x1Fu; }
+        if (b & (1u << BTN_LFO)) { glo_open = 0; page = 5u; redraw |= 0x1Fu; }
+        if (b & (1u << BTN_EDIT)) { glo_open = 0; page = page == PG_PATCH ? 8u : PG_PATCH; redraw |= 0x1Fu; }
         (void)rel;                              /* (PLAY and REC: APP_TICK, as the keys) */
         if (b & (1u << BTN_SAVE))
             save_req = 1;
@@ -1985,8 +2177,9 @@ static void app_main(void)
         }
 
         if ((e = fm1_enc_take(ENC_SELECT)) != 0) {
+            glo_open = 0;
             page = (uint32_t)((int32_t)page + e + 4 * (int32_t)NPAGE) % NPAGE;
-            redraw |= 3u;
+            redraw |= 0x1Fu;
         }
 #ifdef FLAT20_DIAG
         if (diag_page != ~0u) {
@@ -2029,6 +2222,35 @@ static void app_main(void)
             if ((e = enc_take(ENC_KNOB1 + k, &te)) == 0)
                 continue;
             memcpy(old, patch.cable, sizeof old);
+            if (glo_open) {
+                if (k == 0u) {
+                    glo_sel = (uint32_t)((int32_t)glo_sel + e + (int32_t)NGLO * 16) % NGLO;
+                    if (glo_sel < glo_top) glo_top = glo_sel;
+                    if (glo_sel >= glo_top + GLO_VIS) glo_top = glo_sel - GLO_VIS + 1u;
+                    redraw |= 0x1Fu;
+                } else if (k == 1u) {
+                    if (glo_sel == 0u) {
+                        int32_t m = (int32_t)set.sync_out + e;
+                        set.sync_out = (uint8_t)(m < 0 ? 0 : m > 1 ? 1 : m);
+                        syn.sync_en = set.sync_out;
+                    } else if (glo_sel == 1u) {
+                        int32_t m = (int32_t)set.mg_midi + e;
+                        set.mg_midi = (uint8_t)(m < 0 ? 0 : m > 1 ? 1 : m);
+                        syn.mg_midi_en = set.mg_midi;
+                    } else {
+                        int32_t m = (int32_t)set.mg_peak + e;
+                        set.mg_peak = (uint8_t)(m < 0 ? 0 : m > 1 ? 1 : m);
+                        syn.mg_peak = set.mg_peak;
+                    }
+                    set_dirty = 1; t_change = fm1_ms; redraw |= 0x1Fu;
+                } else if (k == 3u && e < 0) {
+                    if (glo_sel == 0u) { set.sync_out = 0; syn.sync_en = 0; }
+                    else if (glo_sel == 1u) { set.mg_midi = 0; syn.mg_midi_en = 0; }
+                    else { set.mg_peak = 0; syn.mg_peak = 0; }
+                    set_dirty = 1; t_change = fm1_ms; redraw |= 0x1Fu;
+                }
+                continue;
+            }
             if (page != PG_PATCH) {
                 turn(PAGE[page].p[k], e, (int)fine, te);
                 flash = 0;                      /* (on with the work: the name gives way to the graph) */
@@ -2079,6 +2301,7 @@ static void app_main(void)
         fm1_led_key(BTN_REC, pl_button());
         fm1_led_key(BTN_SAVE, edited);
         fm1_led_key(BTN_SEL, (int)fine);
+        fm1_led_key(BTN_GLO, (int)glo_open);
 
         link_service(fm1_ms, page, sel, fine);
         syn.scope_src[1] = page == PG_PATCH ? 0u : SCOPE[page].src[1];
@@ -2096,12 +2319,25 @@ static void app_main(void)
             goto drawn;
         }
         idle_ok = 1;
-        if (redraw & 3u) draw_band(page, sel, 15u);
-        else if (redraw >> 8 & 15u) draw_band(page, sel, redraw >> 8 & 15u);
-        if (redraw & 0xF03u) redraw |= 16u;     /* (the shapes follow the knobs) */
-        if (flash && (int32_t)(fm1_ms - flash_until) >= 0) { flash = 0; redraw |= 16u; }
-        if (!flash && SCOPE[page].src[0] && fm1_ms - t_graph >= 80u) redraw |= 16u;   /* a scope: some 12 a second */
-        if (redraw & 16u) { draw_graph(page, flash); t_graph = fm1_ms; }
+        if (glo_open) {
+            if (pub_bpm10 != bpm_drawn || sync_out_on != sync_drawn) redraw |= 0x1Fu;
+            if (redraw & 0xF1Fu) {
+                draw_glo(glo_sel, glo_top);
+                bpm_drawn = pub_bpm10;
+                sync_drawn = sync_out_on;
+            }
+        } else {
+            if (page == 5u && set.mg_midi && pub_bpm10 != bpm_drawn) {
+                redraw |= 16u;
+                bpm_drawn = pub_bpm10;
+            }
+            if (redraw & 3u) draw_band(page, sel, 15u);
+            else if (redraw >> 8 & 15u) draw_band(page, sel, redraw >> 8 & 15u);
+            if (redraw & 0xF03u) redraw |= 16u;     /* (the shapes follow the knobs) */
+            if (flash && (int32_t)(fm1_ms - flash_until) >= 0) { flash = 0; redraw |= 16u; }
+            if (!flash && SCOPE[page].src[0] && fm1_ms - t_graph >= 80u) redraw |= 16u;   /* a scope: some 12 a second */
+            if (redraw & 16u) { draw_graph(page, flash); t_graph = fm1_ms; }
+        }
         if ((k = batt_now()) != batt_shown) { batt_shown = k; draw_batt(); }
         lamps = (syn.lamp & 15u) | (pub_hold ? 16u : 0u) | (edited ? 32u : 0u);
         if (fm1_ms - t_cpu > 500u) {             /* the render's worst time in the last half second, of its 5.8 ms */

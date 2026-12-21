@@ -1583,6 +1583,108 @@ static void test_events(void)
     CHECK(same, "a knob moved at frame 0, 5 .. 30 of a 32-frame call: where its glide, frame by frame, puts it (to 2e-7)");
 }
 
+static void test_sync(void)
+{
+    ms20_patch_t p;
+    uint32_t fr[32], i, f, pulses, pulse_len, cur_len;
+    float out[32];
+    for (i = 0; i < 32u; i++) fr[i] = ms20_frame(60 * 256, 0, 0, 0);
+
+    /* 1. Default: sync_on == 0, sync_mask == 0 */
+    p = init_patch();
+    ms20_init(&syn);
+    ms20_run(&syn, &p, fr, out, 32u);
+    CHECK(syn.sync_on == 0 && syn.sync_mask == 0u, "sync off by default");
+
+    /* 2. DST_SYNC_OUT patched from MG OUT SQUARE, SYNC OUT on: 110-frame (2.5 ms) pulse per cycle */
+    p.cable[0][0] = MS_JACK_OUT(SRC_MG_RECT);
+    p.cable[0][1] = MS_JACK_IN(DST_SYNC_OUT);
+    p.p[P_MG_RATE] = 90; /* ~8 Hz */
+    ms20_init(&syn);
+    ms20_run(&syn, &p, fr, out, 32u);
+    CHECK(syn.sync_on == 0, "a cable in SYNC OUT * with SYNC OUT off: the left channel stays the sound");
+    ms20_init(&syn);
+    syn.sync_en = 1;
+    pulses = 0; pulse_len = 0; cur_len = 0;
+    for (i = 0; i < 44100u / 32u; i++) {
+        ms20_run(&syn, &p, fr, out, 32u);
+        for (f = 0; f < 32u; f++) {
+            if (syn.sync_mask >> f & 1u) cur_len++;
+            else if (cur_len) { pulses++; pulse_len = cur_len; cur_len = 0; }
+        }
+    }
+    CHECK(syn.sync_on == 1 && pulses >= 4u && pulses <= 15u && pulse_len == 110u,
+          "MG OUT SQUARE -> SYNC OUT *: %u pulses in 1s, %u frames wide (want 110)", pulses, pulse_len);
+
+    /* 3. DST_SYNC_OUT with KBD TRIG OUT and SWITCH */
+    p = init_patch();
+    p.cable[0][0] = MS_JACK_OUT(SRC_KBD_TRIG);
+    p.cable[0][1] = MS_JACK_IN(DST_SYNC_OUT);
+    ms20_init(&syn);
+    syn.sync_en = 1;
+    for (i = 0; i < 32u; i++) fr[i] = ms20_frame(60 * 256, 1, 0, 0);
+    pulse_len = 0;
+    for (i = 0; i < 30u; i++) {
+        ms20_run(&syn, &p, fr, out, 32u);
+        for (f = 0; f < 32u; f++) if (syn.sync_mask >> f & 1u) pulse_len++;
+    }
+    CHECK(pulse_len == 110u, "KBD TRIG OUT -> SYNC OUT *: key press fires 110-frame pulse (got %u)", pulse_len);
+
+    p.cable[0][0] = MS_JACK_OUT(SRC_BUTTON);
+    p.cable[0][1] = MS_JACK_IN(DST_SYNC_OUT);
+    ms20_init(&syn);
+    syn.sync_en = 1;
+    for (i = 0; i < 32u; i++) fr[i] = ms20_frame(60 * 256, 0, 0, 0);
+    ms20_run(&syn, &p, fr, out, 32u);
+    for (i = 0; i < 32u; i++) fr[i] = ms20_frame(60 * 256, 0, 0, 1);
+    pulse_len = 0;
+    for (i = 0; i < 10u; i++) {
+        ms20_run(&syn, &p, fr, out, 32u);
+        for (f = 0; f < 32u; f++) if (syn.sync_mask >> f & 1u) pulse_len++;
+    }
+    CHECK(pulse_len == 110u, "SWITCH -> SYNC OUT *: button press fires 110-frame pulse (got %u)", pulse_len);
+
+    /* 4. SRC_MIDI_CLK: +5 V idle, 0 V for 2.5 ms (220 samples) when triggered, triggers DST_SYNC_OUT */
+    p = init_patch();
+    p.cable[0][0] = MS_JACK_OUT(SRC_MIDI_CLK);
+    p.cable[0][1] = MS_JACK_IN(DST_SYNC_OUT);
+    ms20_init(&syn);
+    syn.sync_en = 1;
+    for (i = 0; i < 32u; i++) fr[i] = ms20_frame(60 * 256, 0, 0, 0);
+    ms20_run(&syn, &p, fr, out, 32u);
+    CHECK(fabs(syn.sv[SRC_MIDI_CLK] - 5.0f) < 1e-4 && syn.sync_mask == 0u, "SRC_MIDI_CLK idle at +5 V");
+    syn.midi_clk_rem = 220u;
+    pulse_len = 0;
+    for (i = 0; i < 10u; i++) {
+        ms20_run(&syn, &p, fr, out, 32u);
+        if (i == 0u) CHECK(syn.sv[SRC_MIDI_CLK] == 0.f, "SRC_MIDI_CLK pulls to 0 V when triggered");
+        for (f = 0; f < 32u; f++) if (syn.sync_mask >> f & 1u) pulse_len++;
+    }
+    CHECK(pulse_len == 110u && fabs(syn.sv[SRC_MIDI_CLK] - 5.0f) < 1e-4,
+          "SRC_MIDI_CLK -> SYNC OUT *: 110-frame pulse then back to +5 V (got %u)", pulse_len);
+
+    /* 5. MG MIDI clock sync: 120 BPM (2.0 Hz beat), 1/8 note (div_idx = 8 -> 4.0 Hz), asymmetric wave preserves duty cycle */
+    p = init_patch();
+    p.p[P_MG_RATE] = 80; /* (80 * 13) >> 7 = 8 -> 1/8 (2.0x beat = 4.0 Hz) */
+    p.p[P_MG_WAVE] = 96; /* asymmetric (~75% rise) */
+    ms20_init(&syn);
+    syn.mg_midi_en = 1;
+    syn.mg_midi_hz = 2.0f;
+    {
+        uint32_t up_frames = 0, dn_frames = 0, edges = 0;
+        uint8_t prev_up = syn.mg_up;
+        for (i = 0; i < (2u * 44100u) / 32u; i++) {
+            ms20_run(&syn, &p, fr, out, 32u);
+            if (syn.mg_up) up_frames += 32u; else dn_frames += 32u;
+            if (syn.mg_up && !prev_up) edges++;
+            prev_up = syn.mg_up;
+        }
+        double ratio = (double)up_frames / (double)(up_frames + dn_frames);
+        CHECK(edges >= 7u && edges <= 9u && ratio > 0.65 && ratio < 0.85,
+              "MG MIDI sync 120 BPM 1/8: %u cycles in 2s (want 8), rise ratio %.2f", edges, ratio);
+    }
+}
+
 int main(void)
 {
     test_pitch();
@@ -1604,6 +1706,7 @@ int main(void)
     test_esp();
     test_esp_env_fv();
     test_events();
+    test_sync();
     printf("%d checks, %d failed\n", checks, fails);
     return fails != 0;
 }

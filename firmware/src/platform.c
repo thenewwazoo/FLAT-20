@@ -501,18 +501,25 @@ FM1_HOT void fm1_alnk0_irq(void)               /* via isr_alnk0 (hal/fm1_isr.S);
             for (i = 0; i < 32u; i++)
                 q[i] = 0;
             app_audio(q, 32u);
-#ifdef FLAT20_DIAG
-            int32_t pre[32];                    /* (a measurement's: the computer hears the sound before MASTER, so a
-                                                   measurement runs with the speaker silent) */
-            for (i = 0; i < 32u; i++)
-                pre[i] = q[i] > 32767 ? 32767 : q[i] < -32767 ? -32767 : q[i];
+#ifdef APP_SYNC_ON
+            {
+                uint32_t sync_on = APP_SYNC_ON();
+                uint32_t sync_mask = sync_on ? APP_SYNC_MASK() : 0u;
 #endif
-            for (i = 0; i < 32u; i++) {
-                int32_t v = (q[i] * master_q12) >> 12;
-                v = v > 32767 ? 32767 : v < -32767 ? -32767 : v;
-                q[i] = v;
-                o[2u * b + 2u * i] = o[2u * b + 2u * i + 1u] = v << 7;
+                for (i = 0; i < 32u; i++) {     /* (q stays as the app gave it: the computer's, before MASTER) */
+                    int32_t v = (q[i] * master_q12) >> 12;
+                    v = v > 32767 ? 32767 : v < -32767 ? -32767 : v;
+#ifdef APP_SYNC_ON
+                    if (sync_on) {
+                        o[2u * b + 2u * i] = (sync_mask >> i & 1u) ? (32767 << 7) : 0; /* L: full-scale sync */
+                        o[2u * b + 2u * i + 1u] = v << 7;                              /* R: mono synth */
+                    } else
+#endif
+                    o[2u * b + 2u * i] = o[2u * b + 2u * i + 1u] = v << 7;
+                }
+#ifdef APP_SYNC_ON
             }
+#endif
 #ifdef FLAT20_DIAG
             {                                   /* (a measurement's) the computer's right channel counts the frames
                                                    instead, -512 .. 511 (frame % 1024): a recording knows each sample's
@@ -520,13 +527,13 @@ FM1_HOT void fm1_alnk0_irq(void)               /* via isr_alnk0 (hal/fm1_isr.S);
                 static uint32_t fc;
                 int32_t u[64];
                 for (i = 0; i < 32u; i++) {
-                    u[2u * i] = pre[i];
+                    u[2u * i] = q[i];
                     u[2u * i + 1u] = (int32_t)(fc++ & 1023u) - 512;
                 }
                 UAC_ONLY(uac_tap(u, 32u));
             }
 #else
-            UAC_ONLY(uac_tap1(q, 32u));         /* the computer records what the speaker plays */
+            UAC_ONLY(uac_tap1(q, 32u));         /* the computer records the sound before MASTER (uac_s16 clips it) */
 #endif
 #else
             int32_t *q = o + 2u * b;

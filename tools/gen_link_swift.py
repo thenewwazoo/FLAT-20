@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: GPL-3.0-only
-# Generate mac/Sources/FlatLink/Generated.swift from firmware/src/ms20.h and ms20_link.h
+# Generate mac/Sources/FlatLink/Generated.swift from firmware/src/ms20.h and ms20_link.h (and flat20.c's MG divisions)
 # so Swift enum layouts stay in sync with the firmware.
 #   gen_link_swift.py            regenerate Generated.swift
 #   gen_link_swift.py --check    verify Generated.swift is up to date (used by tests/run_tests.sh)
@@ -21,6 +21,8 @@ def define(src, name):
 def main():
     h = open(os.path.join(ROOT, "firmware/src/ms20.h")).read()
     l = open(os.path.join(ROOT, "firmware/src/ms20_link.h")).read()
+    c = open(os.path.join(ROOT, "firmware/src/flat20.c")).read()
+    divs = re.findall(r'"([^"]*)"', re.search(r"MG_DIV_LBL\[MG_NDIV\] = \{(.*?)\};", c, re.S).group(1))
     params, srcs, dsts = enum_names(h, "P_V1WAVE"), enum_names(h, "SRC_NONE"), enum_names(h, "DST_NONE")
     ncable = define(h, "MS_NCABLE")
     def camel(n, prefix):
@@ -44,6 +46,12 @@ def main():
          "    public static let cpuHistBins = %s" % define(l, "LINK_NHIST"),
          "    /// STATE's flag: this firmware takes CABLES",
          "    public static let takesCables: UInt8 = %s" % define(l, "LINK_TAKES_CABLES"),
+         "    /// STATE's flag: the MG follows MIDI clock (GLOBAL MG CLOCK): its FREQUENCY knob picks a note value",
+         "    public static let mgSync: UInt8 = %s" % define(l, "LINK_MG_SYNC"),
+         "    /// STATE's flag: SYNC OUT on (GLOBAL): the left channel is SYNC OUT *, normalled to MIDI CLK *",
+         "    public static let syncOut: UInt8 = %s" % define(l, "LINK_SYNC_OUT"),
+         "    /// the MG's note values while it follows MIDI clock, its knob's 128 steps shared out evenly (flat20.c MG_DIV_LBL)",
+         "    public static let mgDivisions: [String] = [%s]" % ", ".join('"%s"' % d for d in divs),
          "    public static let cables = %s" % ncable,
          "    /// a knob's steps between two of its 0...127 (STATE's f[]: 0 ..< fine)",
          "    public static let fine = %s" % define(h, "MS_FINE"),

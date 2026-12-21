@@ -24,9 +24,9 @@ static const char *const PN[MS_NPARAM] = {"v1wave", "v1pw", "v1scale", "porta", 
     "e1delay", "e1atk", "e1rel", "e2hold", "e2atk", "e2dec", "e2sus", "e2rel", "volume", "espcv", "esplevel", "esplow",
     "esphigh", "espthr"};
 static const char *const SN[MS_NSRC] = {"-", "kbdcv", "kbdtrig", "mgtri", "mgrect", "eg1", "eg1rev", "eg2rev", "sh", "mvca",
-    "white", "pink", "wheel", "button", "signal", "phones", "espamp", "espbpf", "espfv", "espenv", "esptrig", "vco1", "vco2"};
+    "white", "pink", "wheel", "button", "signal", "phones", "espamp", "espbpf", "espfv", "espenv", "esptrig", "vco1", "vco2", "midiclk"};
 static const char *const DN[MS_NDST] = {"-", "total", "freq", "vcocv", "vco2cv", "extin", "hpcut", "lpcut", "gain", "trig",
-    "eg1trig", "shin", "shclock", "mvcain", "mvcactl", "espin", "lineout"};
+    "eg1trig", "shin", "shclock", "mvcain", "mvcactl", "espin", "lineout", "syncout"};
 static const char *const SW[4][4] = {{"tri", "saw", "pulse", "noise"}, {"32", "16", "8", "4"}, {"saw", "sqr", "pulse", "ring"},
     {"16", "8", "4", "2"}};
 

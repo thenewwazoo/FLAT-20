@@ -17,6 +17,12 @@ public enum LinkFormat {
     public static let cpuHistBins = 32
     /// STATE's flag: this firmware takes CABLES
     public static let takesCables: UInt8 = 4
+    /// STATE's flag: the MG follows MIDI clock (GLOBAL MG CLOCK): its FREQUENCY knob picks a note value
+    public static let mgSync: UInt8 = 8
+    /// STATE's flag: SYNC OUT on (GLOBAL): the left channel is SYNC OUT *, normalled to MIDI CLK *
+    public static let syncOut: UInt8 = 16
+    /// the MG's note values while it follows MIDI clock, its knob's 128 steps shared out evenly (flat20.c MG_DIV_LBL)
+    public static let mgDivisions: [String] = ["4/1", "2/1", "1/1", "1/2", "1/4D", "1/4", "1/8D", "1/4T", "1/8", "1/8T", "1/16", "1/16T", "1/32"]
     public static let cables = 8
     /// a knob's steps between two of its 0...127 (STATE's f[]: 0 ..< fine)
     public static let fine = 16
@@ -87,6 +93,7 @@ public enum Source: Int, CaseIterable, Sendable {
     case espTrig = 20
     case vco1 = 21
     case vco2 = 22
+    case midiClk = 23
 }
 
 /// the patch panel's inputs (ms20.h, DST_*)
@@ -108,4 +115,5 @@ public enum Destination: Int, CaseIterable, Sendable {
     case mvcaCtl = 14
     case espIn = 15
     case lineOut = 16
+    case syncOut = 17
 }

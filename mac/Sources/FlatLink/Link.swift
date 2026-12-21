@@ -62,6 +62,10 @@ public struct PatchState: Equatable, Sendable {
     public var octave: Int
     /// the firmware takes CABLES from the computer (older firmware: a panel only shows)
     public var takesCables: Bool
+    /// GLOBAL MG CLOCK on MIDI: the MG's FREQUENCY knob picks a note value (LinkFormat.mgDivisions), its scale says which
+    public var mgSync: Bool
+    /// GLOBAL SYNC OUT on: the FM-1's left channel is SYNC OUT *, normalled to MIDI CLK *
+    public var syncOut: Bool
     /// the audio render's longest 256-frame block since boot or the last CPU message, in microseconds
     /// (of LinkFormat.cpuBudgetMicros; 16383 = that or more); nil: firmware from before STATE carried it
     public var cpuPeak: Int?
@@ -69,10 +73,11 @@ public struct PatchState: Equatable, Sendable {
     public var cpuReport: CPUReport?
 
     public init(values: [UInt8], fine: [UInt8]? = nil, cables: [Cable?], preset: Int, name: String, hold: Bool, edited: Bool, octave: Int,
-                takesCables: Bool = false, cpuPeak: Int? = nil, cpuReport: CPUReport? = nil) {
+                takesCables: Bool = false, mgSync: Bool = false, syncOut: Bool = false, cpuPeak: Int? = nil, cpuReport: CPUReport? = nil) {
         self.values = values; self.fine = fine ?? Array(repeating: 0, count: values.count); self.cables = cables
         self.preset = preset; self.name = name
         self.hold = hold; self.edited = edited; self.octave = octave; self.takesCables = takesCables; self.cpuPeak = cpuPeak
+        self.mgSync = mgSync; self.syncOut = syncOut
         self.cpuReport = cpuReport
     }
 
@@ -87,6 +92,8 @@ public struct PatchState: Equatable, Sendable {
     }
     /// a knob as its scale reads: 0...10
     public func dial(_ p: Param) -> Double { knob(p) * 10.0 }
+    /// the MG's note value while it follows MIDI clock: an index into LinkFormat.mgDivisions (flat20.c mg_div_of)
+    public func mgDivision() -> Int { min((Int(values[Param.mgRate.rawValue]) * LinkFormat.mgDivisions.count) >> 7, LinkFormat.mgDivisions.count - 1) }
     /// a four-way switch's position: 0...3
     public func position(_ p: Param) -> Int { Int(values[p.rawValue] >> 5) & 3 }
 }
@@ -191,6 +198,7 @@ public enum LinkDecoder {
         }
         return PatchState(values: values, fine: fine, cables: cables, preset: preset, name: name,
                           hold: flags & 1 != 0, edited: flags & 2 != 0, octave: octave, takesCables: flags & LinkFormat.takesCables != 0,
+                          mgSync: flags & LinkFormat.mgSync != 0, syncOut: flags & LinkFormat.syncOut != 0,
                           cpuPeak: cpu, cpuReport: report)
     }
 

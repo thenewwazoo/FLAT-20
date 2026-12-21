@@ -168,10 +168,10 @@ enum Still {
         ctx.text("after the MS-20 · for the FM-1", P(1398, 487), size: 9, weight: .regular, color: Palette.inkDim)
     }
 
-    static func knob(_ ctx: inout GraphicsContext, _ k: KnobSpot) {
+    /// a knob's scale: a tick for each of 0 ... 10, and its number (or the switch's marks, or PW's and the MG's pictures)
+    static func scale(_ ctx: inout GraphicsContext, _ k: KnobSpot) {
         let c = k.center, r = k.size.diameter / 2
         let tick0 = r + 1.5, tick1 = r + 4.5, num = r + (k.size == .standard ? 8.5 : 12.5)
-        // the scale: a tick for each of 0 ... 10, and its number (or the switch's marks, or PW's and the MG's pictures)
         switch k.kind {
         case .dial, .bipolar, .pw, .mgWave:
             for i in 0...10 {
@@ -206,7 +206,15 @@ enum Still {
                 Still.drawMark(&ctx, m, polar(c, mr, a))
             }
         }
-        if !k.label.isEmpty { ctx.text(k.label, CGPoint(x: c.x, y: c.y + k.size.labelDrop), size: 7.5, weight: .regular) }
+    }
+
+    static func knob(_ ctx: inout GraphicsContext, _ k: KnobSpot) {
+        let c = k.center, r = k.size.diameter / 2
+        // the MG's FREQUENCY: its scale and name are the moving layer's (Moving.mgRate: note values while on MIDI clock)
+        if !Layout.scaleMoves(k) {
+            scale(&ctx, k)
+            if !k.label.isEmpty { ctx.text(k.label, CGPoint(x: c.x, y: c.y + k.size.labelDrop), size: 7.5, weight: .regular) }
+        }
         // the knob, seen from the front: a fluted skirt, a domed cap on it
         ctx.circle(CGPoint(x: c.x + 2.5, y: c.y + 4), r + 1, .color(.black.opacity(0.5)))
         ctx.circle(c, r, .radialGradient(Gradient(colors: [Color(white: 0.17), Color(white: 0.035)]), center: CGPoint(x: c.x - r * 0.35, y: c.y - r * 0.45), startRadius: 0, endRadius: r * 1.5))
@@ -413,7 +421,7 @@ enum Still {
     static func strip(_ ctx: inout GraphicsContext) {
         let r = Geometry.strip
         ctx.fill(Path(CGRect(x: 0, y: r.minY + 4, width: r.width, height: r.height - 6)), with: .color(Color(white: 0.06)))
-        ctx.text("FM-1 OUTPUTS, NOT ON AN MS-20 →", CGPoint(x: 1006, y: r.midY + 2), size: 8, weight: .semibold, color: Palette.inkDim, anchor: .trailing)
+        ctx.text("FM-1 OUTPUTS, NOT ON AN MS-20 →", CGPoint(x: 936, y: r.midY + 2), size: 8, weight: .semibold, color: Palette.inkDim, anchor: .trailing)
         ctx.text("TO THE MIXER (THE FM-1'S OUTPUT) →", CGPoint(x: Layout.lineOut.x - 82, y: r.midY + 2), size: 8, weight: .semibold, color: Palette.inkDim, anchor: .trailing)
     }
 
@@ -515,6 +523,7 @@ enum Keys {
 // ---- the moving layer
 enum Moving {
     static func draw(_ ctx: inout GraphicsContext, _ m: PanelFrame) {
+        for k in Layout.knobs where Layout.scaleMoves(k) { mgRate(&ctx, k, synced: m.state?.mgSync == true) }
         for k in Layout.knobs { pointer(&ctx, k, m.shown[k.param.rawValue]) }
         lamps(&ctx, m)
         keys(&ctx, m)
@@ -533,6 +542,27 @@ enum Moving {
             }
             ctx.text(msg, CGPoint(x: Geometry.size.width / 2, y: Geometry.panel.midY), size: 22, weight: .semibold, color: .white)
         }
+    }
+
+    /// the MG's FREQUENCY knob: 0 ... 10 and FREQUENCY, as printed; while the MG follows MIDI clock (GLOBAL MG CLOCK) a tick
+    /// at each note value, where its detent rests, the plain ones named, and RATE (as the FM-1's screen has it)
+    static func mgRate(_ ctx: inout GraphicsContext, _ k: KnobSpot, synced: Bool) {
+        let c = k.center, r = k.size.diameter / 2, lab = CGPoint(x: c.x, y: c.y + k.size.labelDrop)
+        guard synced else {
+            Still.scale(&ctx, k)
+            ctx.text(k.label, lab, size: 7.5, weight: .regular)
+            return
+        }
+        for d in LinkFormat.mgDivisions.indices {
+            let a = Layout.angle(k.kind, value: Layout.mgRest(d))
+            ctx.line(polar(c, r + 1.5, a), polar(c, r + 4.5, a), Palette.ink, 1.0)
+        }
+        for d in Layout.mgNamed {                  // each name just clear of its tick, on the side away from the knob
+            let a = Layout.angle(k.kind, value: Layout.mgRest(d)), s = sin(a * .pi / 180), co = cos(a * .pi / 180)
+            ctx.text(LinkFormat.mgDivisions[d], polar(c, r + 6, a), size: 5.8, weight: .regular, color: Palette.ink,
+                     anchor: UnitPoint(x: 0.5 - 0.5 * s, y: 0.5 + 0.5 * co))
+        }
+        ctx.text("RATE", lab, size: 7.5, weight: .regular)
     }
 
     static func pointer(_ ctx: inout GraphicsContext, _ k: KnobSpot, _ v: Double) {
@@ -591,6 +621,13 @@ enum Moving {
     /// panel's edge (clear of PHONES) down to LINE OUT: wiring behind the panel, not a cable (it is not one of the eight,
     /// and a click goes through it); a plug in LINE OUT and it is gone
     static func normal(_ ctx: inout GraphicsContext, _ m: PanelFrame) {
+        // SYNC OUT's: with GLOBAL SYNC OUT on and no plug in it, the left channel pulses with MIDI CLK (its neighbour)
+        if let s = m.state, Layout.syncOutNormalled(s), let a = Layout.jack(.output(.midiClk))?.center,
+           let b = Layout.jack(.input(.syncOut))?.center {
+            ctx.stroke(Path { p in p.move(to: a + CGPoint(x: 15, y: 0)); p.addLine(to: b + CGPoint(x: -15, y: 0)) },
+                       with: .color(Color(white: 0.75).opacity(0.45)), style: StrokeStyle(lineWidth: 2, lineCap: .round, dash: [5, 5]))
+            ctx.text("NORMAL", CGPoint(x: (a.x + b.x) / 2, y: a.y + 9), size: 6.5, weight: .semibold, color: Palette.inkDim.opacity(0.8))
+        }
         guard let s = m.state, Layout.lineOutNormalled(s), let a = Layout.jack(.output(.signal))?.center else { return }
         let b = Layout.lineOut, x = Geometry.size.width - 7   // (outside the screw at the panel's edge)
         var p = Path()

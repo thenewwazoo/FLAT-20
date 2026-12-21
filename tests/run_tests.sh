@@ -25,6 +25,7 @@ run "tools/fm1_patch.py: what it writes, through the firmware, comes back as ask
 run "tools/fm1_cpu.py: its torture patches, through the firmware, are what they say; the sound before goes back" ${PYTHON:-python3} tests/cpu_tool_test.py
 run "tools/fm1_latency.py: the trigger's step where the engine puts it, the frame code through the ring's slips, a latency made up found" ${PYTHON:-python3} tests/latency_tool_test.py
 run "events through the firmware (USB, TRS, the keys, the main loop's): each played EV_L frames after it arrived, the sound to the sample" ${PYTHON:-python3} tests/event_test.py
+run "SYNC OUT through the firmware: ON, the left channel pulses 2 PPQN from MIDI clock (its normal), a cable overrides it, OFF nothing" ${PYTHON:-python3} tests/sync_test.py
 run "USB audio, mono (APP_MONO): the stream the same, frame for frame, as the stereo path's (the 48 kHz resampler too)" sh tests/uac_mono_test.sh
 run "the panel app's lists of knobs and jacks match ms20.h (mac/Sources/FlatLink/Generated.swift)" ${PYTHON:-python3} tools/gen_link_swift.py --check
 run "ms20.h's diode table (MS20_LW) is tools/gen_d1555.py's, and within its bound" ${PYTHON:-python3} tools/gen_d1555.py --check

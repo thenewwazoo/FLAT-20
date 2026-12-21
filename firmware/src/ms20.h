@@ -57,14 +57,14 @@ enum {
 enum {
     SRC_NONE, SRC_KBD_CV, SRC_KBD_TRIG, SRC_MG_TRI, SRC_MG_RECT, SRC_EG1, SRC_EG1_REV, SRC_EG2_REV, SRC_SH, SRC_MVCA,
     SRC_WHITE, SRC_PINK, SRC_WHEEL, SRC_BUTTON, SRC_SIGNAL, SRC_PHONES, SRC_ESP_AMP, SRC_ESP_BPF, SRC_ESP_FV,
-    SRC_ESP_ENV, SRC_ESP_TRIG, SRC_VCO1, SRC_VCO2, MS_NSRC
+    SRC_ESP_ENV, SRC_ESP_TRIG, SRC_VCO1, SRC_VCO2, SRC_MIDI_CLK, MS_NSRC
 };
 /* Patch panel inputs. Plugging into an input breaks its internal normal regardless of the other end. LINE OUT is the
  * FM-1's (placed last): the lead from the synth to the mixer, which is what the FM-1 plays (USB and its jack). Normalled
  * to SIGNAL OUT, as an MS-20 is wired up; a plug in it takes whatever it carries to the mixer instead (ESP OUT, say). */
 enum {
     DST_NONE, DST_TOTAL, DST_FREQ, DST_VCO_CV, DST_VCO2_CV, DST_EXT_IN, DST_HP_CUT, DST_LP_CUT, DST_GAIN, DST_TRIG,
-    DST_EG1_TRIG, DST_SH_IN, DST_SH_CLOCK, DST_MVCA_IN, DST_MVCA_CTL, DST_ESP_IN, DST_LINE_OUT, MS_NDST
+    DST_EG1_TRIG, DST_SH_IN, DST_SH_CLOCK, DST_MVCA_IN, DST_MVCA_CTL, DST_ESP_IN, DST_LINE_OUT, DST_SYNC_OUT, MS_NDST
 };
 
 /* Unified jack numbering (cables can connect any two jacks): 0 = unconnected, 1..NSRC-1 = outputs, then inputs. */
@@ -224,6 +224,17 @@ typedef struct {
     uint8_t scope_src[2], scope_trig;
     uint8_t v2q, v2w;                               /* VCO 2 not worked out (ms20_render: v2q), and its wave form then; v2i: */
     uint32_t v2i[3];                                /* ... the last sample's phase steps and VCO 1's pulse width */
+    /* Audio sync output (Pocket Operator / Korg Volca) & MIDI clock */
+    uint32_t midi_clk_rem;                          /* 88.2 kHz samples left in SRC_MIDI_CLK 2.5 ms low pulse (220 samples) */
+    uint32_t sync_rem;                              /* 44.1 kHz frames left in Left-channel 2.5 ms sync pulse (110 frames) */
+    uint32_t sync_mask;                             /* bit f (0..31) = 1 if frame f of last ms20_run call outputs sync pulse */
+    float mg_midi_hz;                               /* incoming MIDI beat frequency (quarter-notes/sec); 0 = no clock */
+    uint8_t sync_hi;                                /* DST_SYNC_OUT Schmitt trigger state (1 at rest >= 2.5 V) */
+    volatile uint8_t sync_en;                       /* global SYNC OUT: 1 = ON: the left channel is SYNC OUT *, a jack normalled
+                                                       to MIDI CLK * (flat20.c: ev_call); a cable in it overrides the normal */
+    uint8_t sync_on;                                /* output flag for platform.c: Left channel carries sync this call */
+    volatile uint8_t mg_peak;                       /* global MG PHASE: 0 = START (the downbeat begins a cycle), 1 = PEAK (it is the wave's top) */
+    volatile uint8_t mg_midi_en;                    /* global MG CLOCK: 0 = FREE, 1 = MIDI */
 } ms20_t;
 
 /* ---- arithmetic without libm */
@@ -1114,6 +1125,7 @@ static FM1_HOT void ms20_init(ms20_t *s)
     s->c42 = 15.f;                                  /* HOLD's capacitor charged, its Schmitt's output high: EG2's gate off */
     s->e2nb = 1;
     s->mg_up = 1;
+    s->sync_hi = 1;
     s->fm_y = 1.f;
     s->hp_t = s->lp_t = 0.01f;
     s->hp_t2 = s->lp_t2 = 0.01f * (1.f / MS20_K35_R);
@@ -1218,6 +1230,7 @@ static FM1_HOTDATA const float MS_ROUT[MS_NSRC] = {             /* ohms */
     [SRC_ESP_ENV] = 1350.f,                         /* R11, R35 2.7 k */
     [SRC_ESP_TRIG] = 1659.f,                        /* (ms20_rout: with D1; R9 4.3 k || R34 2.7 k, or R34 alone) */
     [SRC_VCO1] = 1000.f, [SRC_VCO2] = 1000.f,       /* (not on an MS-20: taken as 1 k) */
+    [SRC_MIDI_CLK] = 1000.f,                        /* FM-1 virtual MIDI clock S-trigger output (2 PPQN) */
 };
 /* The output stage (KLM-127, KLM-128): IC11's output through C33 1 uF and R119 1 k to the top of VOLUME, 10 k B (the
  * parts list's 24 mm 10KB, with the power switch: every other pot there is another knob's). Its wiper is SIGNAL OUT
@@ -1440,6 +1453,7 @@ static FM1_HOTDATA const float MS_TERM[MS_NDST][2] = {          /* volts, ohms *
     [DST_MVCA_CTL] = {0.f, 110e3f},                 /* R22 10 k, R25 100 k */
     [DST_ESP_IN] = {0.f, 1.0022e6f},                /* R51 2.2 k and SIGNAL LEVEL at 0 (ms20_rterm: with its knob) */
     [DST_LINE_OUT] = {0.f, MS_LINE_R},              /* (not on an MS-20: a mixer's line input) */
+    [DST_SYNC_OUT] = {5.f, 100e3f},                 /* FM-1 audio sync trigger input: 100 k pull-up to +5 V */
 };
 
 static inline FM1_HOT float ms20_knob01(const ms20_patch_t *pt, uint32_t k) { return (float)ms20_knob(pt, k) * (1.f / (float)MS_KNOB_MAX); }
@@ -1965,6 +1979,9 @@ static FM1_HOT void ms20_run(ms20_t *s, const ms20_patch_t *pt, const uint32_t *
 {
     /* the half-band decimator: 23 taps (Kaiser 7), -0.3 dB at 16 kHz, -50 dB from 30 kHz (what folds below 14 kHz) */
     static FM1_HOTDATA const float HB[6] = {0.3098484f, -0.0830214f, 0.0314702f, -0.0105175f, 0.0024218f, -0.0001716f};
+    static FM1_HOTDATA const float MG_DIV[13] = {
+        0.0625f, 0.125f, 0.25f, 0.5f, 0.66666667f, 1.0f, 1.33333333f, 1.5f, 2.0f, 3.0f, 4.0f, 6.0f, 8.0f
+    };
     ms20_nets_t *const nets = &s->nets;
     const ms20_bk_t *const bk = &s->bk;
     float *sm = s->sm;
@@ -2025,6 +2042,19 @@ static FM1_HOT void ms20_run(ms20_t *s, const ms20_patch_t *pt, const uint32_t *
     esp_kw = bk->esp_kw; esp_adj = bk->esp_adj;
     mg_su = s->blk_v[0];
     mg_sd = s->blk_v[1];
+    if (s->mg_midi_en && s->mg_midi_hz > 0.f) {
+        uint32_t div_idx = ((uint32_t)pt->p[P_MG_RATE] * 13u) >> 7;
+        float f_want, denom;
+        if (div_idx > 12u) div_idx = 12u;
+        f_want = ms_clamp(s->mg_midi_hz * MG_DIV[div_idx] * 0.97f, 0.05f, 40.f);   /* (3 % slow: the beat grid's reset (flat20.c: clk_mg)
+                                                           cuts each cycle's end, never finds a new one begun) */
+        denom = mg_su * mg_sd * MS_FS;
+        if (denom > 0.f) {
+            float scale = f_want * (2.f * MG_TH * (mg_su + mg_sd)) / denom;
+            mg_su *= scale;
+            mg_sd *= scale;
+        }
+    }
     {                                               /* the S&H standing still: nothing in its input, and a step to 0 V leaves it
                                                        where it is (clock or no clock: the same) */
         union { float f; uint32_t u; } a, b;
@@ -2084,6 +2114,10 @@ static FM1_HOT void ms20_run(ms20_t *s, const ms20_patch_t *pt, const uint32_t *
     }
     if (n) s->v2q = (uint8_t)v2q;
 
+    uint32_t smask = 0u, sync_plug = nets->plug[DST_SYNC_OUT];
+    s->sync_on = s->sync_en;                        /* (a cable in SYNC OUT * with it OFF: nothing; a preset cannot take the left
+                                                       channel) */
+    if (!sync_plug) s->sync_hi = 1;
     for (i = 0; i < 2u * n; i++) {
         float v_tb, v_freq, cv, cv2, fm, o1, o2, sq1, x, y, e1v, vw, white, pink, f, u, vx, wv;
         uint32_t inc1, inc2, g1, g2;
@@ -2238,6 +2272,8 @@ static FM1_HOT void ms20_run(ms20_t *s, const ms20_patch_t *pt, const uint32_t *
         s->wheel += (wheel_v - s->wheel) * 0.00075f;   /* its steps (an encoder's detents, a MIDI CC) slewed: 15 ms */
         s->sv[SRC_WHEEL] = s->wheel;
         s->sv[SRC_BUTTON] = 0.f;                    /* (a contact to ground: ms20_nets) */
+        if (s->midi_clk_rem) { s->midi_clk_rem--; s->sv[SRC_MIDI_CLK] = 0.f; }
+        else s->sv[SRC_MIDI_CLK] = 5.f;
         /* every set of joined jacks settles: the plugged inputs' voltages for this sample (the outputs set later in the
          * sample, S&H to VCO 2, count with last sample's: a cable is a sample long) */
         {
@@ -2287,6 +2323,11 @@ static FM1_HOT void ms20_run(ms20_t *s, const ms20_patch_t *pt, const uint32_t *
             } else {
                 s->d22_i = 0.f;
                 s->d22_a = -1e30f;
+            }
+            if (sync_plug) {
+                float sv = nv[nets->net[DST_SYNC_OUT]];
+                if (s->sync_hi && sv < 2.0f) { s->sync_hi = 0; s->sync_rem = 110u; }
+                else if (!s->sync_hi && sv > 2.5f) s->sync_hi = 1;
             }
         }
 
@@ -2576,9 +2617,15 @@ static FM1_HOT void ms20_run(ms20_t *s, const ms20_patch_t *pt, const uint32_t *
                 const float *d = s->dec + k + 9u;   /* d[0] .. d[22]: the oldest .. the newest */
                 out[i >> 1] = 0.5f * d[11] + HB[0] * (d[10] + d[12]) + HB[1] * (d[8] + d[14]) + HB[2] * (d[6] + d[16])
                             + HB[3] * (d[4] + d[18]) + HB[4] * (d[2] + d[20]) + HB[5] * (d[0] + d[22]);
+                if (s->sync_rem) {
+                    uint32_t fi = i >> 1;
+                    if (fi < 32u) smask |= 1u << fi;
+                    s->sync_rem--;
+                }
             }
         }
     }
+    s->sync_mask = smask;
     /* the panel's lamps (ms20_link.h): the MG's (LED1, lit by IC15b high: the triangle rising; see MG_C22), the
      * keyboard trigger's (LED2, lit by IC18 low: see KT_VSAT), the ESP's TRIG and PEAK */
     if (n) {                                        /* (for whoever looks: the sets as they were, the diode outputs not solved

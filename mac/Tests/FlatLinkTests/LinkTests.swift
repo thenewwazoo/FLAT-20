@@ -50,6 +50,29 @@ func fixtureMessages() throws -> [(ms: Int, bytes: [UInt8])] {
     #expect(!Layout.lineOutNormalled(fuzz), "ESP FUZZ: BAND PASS OUT in LINE OUT")
 }
 
+@Test func globalSyncSettingsArriveInStateFlags() throws {
+    let states = try fixtureMessages().compactMap { m -> PatchState? in
+        if case .state(let s) = try? LinkDecoder.decode(m.bytes) { return s } else { return nil }
+    }
+    let boot = try #require(states.first), last = try #require(states.last)
+    #expect(!boot.syncOut && !boot.mgSync && !Layout.syncOutNormalled(boot), "boot: SYNC OUT off, the MG free")
+    #expect(last.name == "ESP FUZZ" && last.syncOut && last.mgSync, "GLOBAL: SYNC OUT on, MG CLOCK on MIDI")
+    #expect(Layout.syncOutNormalled(last), "SYNC OUT on, nothing in it: MIDI CLK, its normal")
+    var plugged = last
+    plugged.cables[7] = Cable(source: .kbdTrig, destination: .syncOut)
+    #expect(!Layout.syncOutNormalled(plugged), "a plug in SYNC OUT: the normal is broken")
+    // the MG's note value from its knob, as the FM-1's screen reads it (flat20.c mg_div_of), and where each rests
+    for (v, d) in [(0, 0), (9, 0), (10, 1), (54, 5), (63, 6), (127, 12)] {
+        var s = last; s.values[Param.mgRate.rawValue] = UInt8(v)
+        #expect(s.mgDivision() == d, "knob \(v): \(LinkFormat.mgDivisions[d])")
+    }
+    for d in LinkFormat.mgDivisions.indices {
+        var s = last; s.values[Param.mgRate.rawValue] = UInt8(Layout.mgRest(d) * 127)
+        #expect(s.mgDivision() == d, "\(LinkFormat.mgDivisions[d])'s detent reads as itself")
+    }
+    #expect(LinkFormat.mgDivisions[5] == "1/4", "one cycle a beat: a quarter note")
+}
+
 @MainActor @Test func fineTurnArrivesWithItsSixteenths() throws {
     let states = try fixtureMessages().compactMap { m -> PatchState? in
         if case .state(let s) = try? LinkDecoder.decode(m.bytes) { return s } else { return nil }

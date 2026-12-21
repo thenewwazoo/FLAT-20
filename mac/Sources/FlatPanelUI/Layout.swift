@@ -186,8 +186,10 @@ public enum Layout {
         .init(id: .output(.espEnv), center: P(1398, 393), label: "ENV OUT", legend: nil, extra: false),
         .init(id: .output(.espTrig), center: P(1453, 393), label: "TRIG OUT", legend: "GND", extra: false),
         // the FM-1's: not on an MS-20's panel
-        .init(id: .output(.vco1), center: CGPoint(x: 1040, y: 545), label: "VCO 1", legend: nil, extra: true),
-        .init(id: .output(.vco2), center: CGPoint(x: 1110, y: 545), label: "VCO 2", legend: nil, extra: true),
+        .init(id: .output(.vco1), center: CGPoint(x: 970, y: 545), label: "VCO 1", legend: nil, extra: true),
+        .init(id: .output(.vco2), center: CGPoint(x: 1040, y: 545), label: "VCO 2", legend: nil, extra: true),
+        .init(id: .output(.midiClk), center: CGPoint(x: 1110, y: 545), label: "MIDI CLK", legend: nil, extra: true),
+        .init(id: .input(.syncOut), center: CGPoint(x: 1180, y: 545), label: "SYNC OUT", legend: nil, extra: true),
         // the lead to the mixer (what the FM-1 plays): normalled to SIGNAL OUT, above it (Moving.normal draws that)
         .init(id: .input(.lineOut), center: lineOut, label: "LINE OUT", legend: nil, extra: true, place: .at(-48, 0)),
     ]
@@ -207,6 +209,16 @@ public enum Layout {
     public static let lineOut = CGPoint(x: 1497, y: 545)
     /// no plug in LINE OUT: the FM-1 plays SIGNAL OUT, its normal
     public static func lineOutNormalled(_ s: PatchState) -> Bool { !s.cables.contains { $0?.touches(.input(.lineOut)) == true } }
+
+    /// GLOBAL SYNC OUT on and no plug in SYNC OUT: it carries MIDI CLK, its normal
+    public static func syncOutNormalled(_ s: PatchState) -> Bool { s.syncOut && !s.cables.contains { $0?.touches(.input(.syncOut)) == true } }
+
+    /// a knob whose scale and name change with the FM-1's settings (drawn on the moving layer): the MG's FREQUENCY
+    public static func scaleMoves(_ k: KnobSpot) -> Bool { k.param == .mgRate }
+    /// where the MG's FREQUENCY knob rests for each note value (flat20.c mg_div_rest), 0...1
+    public static func mgRest(_ d: Int) -> Double { Double((d * 128 + 64) / LinkFormat.mgDivisions.count) / 127 }
+    /// the note values named on its scale (the FM-1's screen names these but 1/16: no room for it in 60 px)
+    public static let mgNamed = [0, 2, 5, 8, 10, 12]
 
     public static func jack(_ id: JackID) -> JackSpot? { jacks.first { $0.id == id } }
 

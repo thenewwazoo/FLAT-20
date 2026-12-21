@@ -155,9 +155,10 @@ static void app_audio(int32_t *out, uint32_t n)
   `FRAME_TICKS` (544) a frame: so an event stamped with `fm1_ticks()` can be placed at its frame (below, MIDI).
 - `out` is `L R L R ...`, **already zero**: add your sound to it. Full scale is **±32767** (Q15); more is clipped.
   With `#define APP_MONO 1` before `#include "platform.c"` (FLAT-20 does), `out` is one channel, `n` values: the
-  platform works MASTER and the clip on that, and gives the DAC and the USB audio's two channels the same samples
-  (the 48 kHz resampler once, not twice).
-- After you: the MASTER knob, the clip, the USB audio stream (the computer records exactly this), the DAC.
+  platform works MASTER and the clip on that once for the DAC's two channels, and gives the USB audio's two channels the
+  same samples (the 48 kHz resampler once, not twice).
+- After you: the MASTER knob, the clip, the DAC. With `APP_MONO` the USB audio stream is taken before MASTER (clipped at
+  full scale), so the knob sets the speaker's level and not the recording's; without it, after MASTER.
   The DAC gets it 6 dB under its full scale, so the FM-1's output stage does not distort.
 - Keep it fast and simple: no flash, no screen, no waiting. Talk to the main loop through `volatile` variables
   (one writer each). If a render runs late the sound breaks up; see [RULES.md](RULES.md).

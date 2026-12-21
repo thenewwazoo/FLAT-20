@@ -11,7 +11,9 @@
  *                   p: knobs 0..127; f: each knob's sixteenths past p (0..15, ms20_patch_t.f; SEL held, NRPN).
  *                   jack IDs: 0 = unconnected, 1..NSRC-1 = outputs (SRC_*), NSRC..NJACK-1 = inputs (NSRC-1 + DST_*).
  *                   One zero end = dummy plug; both zero = empty slot.
- *                   flags: bit 0 = HOLD active, bit 1 = patch modified, bit 2 = firmware accepts CABLES.
+ *                   flags: bit 0 = HOLD active, bit 1 = patch modified, bit 2 = firmware accepts CABLES,
+ *                   bit 3 = the MG follows MIDI clock (GLOBAL MG CLOCK: its FREQUENCY knob picks a note value),
+ *                   bit 4 = SYNC OUT on (GLOBAL: the left channel is SYNC OUT *, normalled to MIDI CLK *).
  *                   cpu: the audio render's longest 256-frame block since boot or the host's last CPU message, in us
  *                   (cpu_hi << 7 | cpu_lo, 0..16383, held at 16383); of LINK_CPU_BUDGET_US (256 frames at 44.1 kHz):
  *                   100 % is a dropout. The screen's "CPU nn%" is its own half-second window, apart from this one.
@@ -76,7 +78,9 @@
 #define LINK_HIST_WIDTH 200u
 #define LINK_CPU_BUDGET_US 5800u    /* (STATE's cpu: the time for 256 frames at 44.1 kHz, 5805 us, as the screen counts it) */
 #define LINK_CABLES_LEN (7u + 2u + 2u * MS_NCABLE + 1u)
-#define LINK_TAKES_CABLES 4u    /* (STATE's flag) */
+#define LINK_TAKES_CABLES 4u    /* (STATE's flags) */
+#define LINK_MG_SYNC 8u
+#define LINK_SYNC_OUT 16u
 #define LINK_STATE_LEN (7u + 3u + 2u * MS_NPARAM + 2u * MS_NCABLE + 3u + 12u + 2u + 13u + 2u * LINK_NHIST + 1u)
 #define LINK_DIAG_LEN (7u + 3u * 11u + 1u + 1u + 3u + 4u + 4u + 2u + 4u + 1u)
 #define LINK_LIVE_LEN (7u + 6u + 1u)

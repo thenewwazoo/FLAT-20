@@ -325,6 +325,20 @@ static void write_ppm(uint32_t t)
     printf("%6u ms  screen -> %s\n", t, name);
 }
 
+#ifdef APP_SYNC_ON
+/* the DAC's left channel as a sync output (platform.c: APP_SYNC_ON, APP_SYNC_MASK): each pulse's first frame, logged
+ * ("SYNC pulse at frame N", frames rendered since boot); the WAV stays what USB carries */
+static void host_sync(uint32_t frame0)
+{
+    static uint32_t prev;
+    uint32_t m = APP_SYNC_ON() ? APP_SYNC_MASK() : 0u, f;
+    for (f = 0; f < 32u; f++) {
+        uint32_t b = m >> f & 1u;
+        if (b && !prev) printf("%6u ms  SYNC pulse at frame %u\n", fm1_ms, frame0 + f);
+        prev = b;
+    }
+}
+#endif
 static void write_wav(void)
 {
     char name[512];
@@ -381,8 +395,14 @@ static void platform_poll(void)
 #ifdef __linux__
         if (perf_fd >= 0) { ioctl(perf_fd, PERF_EVENT_IOC_RESET, 0); ioctl(perf_fd, PERF_EVENT_IOC_ENABLE, 0); }
 #endif
-#ifdef APP_MONO                                 /* (one channel: both of the stream's get it) */
-        app_audio(blk, HALF_FRAMES);
+#ifdef APP_MONO                                 /* (one channel: both of the stream's get it; 32 frames a call, as
+                                                   platform.c asks, so the sync output's mask is seen for each) */
+        for (i = 0; i < HALF_FRAMES; i += 32u) {
+            app_audio(blk + i, 32u);
+#ifdef APP_SYNC_ON
+            host_sync((nblk - 1u) * HALF_FRAMES + i);
+#endif
+        }
         for (i = HALF_FRAMES; i-- > 0;)
             blk[2u * i] = blk[2u * i + 1u] = blk[i];
 #else
