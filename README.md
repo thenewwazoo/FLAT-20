@@ -101,6 +101,7 @@ The **SAVE** button works as expected with the above caveat. I don't have a good
 or the MG frequency.
 * **PLAY|STOP** holds the currently triggered key.
 * **REC** is the momentary button
+* **GLO** has global settings, for now just cool MG clock stuff that the MS-20 doesn't do in real life
 
 Most of the other buttons don't do anything, or don't do anything interesting.
 
@@ -120,6 +121,20 @@ surprised me. So that's just a patchable voltage input like on the real thing. Y
 bend pitch if you wanted.
 
 The footpedal controls the MS-20's momentary switch.
+
+## What's this about the modulation generator and clock stuff?
+
+The MG (aka LFO) on the MS-20 is normally free-running. On a real device, there's no way to patch a
+trigger into it, or even to make it trigger on keys. The **GLO**bal settings screen lets you do some
+imaginary tricks:
+
+* **SYNC OUT** replaces the left audio channel with a 2.5ms click that you can hook up to a Pocket
+  Operator or a Volca. The click is timed with the MG.
+* **MG CLOCK** lets you clock the MG with the incoming MIDI clock, so you can line your wubs up with
+  your beat
+* **MG PHASE** lets you line up the clock with the MG's peak or zero
+
+I don't know why any of this might be useful, but I thought it was cool.
 
 ## Any more documentation?
 
